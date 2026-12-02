@@ -7,9 +7,10 @@ build/
 # node
 node_modules/
 
-# go
-pagent
-pagent.exe
+# go build output (root-anchored: a bare "pagent" rule would also ignore
+# cmd/pagent/ and internal/policy/... source directories!)
+/pagent
+/pagent.exe
 
 # editors/os
 .DS_Store
