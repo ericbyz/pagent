@@ -55,7 +55,20 @@ ReadWritePaths 仅状态目录；省略 Restart=/Requires=；MemoryDenyWriteExec
 | # | 验证点 | 状态 |
 |---|---|---|
 | 1 | pi linux-x64 在 TOS（Ubuntu 22.04/glibc 2.35）运行 | ✅ 2026-12-02 |
-| 2 | pi linux-arm64 在 ARM 机型运行 | 待 ARM 机 |
-| 3 | 独立二进制运行时加载外部 bridge JS（jiti） | 待测 |
-| 4 | RPC 模式 + project_trust 编程应答不阻塞 | 待测 |
-| 5 | pi 子进程常驻内存（宿主 MemoryMax 依据） | 待测 |
+| 2 | pi linux-arm64 在 ARM 机型运行 | 待 ARM 机（CI 已交叉构建 deb） |
+| 3 | 独立二进制运行时加载外部 bridge JS（jiti） | ✅ RPC `get_commands` 含 bridge 注册的命令 |
+| 4 | RPC 模式 + project_trust 编程应答不阻塞 | ✅ `PAGENT_TRUST_AUTO=yes` 下 get_state 即回 |
+| 5 | 常驻内存（空载 RSS） | ✅ 宿主 7.3MB + pi 子进程 96.5MB |
+| 6 | deb 生命周期（安装→启动→卸载→净化→重装） | ✅ TOS 设备实测 |
+| 7 | open_path LAN 可达（`http://<NAS>:18260`） | ✅ 跨机 curl 验证 |
+
+## 部署实测记录（TNAS x86_64, 2026-12-02）
+
+- `dpkg -i` 干净安装：config 种子 → unit 装入 `/etc/systemd/system` → service
+  active → :18260 监听 → health/version/策略端点行为正确。
+- `dpkg -P` 净化：目录、专用用户全部清除，无残留。
+- 策略端点实测：`read` → allow；`bash` → confirm（balanced 预设）。
+- **TOS 特有坑**：TOS 用自家 app 安装器替换了 coreutils `install`
+  （只认 `-path/-send/-start/-up`），postinst 必须用 cp/chmod/chown；
+  手动 dpkg 安装没有平台的 unit 链接钩子，postinst 显式装入
+  `/etc/systemd/system`。

@@ -83,8 +83,8 @@ git·npm（Pi Packages）/ 技能目录。
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
-| M0 技术验证 | pi 在 TOS x64 运行 ✅；余：aarch64 glibc、bridge 加载、RPC 信任、内存占用 | 1/4 ✅ |
-| M1 打包骨架 | build.sh 双架构 + unpack_check + CI | 骨架完成，双架构构建验证中 |
+| M0 技术验证 | x64 运行 ✅、bridge 加载 ✅、RPC 信任 ✅、内存（宿主 7.3MB/pi 96.5MB）✅、deb 生命周期 ✅、LAN 可达 ✅；余 arm64 机型 | 6/7 ✅ |
+| M1 打包骨架 | build.sh 双架构 + unpack_check + CI（设备实测部署通过） | ✅ |
 | M2 核心助手 | RPC 会话编排（对话/分叉/历史）、模型管理、策略 v1（已就绪）、技能上传+AI 创建、Web 认证 | |
 | M3 管 NAS | TOS Bridge、TOS 技能、自动化、通知 | |
 | M4 技能生态 | 技能目录、git/npm、MCP 开关 | |
