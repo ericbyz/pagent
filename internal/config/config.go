@@ -24,6 +24,15 @@ type Config struct {
 	// of the preset (deny wins over allow).
 	PolicyAllow []string `json:"policy_allow,omitempty"`
 	PolicyDeny  []string `json:"policy_deny,omitempty"`
+
+	// Chat runtime paths. Defaults match the deb layout; a development
+	// checkout overrides them in the config file.
+	PiBinary   string `json:"pi_binary,omitempty"`
+	BridgePath string `json:"bridge_path,omitempty"`
+	WorkDir    string `json:"work_dir,omitempty"`
+	AgentDir   string `json:"agent_dir,omitempty"`
+	ModelPath  string `json:"model_path,omitempty"`
+	ProviderID string `json:"provider_id,omitempty"`
 }
 
 // Defaults matching packaging-extras/pagent.config.default. The port must be
@@ -64,6 +73,24 @@ func Load(path string) (Config, error) {
 	}
 	if cfg.DataDir == "" {
 		cfg.DataDir = DefaultDataDir
+	}
+	if cfg.PiBinary == "" {
+		cfg.PiBinary = "/usr/local/pagent/pi/pi"
+	}
+	if cfg.BridgePath == "" {
+		cfg.BridgePath = "/usr/local/pagent/bridge/index.js"
+	}
+	if cfg.WorkDir == "" {
+		cfg.WorkDir = DefaultDataDir + "/workspace"
+	}
+	if cfg.AgentDir == "" {
+		cfg.AgentDir = DefaultDataDir + "/pi-home"
+	}
+	if cfg.ModelPath == "" {
+		cfg.ModelPath = "/etc/pagent/models.json"
+	}
+	if cfg.ProviderID == "" {
+		cfg.ProviderID = "pagent"
 	}
 	if v := os.Getenv("PAGENT_PORT"); v != "" {
 		port, err := strconv.Atoi(v)

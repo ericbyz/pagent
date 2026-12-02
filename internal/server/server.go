@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ericbyz/pagent/internal/agent"
 	"github.com/ericbyz/pagent/internal/config"
 	"github.com/ericbyz/pagent/internal/policy"
 	"github.com/ericbyz/pagent/internal/version"
@@ -20,26 +21,32 @@ import (
 
 // Server serves the JSON API under /api/ and the web UI from assets.
 type Server struct {
-	cfg     config.Config
-	policy  *policy.Engine
-	handler http.Handler
+	cfg       config.Config
+	policy    *policy.Engine
+	manager   *agent.Manager
+	modelPath string
+	handler   http.Handler
 }
 
 // New builds the handler tree. assets is the root of the built web UI
-// (web.Dist() in production).
-func New(cfg config.Config, logger *slog.Logger, assets fs.FS) *Server {
+// (web.Dist() in production); manager may be nil in minimal deployments,
+// which makes the chat endpoints answer 503.
+func New(cfg config.Config, logger *slog.Logger, assets fs.FS, manager *agent.Manager) *Server {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	s := &Server{
-		cfg:    cfg,
-		policy: policy.New(policy.Preset(cfg.PolicyPreset), cfg.PolicyAllow, cfg.PolicyDeny),
+		cfg:       cfg,
+		policy:    policy.New(policy.Preset(cfg.PolicyPreset), cfg.PolicyAllow, cfg.PolicyDeny),
+		manager:   manager,
+		modelPath: cfg.ModelPath,
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/health", s.handleHealth)
 	mux.HandleFunc("GET /api/version", s.handleVersion)
 	mux.HandleFunc("POST /api/bridge/policy", s.handleBridgePolicy)
+	s.registerChatRoutes(mux)
 	// Unknown API routes answer with JSON, not with the SPA shell.
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})

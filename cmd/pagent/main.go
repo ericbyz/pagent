@@ -16,7 +16,9 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/ericbyz/pagent/internal/agent"
 	"github.com/ericbyz/pagent/internal/config"
+	"github.com/ericbyz/pagent/internal/modelcfg"
 	"github.com/ericbyz/pagent/internal/server"
 	"github.com/ericbyz/pagent/internal/version"
 	"github.com/ericbyz/pagent/web"
@@ -60,7 +62,20 @@ func serve(args []string) error {
 	}
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	srv := server.New(cfg, logger, web.Dist())
+
+	// Render the stored model config as pi's models.json so children pick
+	// it up; keep the host's own copy of the settings as source of truth.
+	model, err := modelcfg.Load(cfg.ModelPath)
+	if err != nil {
+		logger.Warn("model config unreadable", "err", err)
+	}
+	if _, err := modelcfg.WritePiModels(cfg.AgentDir, cfg.ProviderID, model); err != nil {
+		logger.Warn("pi models.json not written", "err", err)
+	}
+
+	manager := agent.NewManager(cfg.PiBinary, cfg.BridgePath, cfg.WorkDir, cfg.AgentDir,
+		fmt.Sprintf("http://127.0.0.1:%d", cfg.Port), logger)
+	srv := server.New(cfg, logger, web.Dist(), manager)
 
 	// The TOS unit omits Restart= on purpose (the platform owns the service
 	// lifecycle), so stop cleanly on the first signal.

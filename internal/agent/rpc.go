@@ -1,0 +1,448 @@
+// Package agent drives pi child processes over its RPC protocol
+// (docs/rpc.md: one JSON object per line on stdin, responses and events
+// interleaved on stdout).
+//
+// The host intentionally treats pi's events as opaque JSON: request/response
+// correlation happens here, everything else is forwarded verbatim to the
+// web UI over SSE. Only lines split on LF, never on U+2028/2029.
+package agent
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync"
+	"time"
+)
+
+const (
+	rpcTimeout   = 30 * time.Second // bootstrap/get_state round trips
+	promptQueued = "queued"
+	stderrRing   = 8 // keep last N stderr lines for diagnostics
+)
+
+// Session is one pi RPC child process.
+type Session struct {
+	cmd     *exec.Cmd
+	stdin   io.WriteCloser
+	stdinMu sync.Mutex
+
+	pendMu  sync.Mutex
+	pending map[string]chan json.RawMessage
+	nextID  int
+
+	subsMu sync.Mutex
+	subs   map[chan []byte]struct{}
+	closed bool
+
+	// fin is closed by Close(); the exit goroutine waits on it when there is
+	// no real child process (test sessions built via newSession(nil, ...)).
+	finOnce sync.Once
+	fin     chan struct{}
+
+	Done chan struct{}
+	err  error
+
+	stderrMu sync.Mutex
+	stderr   []string
+
+	logger *slog.Logger
+}
+
+// Spawn starts a pi RPC child. piPath is the standalone binary, bridgePath
+// the compiled extension, workDir the managed directory the agent may touch.
+func Spawn(ctx context.Context, piPath, bridgePath, workDir, hostURL, agentDir string, logger *slog.Logger) (*Session, error) {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if _, err := os.Stat(piPath); err != nil {
+		return nil, fmt.Errorf("pi binary: %w", err)
+	}
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(agentDir, 0o755); err != nil {
+		return nil, err
+	}
+
+	cmd := exec.CommandContext(ctx, piPath,
+		"--mode", "rpc",
+		"--no-session", // session state lives in the host API for now
+		"-e", bridgePath,
+	)
+	cmd.Dir = workDir
+	cmd.Env = append(os.Environ(),
+		"PI_CODING_AGENT_DIR="+agentDir,
+		"PAGENT_HOST_URL="+hostURL,
+		"PAGENT_TRUST_AUTO=yes",
+		"PAGENT_ROOT_DIR="+workDir,
+		"PI_OFFLINE=1", // no update checks or catalog refresh from pi.dev
+	)
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return nil, err
+	}
+
+	s := &Session{
+		pending: map[string]chan json.RawMessage{},
+		subs:    map[chan []byte]struct{}{},
+		Done:    make(chan struct{}),
+		fin:     make(chan struct{}),
+		logger:  logger,
+	}
+	s.cmd, s.stdin = cmd, stdin
+
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("start pi: %w", err)
+	}
+	s.startReaderGoroutines(stdout, stderr)
+	if err := s.bootstrap(ctx); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// newSession wires the pump goroutines for an already-started child. Split
+// from Spawn so tests can drive the protocol over io.Pipe without exec.
+func newSession(cmd *exec.Cmd, stdin io.WriteCloser, stdout, stderr io.Reader, logger *slog.Logger) *Session {
+	s := &Session{
+		pending: map[string]chan json.RawMessage{},
+		subs:    map[chan []byte]struct{}{},
+		Done:    make(chan struct{}),
+		fin:     make(chan struct{}),
+		logger:  logger,
+	}
+	s.cmd, s.stdin = cmd, stdin
+	s.startReaderGoroutines(stdout, stderr)
+	return s
+}
+
+func (s *Session) startReaderGoroutines(stdout, stderr io.Reader) {
+	go s.readEvents(stdout)
+	go s.collectStderr(stderr)
+	go func() {
+		var err error
+		if s.cmd != nil {
+			err = s.cmd.Wait()
+		} else {
+			// no real child (test session): exit when Close releases fin
+			<-s.fin
+		}
+		s.stderrMu.Lock()
+		s.err = err
+		s.stderrMu.Unlock()
+		s.closeSubs()
+		close(s.Done)
+		s.logger.Info("pi session exited", "err", err)
+	}()
+}
+
+func (s *Session) bootstrap(ctx context.Context) error {
+	// Make sure the child answers before handing it out.
+	if _, err := s.Request(ctx, "get_state", nil); err != nil {
+		s.Close()
+		return fmt.Errorf("pi rpc bootstrap: %w (stderr: %s)", err, s.StderrTail())
+	}
+	return nil
+}
+
+// Request sends one RPC command and waits for its response.
+func (s *Session) Request(ctx context.Context, command string, payload map[string]any) (json.RawMessage, error) {
+	s.pendMu.Lock()
+	if s.closed {
+		s.pendMu.Unlock()
+		return nil, errors.New("session closed")
+	}
+	s.nextID++
+	id := fmt.Sprintf("host-%d", s.nextID)
+	ch := make(chan json.RawMessage, 1)
+	s.pending[id] = ch
+	s.pendMu.Unlock()
+
+	msg := map[string]any{"id": id, "type": command}
+	for k, v := range payload {
+		msg[k] = v
+	}
+	if err := s.writeLine(msg); err != nil {
+		s.dropPending(id)
+		return nil, fmt.Errorf("send %s: %w", command, err)
+	}
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case resp := <-ch:
+		return resp, nil
+	case <-ctx.Done():
+		s.dropPending(id)
+		return nil, ctx.Err()
+	case <-time.After(rpcTimeout):
+		s.dropPending(id)
+		return nil, fmt.Errorf("%s timed out after %s", command, rpcTimeout)
+	}
+}
+
+// Prompt queues a user message. Returns once pi accepts it; the answer
+// streams through Subscribe().
+func (s *Session) Prompt(ctx context.Context, message string) error {
+	_, err := s.Request(ctx, "prompt", map[string]any{
+		"message":           message,
+		"streamingBehavior": promptQueued,
+	})
+	return err
+}
+
+// SendRaw writes one JSON line without creating a pending entry. Used for
+// protocols pi does not answer, like extension_ui_response.
+func (s *Session) SendRaw(msg map[string]any) error {
+	return s.writeLine(msg)
+}
+
+// Abort cancels the running turn.
+func (s *Session) Abort(ctx context.Context) error {
+	_, err := s.Request(ctx, "abort", nil)
+	return err
+}
+
+// History returns the session transcript (get_messages response data).
+func (s *Session) History(ctx context.Context) (json.RawMessage, error) {
+	return s.Request(ctx, "get_messages", nil)
+}
+
+// NewSession clears the conversation (new_session command).
+func (s *Session) NewSession(ctx context.Context) error {
+	_, err := s.Request(ctx, "new_session", nil)
+	return err
+}
+
+// Subscribe returns a channel receiving pi events (raw JSON lines) until
+// the session closes; the returned func unsubscribes.
+func (s *Session) Subscribe() (<-chan []byte, func()) {
+	ch := make(chan []byte, 256)
+	s.subsMu.Lock()
+	defer s.subsMu.Unlock()
+	if s.closed {
+		close(ch)
+		return ch, func() {}
+	}
+	s.subs[ch] = struct{}{}
+	return ch, func() {
+		s.subsMu.Lock()
+		defer s.subsMu.Unlock()
+		if _, ok := s.subs[ch]; ok {
+			delete(s.subs, ch)
+			close(ch)
+		}
+	}
+}
+
+// StderrTail returns the last stderr lines, for error context.
+func (s *Session) StderrTail() string {
+	s.stderrMu.Lock()
+	defer s.stderrMu.Unlock()
+	return "… " + joinLines(s.stderr)
+}
+
+// Close terminates the child.
+func (s *Session) Close() {
+	s.finOnce.Do(func() { close(s.fin) })
+	s.pendMu.Lock()
+	if s.closed {
+		s.pendMu.Unlock()
+		return
+	}
+	s.closed = true
+	for id, ch := range s.pending {
+		close(ch)
+		delete(s.pending, id)
+	}
+	s.pendMu.Unlock()
+	s.closeSubs()
+	if s.cmd != nil && s.cmd.Process != nil {
+		_ = s.cmd.Process.Kill()
+	}
+}
+
+// ---- internals ---------------------------------------------------------
+
+func (s *Session) writeLine(msg map[string]any) error {
+	data, err := json.Marshal(msg)
+	if err != nil {
+		return err
+	}
+	s.stdinMu.Lock()
+	defer s.stdinMu.Unlock()
+	if _, err := s.stdin.Write(append(data, '\n')); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *Session) dropPending(id string) {
+	s.pendMu.Lock()
+	if ch, ok := s.pending[id]; ok {
+		delete(s.pending, id)
+		close(ch)
+	}
+	s.pendMu.Unlock()
+}
+
+func (s *Session) readEvents(r io.Reader) {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 64*1024), 8*1024*1024)
+	for sc.Scan() {
+		line := sc.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		var probe struct {
+			ID   string          `json:"id"`
+			Type string          `json:"type"`
+			Raw  json.RawMessage `json:"-"`
+		}
+		if err := json.Unmarshal(line, &probe); err != nil {
+			s.logger.Warn("pi rpc: unparsable line", "len", len(line))
+			continue
+		}
+		if probe.Type == "response" && probe.ID != "" {
+			s.pendMu.Lock()
+			if ch, ok := s.pending[probe.ID]; ok {
+				delete(s.pending, probe.ID)
+				ch <- json.RawMessage(line)
+			}
+			s.pendMu.Unlock()
+			continue
+		}
+		// events (no id) go to subscribers
+		s.subsMu.Lock()
+		for ch := range s.subs {
+			select {
+			case ch <- append([]byte(nil), line...):
+			default: // slow subscriber: drop the frame, SSE stays usable
+			}
+		}
+		s.subsMu.Unlock()
+	}
+}
+
+func (s *Session) collectStderr(r io.Reader) {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 16*1024), 1024*1024)
+	for sc.Scan() {
+		s.stderrMu.Lock()
+		s.stderr = append(s.stderr, sc.Text())
+		if len(s.stderr) > stderrRing {
+			s.stderr = s.stderr[len(s.stderr)-stderrRing:]
+		}
+		s.stderrMu.Unlock()
+	}
+}
+
+func (s *Session) closeSubs() {
+	s.subsMu.Lock()
+	defer s.subsMu.Unlock()
+	if s.closed {
+		return
+	}
+	s.closed = true
+	for ch := range s.subs {
+		close(ch)
+	}
+	s.subs = map[chan []byte]struct{}{}
+}
+
+func joinLines(lines []string) string {
+	out := ""
+	for i, l := range lines {
+		if i > 0 {
+			out += " | "
+		}
+		out += l
+	}
+	return out
+}
+
+// ---- manager -----------------------------------------------------------
+
+// Manager lazily owns the single chat session and restarts it when the
+// model configuration changes.
+type Manager struct {
+	mu         sync.Mutex
+	session    *Session
+	piPath     string
+	bridgePath string
+	workDir    string
+	agentDir   string
+	hostURL    string
+	logger     *slog.Logger
+}
+
+func NewManager(piPath, bridgePath, workDir, agentDir, hostURL string, logger *slog.Logger) *Manager {
+	return &Manager{
+		piPath:     piPath,
+		bridgePath: bridgePath,
+		workDir:    workDir,
+		agentDir:   agentDir,
+		hostURL:    hostURL,
+		logger:     logger,
+	}
+}
+
+// Get returns the running session, spawning one if needed. A session whose
+// child has exited is replaced.
+func (m *Manager) Get(ctx context.Context) (*Session, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.session != nil {
+		select {
+		case <-m.session.Done:
+			m.session = nil
+		default:
+			return m.session, nil
+		}
+	}
+	s, err := Spawn(ctx, m.piPath, m.bridgePath, m.workDir, m.hostURL, m.agentDir, m.logger)
+	if err != nil {
+		return nil, err
+	}
+	m.session = s
+	return s, nil
+}
+
+// SetSession installs a pre-built session (test helper and config-reload).
+func (m *Manager) SetSession(s *Session) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.session = s
+}
+
+// Restart kills the current session; the next Get spawns a fresh child,
+// which re-reads models.json.
+func (m *Manager) Restart() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.session != nil {
+		m.session.Close()
+		m.session = nil
+	}
+}
+
+// BridgeSourceName is the compiled extension file the deb ships.
+var BridgeSourceName = filepath.Base("index.js")
