@@ -16,7 +16,6 @@ Exit code 0 = pass.
 """
 import io
 import json
-import lzma
 import re
 import sys
 import tarfile
@@ -73,13 +72,30 @@ def main() -> int:
         members[name] = data[off + 60:off + 60 + size]
         off += 60 + size + (size % 2)
 
-    for m in ("debian-binary", "control.tar.gz", "data.tar.xz"):
+    for m in ("debian-binary",):
         if m not in members:
             return err(f"missing ar member {m}")
     if members["debian-binary"] != b"2.0\n":
         return err("debian-binary != 2.0")
 
-    with tarfile.open(fileobj=io.BytesIO(members["control.tar.gz"])) as tf:
+    # compression member names vary by dpkg version (newer dpkg may pick
+    # xz/zstd by default); accept the known set, require xz or gz for
+    # TOS 7 compatibility (its dpkg cannot read zstd)
+    def find_member(prefix):
+        for name, payload in members.items():
+            if name.startswith(prefix + ".tar."):
+                return name, payload
+        return None, None
+
+    ctl_name, ctl_payload = find_member("control")
+    data_name, data_payload = find_member("data")
+    if ctl_payload is None or data_payload is None:
+        return err(f"missing ar members control.tar.* / data.tar.* (got {list(members)})")
+    for name in (ctl_name, data_name):
+        if name.endswith((".zst", ".zstd")):
+            return err(f"{name}: zstd compression is not readable by TOS 7 dpkg (use -Zxz)")
+
+    with tarfile.open(fileobj=io.BytesIO(ctl_payload), mode="r:*") as tf:
         names = tf.getnames()
         ctl_txt = tf.extractfile("./control").read().decode()
     if "./control" not in names:
@@ -96,7 +112,7 @@ def main() -> int:
     if version and fields.get("Version") != version:
         return err(f"Version != {version}: {fields.get('Version')}")
 
-    with tarfile.open(fileobj=io.BytesIO(lzma.decompress(members["data.tar.xz"]))) as tf:
+    with tarfile.open(fileobj=io.BytesIO(data_payload), mode="r:*") as tf:
         payloads = {m.name: m for m in tf.getmembers()}
         for need in REQUIRED_FILES:
             if need not in payloads:

@@ -181,7 +181,9 @@ PYEOF
     # ---- pack ----
     local out="${OUTPUT_DIR}/${APP_ID}_${platform}.deb"
     if command -v dpkg-deb >/dev/null 2>&1; then
-        dpkg-deb --build --root-owner-group "${staging}" "${out}"
+        # -Zxz: newer dpkg (Ubuntu 24.04) defaults to zstd, which TOS 7's
+        # dpkg (Ubuntu 22.04, 1.21.x) cannot unpack. xz is safe everywhere.
+        dpkg-deb --root-owner-group -Zxz --build "${staging}" "${out}"
     else
         ${PYTHON_BIN} scripts/pack_deb.py --staging "${staging}" --output "${out}"
     fi
