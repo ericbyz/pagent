@@ -71,8 +71,13 @@ def main() -> int:
             advisories.append(f"category '{c}' is not an official category ID (Appendix A)")
     if not cfg.get("help"):
         err("help URL is mandatory and cannot be empty")
-    if not cfg.get("user"):
-        err("user field is mandatory (dedicated system user)")
+    if "user" not in cfg:
+        err("user field is mandatory (official REQUIRED list)")
+    # NOTE: the platform reads this field as "which user sees the app" — a
+    # dedicated system-user name here hides the app from everyone else's
+    # desktop (verified on TOS 7.1: user="pagent" made the app invisible to
+    # qaq). Keep it empty for all-users visibility; the service still runs
+    # as the dedicated user via the systemd unit.
 
     # UI mode: open_path with a fixed port, consistent everywhere
     if not cfg.get("open_path"):
