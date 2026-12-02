@@ -1,0 +1,16 @@
+{
+  "name": "pagent-bridge",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "pi extension that connects a pi child process to the pagent host",
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.7.0",
+    "@types/node": "^22.0.0",
+    "typebox": "1.3.27",
+    "typescript": "~5.8.0"
+  }}

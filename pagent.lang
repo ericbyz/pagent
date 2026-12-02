@@ -1,0 +1,155 @@
+[zh-cn]
+name = "pagent"
+auth = "ericbyz"
+descript = "基于 pi Agent 运行时的 NAS 自托管 AI 助手。流式对话支持 OpenAI/Anthropic/Google 兼容模型(云端或本地);开放的技能体系(内置、上传、git/npm 安装),工具权限策略透明可控;文件访问逐次确认。无需系统 Node.js,内置 pi 独立二进制与静态 Go 宿主。网页控制台 http://<NAS>:18260。"
+note = "1. Original app; embeds the pi agent runtime v1.7.0 (https://github.com/earendil-works/pi, MIT)."
+
+[zh-hk]
+name = "pagent"
+auth = "ericbyz"
+descript = "基於 pi Agent 運行時的 NAS 自託管 AI 助手。串流對話支援 OpenAI/Anthropic/Google 相容模型(雲端或本地);開放嘅技能體系(內置、上載、git/npm 安裝),工具權限策略透明可控;檔案存取逐次確認。無需系統 Node.js,內置 pi 獨立二進制與靜態 Go 宿主。網頁控制台 http://<NAS>:18260。"
+note = "1. Original app; embeds the pi agent runtime v1.7.0 (https://github.com/earendil-works/pi, MIT)."
+
+[en-us]
+name = "pagent"
+auth = "ericbyz"
+descript = "Self-hosted NAS AI assistant built on the pi agent runtime. Streaming chat with OpenAI/Anthropic/Google-compatible models (cloud or local), an open skill system (built-in, uploaded, git/npm) with a visible tool-permission policy, and file access under per-call confirmation. No Node.js required; pinned pi binary plus a static Go host. Web UI at http://<NAS>:18260."
+note = "1. Original app; embeds the pi agent runtime v1.7.0 (https://github.com/earendil-works/pi, MIT)."
+
+[ko-kr]
+name = "pagent"
+auth = "ericbyz"
+descript = "pi 에이전트 런타임 기반의 NAS 셀프호스팅 AI 어시스턴트입니다. OpenAI/Anthropic/Google 호환 모델 스트리밍 대화, 도구 권한 정책이 투명한 오픈 스킬 시스템, 호출 단위 확인 파일 접근을 제공합니다. Node.js 불필요. 웹 UI: http://<NAS>:18260"
+note = "1. Original app; embeds the pi agent runtime v1.7.0 (https://github.com/earendil-works/pi, MIT)."
+
+[ja-jp]
+name = "pagent"
+auth = "ericbyz"
+descript = "piエージェントランタイム上のNAS向けセルフホストAIアシスタント。OpenAI/Anthropic/Google互換モデルとのストリーミング対話、可視化されたツール権限ポリシー付きのオープンスキル体系、確認付きファイルアクセスを提供。Node.js不要。Web UI: http://<NAS>:18260"
+note = "1. Original app; embeds the pi agent runtime v1.7.0 (https://github.com/earendil-works/pi, MIT)."
+
+[de-de]
+name = "pagent"
+auth = "ericbyz"
+descript = "Selbst gehosteter KI-Assistent für NAS auf Basis der pi-Agent-Runtime. Streaming-Chat mit OpenAI-/Anthropic-/Google-kompatiblen Modellen, offenes Skill-System mit sichtbarer Tool-Berechtigungsrichtlinie, Dateizugriff nur nach Bestätigung. Ohne Node.js. Web-UI: http://<NAS>:18260"
+note = "1. Original app; embeds the pi agent runtime v1.7.0 (https://github.com/earendil-works/pi, MIT)."
+
+[fr-fr]
+name = "pagent"
+auth = "ericbyz"
+descript = "Assistant IA auto-hébergé pour NAS, bâti sur le runtime d'agent pi. Chat en streaming avec modèles compatibles OpenAI/Anthropic/Google, système de compétences ouvert avec politique d'outils visible, accès fichiers après confirmation. Sans Node.js. Interface : http://<NAS>:18260"
+note = "1. Original app; embeds the pi agent runtime v1.7.0 (https://github.com/earendil-works/pi, MIT)."
+
+[it-it]
+name = "pagent"
+auth = "ericbyz"
+descript = "Self-hosted NAS AI assistant built on the pi agent runtime. Streaming chat with OpenAI/Anthropic/Google-compatible models (cloud or local), an open skill system (built-in, uploaded, git/npm) with a visible tool-permission policy, and file access under per-call confirmation. No Node.js required; pinned pi binary plus a static Go host. Web UI at http://<NAS>:18260."
+note = "1. Original app; embeds the pi agent runtime v1.7.0 (https://github.com/earendil-works/pi, MIT)."
+
+[es-es]
+name = "pagent"
+auth = "ericbyz"
+descript = "Asistente de IA autoalojado para NAS basado en el runtime de agente pi. Chat en streaming con modelos compatibles OpenAI/Anthropic/Google, sistema de habilidades abierto con política de herramientas visible, acceso a archivos con confirmación por llamada. Sin Node.js. Interfaz web: http://<NAS>:18260"
+note = "1. Original app; embeds the pi agent runtime v1.7.0 (https://github.com/earendil-works/pi, MIT)."
+
+[hu-hu]
+name = "pagent"
+auth = "ericbyz"
+descript = "Self-hosted NAS AI assistant built on the pi agent runtime. Streaming chat with OpenAI/Anthropic/Google-compatible models (cloud or local), an open skill system (built-in, uploaded, git/npm) with a visible tool-permission policy, and file access under per-call confirmation. No Node.js required; pinned pi binary plus a static Go host. Web UI at http://<NAS>:18260."
+note = "1. Original app; embeds the pi agent runtime v1.7.0 (https://github.com/earendil-works/pi, MIT)."
+
+[pl-pl]
+name = "pagent"
+auth = "ericbyz"
+descript = "Self-hosted NAS AI assistant built on the pi agent runtime. Streaming chat with OpenAI/Anthropic/Google-compatible models (cloud or local), an open skill system (built-in, uploaded, git/npm) with a visible tool-permission policy, and file access under per-call confirmation. No Node.js required; pinned pi binary plus a static Go host. Web UI at http://<NAS>:18260."
+note = "1. Original app; embeds the pi agent runtime v1.7.0 (https://github.com/earendil-works/pi, MIT)."
+
+[tr-tr]
+name = "pagent"
+auth = "ericbyz"
+descript = "Self-hosted NAS AI assistant built on the pi agent runtime. Streaming chat with OpenAI/Anthropic/Google-compatible models (cloud or local), an open skill system (built-in, uploaded, git/npm) with a visible tool-permission policy, and file access under per-call confirmation. No Node.js required; pinned pi binary plus a static Go host. Web UI at http://<NAS>:18260."
+note = "1. Original app; embeds the pi agent runtime v1.7.0 (https://github.com/earendil-works/pi, MIT)."
+
+[ru-ru]
+name = "pagent"
+auth = "ericbyz"
+descript = "Самостоятельно размещённый ИИ-ассистент для NAS на базе агентской среды pi. Потоковый чат с моделями, совместимыми с OpenAI/Anthropic/Google, открытая система навыков с прозрачной политикой инструментов и доступом к файлам с подтверждением. Без Node.js. Веб-интерфейс: http://<NAS>:18260"
+note = "1. Original app; embeds the pi agent runtime v1.7.0 (https://github.com/earendil-works/pi, MIT)."
+
+[pt-pt]
+name = "pagent"
+auth = "ericbyz"
+descript = "Self-hosted NAS AI assistant built on the pi agent runtime. Streaming chat with OpenAI/Anthropic/Google-compatible models (cloud or local), an open skill system (built-in, uploaded, git/npm) with a visible tool-permission policy, and file access under per-call confirmation. No Node.js required; pinned pi binary plus a static Go host. Web UI at http://<NAS>:18260."
+note = "1. Original app; embeds the pi agent runtime v1.7.0 (https://github.com/earendil-works/pi, MIT)."
+
+[cs-cz]
+name = "pagent"
+auth = "ericbyz"
+descript = "Self-hosted NAS AI assistant built on the pi agent runtime. Streaming chat with OpenAI/Anthropic/Google-compatible models (cloud or local), an open skill system (built-in, uploaded, git/npm) with a visible tool-permission policy, and file access under per-call confirmation. No Node.js required; pinned pi binary plus a static Go host. Web UI at http://<NAS>:18260."
+note = "1. Original app; embeds the pi agent runtime v1.7.0 (https://github.com/earendil-works/pi, MIT)."
+
+[da-dk]
+name = "pagent"
+auth = "ericbyz"
+descript = "Self-hosted NAS AI assistant built on the pi agent runtime. Streaming chat with OpenAI/Anthropic/Google-compatible models (cloud or local), an open skill system (built-in, uploaded, git/npm) with a visible tool-permission policy, and file access under per-call confirmation. No Node.js required; pinned pi binary plus a static Go host. Web UI at http://<NAS>:18260."
+note = "1. Original app; embeds the pi agent runtime v1.7.0 (https://github.com/earendil-works/pi, MIT)."
+
+[nl-nl]
+name = "pagent"
+auth = "ericbyz"
+descript = "Self-hosted NAS AI assistant built on the pi agent runtime. Streaming chat with OpenAI/Anthropic/Google-compatible models (cloud or local), an open skill system (built-in, uploaded, git/npm) with a visible tool-permission policy, and file access under per-call confirmation. No Node.js required; pinned pi binary plus a static Go host. Web UI at http://<NAS>:18260."
+note = "1. Original app; embeds the pi agent runtime v1.7.0 (https://github.com/earendil-works/pi, MIT)."
+
+[nb-no]
+name = "pagent"
+auth = "ericbyz"
+descript = "Self-hosted NAS AI assistant built on the pi agent runtime. Streaming chat with OpenAI/Anthropic/Google-compatible models (cloud or local), an open skill system (built-in, uploaded, git/npm) with a visible tool-permission policy, and file access under per-call confirmation. No Node.js required; pinned pi binary plus a static Go host. Web UI at http://<NAS>:18260."
+note = "1. Original app; embeds the pi agent runtime v1.7.0 (https://github.com/earendil-works/pi, MIT)."
+
+[sv-se]
+name = "pagent"
+auth = "ericbyz"
+descript = "Self-hosted NAS AI assistant built on the pi agent runtime. Streaming chat with OpenAI/Anthropic/Google-compatible models (cloud or local), an open skill system (built-in, uploaded, git/npm) with a visible tool-permission policy, and file access under per-call confirmation. No Node.js required; pinned pi binary plus a static Go host. Web UI at http://<NAS>:18260."
+note = "1. Original app; embeds the pi agent runtime v1.7.0 (https://github.com/earendil-works/pi, MIT)."
+
+[el-gr]
+name = "pagent"
+auth = "ericbyz"
+descript = "Self-hosted NAS AI assistant built on the pi agent runtime. Streaming chat with OpenAI/Anthropic/Google-compatible models (cloud or local), an open skill system (built-in, uploaded, git/npm) with a visible tool-permission policy, and file access under per-call confirmation. No Node.js required; pinned pi binary plus a static Go host. Web UI at http://<NAS>:18260."
+note = "1. Original app; embeds the pi agent runtime v1.7.0 (https://github.com/earendil-works/pi, MIT)."
+
+[ro-ro]
+name = "pagent"
+auth = "ericbyz"
+descript = "Self-hosted NAS AI assistant built on the pi agent runtime. Streaming chat with OpenAI/Anthropic/Google-compatible models (cloud or local), an open skill system (built-in, uploaded, git/npm) with a visible tool-permission policy, and file access under per-call confirmation. No Node.js required; pinned pi binary plus a static Go host. Web UI at http://<NAS>:18260."
+note = "1. Original app; embeds the pi agent runtime v1.7.0 (https://github.com/earendil-works/pi, MIT)."
+
+[th-th]
+name = "pagent"
+auth = "ericbyz"
+descript = "Self-hosted NAS AI assistant built on the pi agent runtime. Streaming chat with OpenAI/Anthropic/Google-compatible models (cloud or local), an open skill system (built-in, uploaded, git/npm) with a visible tool-permission policy, and file access under per-call confirmation. No Node.js required; pinned pi binary plus a static Go host. Web UI at http://<NAS>:18260."
+note = "1. Original app; embeds the pi agent runtime v1.7.0 (https://github.com/earendil-works/pi, MIT)."
+
+[vi-vn]
+name = "pagent"
+auth = "ericbyz"
+descript = "Self-hosted NAS AI assistant built on the pi agent runtime. Streaming chat with OpenAI/Anthropic/Google-compatible models (cloud or local), an open skill system (built-in, uploaded, git/npm) with a visible tool-permission policy, and file access under per-call confirmation. No Node.js required; pinned pi binary plus a static Go host. Web UI at http://<NAS>:18260."
+note = "1. Original app; embeds the pi agent runtime v1.7.0 (https://github.com/earendil-works/pi, MIT)."
+
+[id-id]
+name = "pagent"
+auth = "ericbyz"
+descript = "Self-hosted NAS AI assistant built on the pi agent runtime. Streaming chat with OpenAI/Anthropic/Google-compatible models (cloud or local), an open skill system (built-in, uploaded, git/npm) with a visible tool-permission policy, and file access under per-call confirmation. No Node.js required; pinned pi binary plus a static Go host. Web UI at http://<NAS>:18260."
+note = "1. Original app; embeds the pi agent runtime v1.7.0 (https://github.com/earendil-works/pi, MIT)."
+
+[ar-sa]
+name = "pagent"
+auth = "ericbyz"
+descript = "Self-hosted NAS AI assistant built on the pi agent runtime. Streaming chat with OpenAI/Anthropic/Google-compatible models (cloud or local), an open skill system (built-in, uploaded, git/npm) with a visible tool-permission policy, and file access under per-call confirmation. No Node.js required; pinned pi binary plus a static Go host. Web UI at http://<NAS>:18260."
+note = "1. Original app; embeds the pi agent runtime v1.7.0 (https://github.com/earendil-works/pi, MIT)."
+
+[he-il]
+name = "pagent"
+auth = "ericbyz"
+descript = "Self-hosted NAS AI assistant built on the pi agent runtime. Streaming chat with OpenAI/Anthropic/Google-compatible models (cloud or local), an open skill system (built-in, uploaded, git/npm) with a visible tool-permission policy, and file access under per-call confirmation. No Node.js required; pinned pi binary plus a static Go host. Web UI at http://<NAS>:18260."
+note = "1. Original app; embeds the pi agent runtime v1.7.0 (https://github.com/earendil-works/pi, MIT)."

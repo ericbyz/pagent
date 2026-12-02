@@ -1,0 +1,42 @@
+[Unit]
+Description=pagent - NAS AI assistant on pi (TOS)
+After=network.target
+StartLimitBurst=5
+StartLimitIntervalSec=60
+
+[Service]
+Type=simple
+User=pagent
+Group=pagent
+EnvironmentFile=/usr/local/pagent/pagent.env
+Environment=PAGENT_CONFIG=/etc/pagent/config.json
+Environment=PI_CODING_AGENT_DIR=/var/lib/pagent/pi-home
+WorkingDirectory=/var/lib/pagent
+ExecStart=/usr/local/pagent/bin/pagent serve
+TimeoutStartSec=60
+TimeoutStopSec=15
+
+# Security hardening (TOS 7 review requires NoNewPrivileges/ProtectSystem/ProtectHome;
+# Restart= is intentionally omitted — service lifecycle is managed by the platform)
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictRealtime=true
+MemoryDenyWriteExecute=false
+LockPersonality=true
+RestrictSUIDSGID=true
+RemoveIPC=true
+SystemCallArchitectures=native
+
+# pagent writes session/skill state under /var/lib/pagent only
+ReadWritePaths=/var/lib/pagent
+
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

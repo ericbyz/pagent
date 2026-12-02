@@ -1,0 +1,75 @@
+/**
+ * Client for the pagent host's bridge API.
+ *
+ * The extension runs inside the pi child process; the Go host is reachable
+ * over loopback HTTP (PAGENT_HOST_URL, default http://127.0.0.1:18260).
+ * Every call is best-effort with a short timeout: a broken host must fail
+ * closed (deny), never hang the agent turn.
+ */
+
+const DEFAULT_HOST_URL = "http://127.0.0.1:18260";
+const TIMEOUT_MS = 5000;
+
+export type PolicyDecision = "allow" | "confirm" | "deny";
+
+export interface PolicyRequest {
+  tool: string;
+  input: unknown;
+}
+
+export interface PolicyVerdict {
+  decision: PolicyDecision;
+  reason?: string;
+}
+
+export interface HostInfo {
+  version: string;
+  pi: string;
+}
+
+export class HostClient {
+  private readonly baseUrl: string;
+
+  constructor(baseUrl?: string) {
+    this.baseUrl = (baseUrl ?? process.env.PAGENT_HOST_URL ?? DEFAULT_HOST_URL).replace(/\/$/, "");
+  }
+
+  async info(): Promise<HostInfo> {
+    return this.get<HostInfo>("/api/version");
+  }
+
+  async decide(req: PolicyRequest): Promise<PolicyVerdict> {
+    return this.post<PolicyVerdict>("/api/bridge/policy", req);
+  }
+
+  private async get<T>(path: string): Promise<T> {
+    const resp = await this.fetchWithTimeout(path, { method: "GET" });
+    return this.parse<T>(resp);
+  }
+
+  private async post<T>(path: string, body: unknown): Promise<T> {
+    const resp = await this.fetchWithTimeout(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    return this.parse<T>(resp);
+  }
+
+  private async fetchWithTimeout(path: string, init: RequestInit): Promise<Response> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+    try {
+      return await fetch(`${this.baseUrl}${path}`, { ...init, signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async parse<T>(resp: Response): Promise<T> {
+    if (!resp.ok) {
+      throw new Error(`host ${resp.status} on ${resp.url}`);
+    }
+    return (await resp.json()) as T;
+  }
+}

@@ -1,0 +1,10 @@
+#!/bin/bash
+set -e
+APPID="pagent"
+if [ "$1" = "purge" ]; then
+    id -u "${APPID}" >/dev/null 2>&1 && userdel "${APPID}" 2>/dev/null || true
+    rm -rf /var/lib/pagent /var/log/pagent /usr/local/pagent /etc/pagent 2>/dev/null || true
+    rm -f /etc/systemd/system/pagent.service 2>/dev/null || true
+    systemctl daemon-reload 2>/dev/null || true
+fi
+exit 0

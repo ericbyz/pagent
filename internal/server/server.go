@@ -1,0 +1,160 @@
+// Package server implements the HTTP host of pagent.
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"path"
+	"strings"
+	"time"
+
+	"github.com/ericbyz/pagent/internal/config"
+	"github.com/ericbyz/pagent/internal/policy"
+	"github.com/ericbyz/pagent/internal/version"
+)
+
+// Server serves the JSON API under /api/ and the web UI from assets.
+type Server struct {
+	cfg     config.Config
+	policy  *policy.Engine
+	handler http.Handler
+}
+
+// New builds the handler tree. assets is the root of the built web UI
+// (web.Dist() in production).
+func New(cfg config.Config, logger *slog.Logger, assets fs.FS) *Server {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	s := &Server{
+		cfg:    cfg,
+		policy: policy.New(policy.Preset(cfg.PolicyPreset), cfg.PolicyAllow, cfg.PolicyDeny),
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/health", s.handleHealth)
+	mux.HandleFunc("GET /api/version", s.handleVersion)
+	mux.HandleFunc("POST /api/bridge/policy", s.handleBridgePolicy)
+	// Unknown API routes answer with JSON, not with the SPA shell.
+	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+	})
+	// Registered without a method: ServeMux rejects a method-less "/api/"
+	// next to a method-specific root pattern.
+	mux.Handle("/", static(assets))
+
+	s.handler = withAccessLog(mux, logger)
+	return s
+}
+
+// Handler returns the fully wired handler, for tests and for custom servers.
+func (s *Server) Handler() http.Handler { return s.handler }
+
+// Run listens on the configured port until ctx is cancelled, then shuts down
+// gracefully.
+func (s *Server) Run(ctx context.Context) error {
+	httpSrv := &http.Server{
+		Addr:              fmt.Sprintf(":%d", s.cfg.Port),
+		Handler:           s.handler,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- httpSrv.ListenAndServe()
+	}()
+
+	select {
+	case err := <-errCh:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		return httpSrv.Shutdown(shutdownCtx)
+	}
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) handleVersion(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{
+		"version": version.Version,
+		"pi":      version.Pi,
+	})
+}
+
+// handleBridgePolicy answers the bridge extension's tool_call gate. The
+// request is the tool call as pi saw it; the response is the verdict the
+// bridge enforces (bridge/src/index.ts).
+func (s *Server) handleBridgePolicy(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Tool  string `json:"tool"`
+		Input any    `json:"input"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	if req.Tool == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing tool"})
+		return
+	}
+	v := s.policy.Decide(req.Tool, req.Input)
+	writeJSON(w, http.StatusOK, v)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// static serves a single-page app: existing files are returned as they are,
+// any other path renders the entry page so client-side routes keep working.
+func static(assets fs.FS) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		name := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
+		if name == "" || name == "." {
+			name = "index.html"
+		}
+		if _, err := fs.Stat(assets, name); err != nil {
+			name = "index.html"
+			w.Header().Set("Cache-Control", "no-cache")
+		}
+		http.ServeFileFS(w, r, assets, name)
+	})
+}
+
+func withAccessLog(next http.Handler, logger *slog.Logger) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		start := time.Now()
+		next.ServeHTTP(rec, r)
+		logger.Info("request",
+			"method", r.Method,
+			"path", r.URL.Path,
+			"status", rec.status,
+			"dur", time.Since(start).Round(time.Millisecond),
+		)
+	})
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(status int) {
+	r.status = status
+	r.ResponseWriter.WriteHeader(status)
+}

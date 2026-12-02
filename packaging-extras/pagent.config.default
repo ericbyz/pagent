@@ -1,0 +1,5 @@
+{
+  "port": 18260,
+  "data_dir": "/var/lib/pagent",
+  "policy_preset": "balanced"
+}

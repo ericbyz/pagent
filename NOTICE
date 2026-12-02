@@ -1,0 +1,24 @@
+# Notices
+
+## pi agent runtime
+
+pagent embeds the pi agent runtime, pinned per release in the `UPSTREAM` file:
+
+- Project: https://github.com/earendil-works/pi
+- License: MIT
+- Copyright: (c) Mario Zechner and pi contributors
+- Embedded form: the upstream release tarball (`pi-linux-x64.tar.gz` /
+  `pi-linux-arm64.tar.gz`), unpacked verbatim under
+  `/usr/local/pagent/pi/` with sha256 verification.
+
+The pi runtime ships its own MIT license text and third-party notices inside
+the tarball; nothing in the tarball is modified.
+
+## pagent
+
+Everything else in this repository (the Go host, the web UI, the bridge
+extension, built-in skills and packaging) is original work, MIT licensed,
+Copyright (c) 2026 ericbyz. See LICENSE.
+
+pi is a separate project; this repository is not affiliated with or endorsed
+by the pi maintainers or TerraMaster.

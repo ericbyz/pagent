@@ -1,0 +1,134 @@
+/**
+ * pagent bridge extension.
+ *
+ * Loaded into every pi child process the host spawns (`pi -e <bridge.ts> ...`
+ * or the equivalent extension setting). Three jobs:
+ *
+ * 1. Policy gate — every tool call is checked against the host's policy
+ *    engine before execution. "confirm" falls back to an in-band pi dialog
+ *    when a UI is available, and to a block when it is not (fail closed).
+ * 2. Project trust — the host decides which directories pi may load project
+ *    resources from, so the built-in trust prompt never blocks RPC mode.
+ * 3. Host tools — NAS-side capabilities (host status today; skills, shares
+ *    and automations in later milestones) exposed as regular pi tools.
+ */
+
+import type { ExtensionAPI, ProjectTrustEventResult } from "@earendil-works/pi-coding-agent";
+import type { TSchema } from "typebox";
+
+import { HostClient, type PolicyVerdict } from "./host-client.js";
+
+// The bridge is shipped as plain compiled JS without node_modules (pi loads
+// it with jiti). Type imports are erased by tsc, and the one tool schema is
+// a literal, so the runtime side stays dependency-free. If a tool ever needs
+// a richer TypeBox schema, bundle the bridge with esbuild instead.
+const EmptyParams = { type: "object", properties: {}, required: [] } as unknown as TSchema;
+
+export default function pagentBridge(pi: ExtensionAPI) {
+  const host = new HostClient(process.env.PAGENT_HOST_URL);
+  // The host runs pi with its own cwd; honoring it keeps the gate honest
+  // about where file-touching tools can act.
+  const rootDir = process.env.PAGENT_ROOT_DIR ?? process.cwd();
+  const trustAuto = process.env.PAGENT_TRUST_AUTO === "yes";
+
+  // -- 1. policy gate ------------------------------------------------------
+
+  pi.on("tool_call", async (event, ctx) => {
+    let verdict: PolicyVerdict;
+    try {
+      verdict = await host.decide({ tool: event.toolName, input: event.input });
+    } catch (err) {
+      // Fail closed: an unreachable host must not silently open the gates.
+      return { block: true, reason: `pagent host unreachable: ${String(err)}` };
+    }
+
+    switch (verdict.decision) {
+      case "allow":
+        return undefined;
+      case "deny":
+        return { block: true, reason: verdict.reason ?? "blocked by pagent policy" };
+      case "confirm":
+        break;
+    }
+
+    if (!ctx.hasUI) {
+      return { block: true, reason: "confirmation required but no UI available" };
+    }
+    const summary = describeCall(event.toolName, event.input);
+    const ok = await ctx.ui.confirm(
+      "pagent: confirm tool call",
+      `${summary}\n\n${verdict.reason ?? "Requested by the agent."}`,
+    );
+    if (!ok) {
+      return { block: true, reason: "denied by user in pagent" };
+    }
+    return undefined;
+  });
+
+  // -- 2. project trust ----------------------------------------------------
+
+  pi.on("project_trust", (_event, _ctx): ProjectTrustEventResult => {
+    // The host only spawns pi inside directories it manages, and the web UI
+    // cannot answer TUI prompts anyway. A future policy-driven trust config
+    // can flip this to per-directory decisions from the host.
+    return trustAuto ? { trusted: "yes", remember: false } : { trusted: "undecided" };
+  });
+
+  // -- 3. host tools -------------------------------------------------------
+
+  pi.registerTool({
+    name: "pagent_host_info",
+    label: "pagent host info",
+    description:
+      "Report the pagent host version, the pi version it embeds, and the managed NAS " +
+      "directory. Use it to check that the pagent backend is reachable.",
+    parameters: EmptyParams,
+    async execute() {
+      try {
+        const info = await host.info();
+        return {
+          content: [
+            {
+              type: "text",
+              text:
+                `pagent host: ${info.version}\n` +
+                `pi: ${info.pi}\n` +
+                `managed directory: ${rootDir}`,
+            },
+          ],
+          details: { ...info, rootDir },
+        };
+      } catch (err) {
+        return {
+          content: [{ type: "text", text: `pagent host unreachable: ${String(err)}` }],
+          details: undefined,
+          isError: true,
+        };
+      }
+    },
+  });
+
+  // -- diagnostics ---------------------------------------------------------
+
+  pi.registerCommand("pagent-status", {
+    description: "Check the pagent host connection",
+    handler: async (_args, ctx) => {
+      try {
+        const info = await host.info();
+        ctx.ui.notify(`pagent ${info.version} (pi ${info.pi}) reachable`, "info");
+      } catch (err) {
+        ctx.ui.notify(`pagent host unreachable: ${String(err)}`, "error");
+      }
+    },
+  });
+}
+
+function describeCall(tool: string, input: unknown): string {
+  if (tool === "bash" && input && typeof input === "object" && "command" in input) {
+    return `bash: ${String((input as { command: unknown }).command)}`;
+  }
+  if ((tool === "read" || tool === "write" || tool === "edit") && input && typeof input === "object" && "path" in input) {
+    return `${tool}: ${String((input as { path: unknown }).path)}`;
+  }
+  return `${tool}: ${JSON.stringify(input).slice(0, 200)}`;
+}

@@ -1,0 +1,15 @@
+# Upstream pin — pi agent runtime (MIT), the agent core pagent drives.
+# pagent's own version lives in config.ini/DEBIAN/control; this file pins only pi.
+
+UPSTREAM_REPO=https://github.com/earendil-works/pi
+UPSTREAM_LICENSE=MIT
+
+UPSTREAM_TAG=v1.7.0
+UPSTREAM_VERSION=1.7.0
+
+ASSET_x86_64=pi-linux-x64.tar.gz
+ASSET_aarch64=pi-linux-arm64.tar.gz
+
+# From the upstream release SHA256SUMS (verified 2026-12-02)
+SHA256_x86_64=42f7ed67e83f727fe51dd2746d50dc45c7d1784159a9518296a282402ac68f4a
+SHA256_aarch64=cd209cfc90fb94fb4b00ccd785a8d64a4a154f924e52f88febeb6cf36d5c9a24

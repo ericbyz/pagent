@@ -1,0 +1,82 @@
+// Package config loads the host configuration.
+package config
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+)
+
+// Config is the host configuration, stored at /etc/pagent/config.json on TOS.
+//
+// Runtime state (sessions, installed skills, secrets) lives under DataDir and
+// is never written back to the config file.
+type Config struct {
+	// Port is the HTTP port of the web UI and API.
+	Port int `json:"port"`
+	// DataDir is the writable state directory.
+	DataDir string `json:"data_dir"`
+	// PolicyPreset is one of "read-only", "balanced" (default), "full".
+	PolicyPreset string `json:"policy_preset,omitempty"`
+	// PolicyAllow / PolicyDeny are exact tool-name overrides applied on top
+	// of the preset (deny wins over allow).
+	PolicyAllow []string `json:"policy_allow,omitempty"`
+	PolicyDeny  []string `json:"policy_deny,omitempty"`
+}
+
+// Defaults matching packaging-extras/pagent.config.default. The port must be
+// kept in sync with config.ini (scripts/validate.py checks it).
+const (
+	DefaultPort    = 18260
+	DefaultDataDir = "/var/lib/pagent"
+)
+
+// DefaultPath returns the default config file path. $PAGENT_CONFIG overrides
+// it, which is also how a development checkout runs outside TOS.
+func DefaultPath() string {
+	if p := os.Getenv("PAGENT_CONFIG"); p != "" {
+		return p
+	}
+	return "/etc/pagent/config.json"
+}
+
+// Load reads the config from path. A missing file is not an error: defaults
+// are used instead, so `go run ./cmd/pagent` works on a developer machine.
+// $PAGENT_PORT and $PAGENT_DATA_DIR override the loaded values.
+func Load(path string) (Config, error) {
+	var cfg Config
+	if path != "" {
+		data, err := os.ReadFile(path)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+		case err != nil:
+			return cfg, fmt.Errorf("read config: %w", err)
+		default:
+			if err := json.Unmarshal(data, &cfg); err != nil {
+				return cfg, fmt.Errorf("parse %s: %w", path, err)
+			}
+		}
+	}
+	if cfg.Port == 0 {
+		cfg.Port = DefaultPort
+	}
+	if cfg.DataDir == "" {
+		cfg.DataDir = DefaultDataDir
+	}
+	if v := os.Getenv("PAGENT_PORT"); v != "" {
+		port, err := strconv.Atoi(v)
+		if err != nil {
+			return cfg, fmt.Errorf("PAGENT_PORT: %w", err)
+		}
+		cfg.Port = port
+	}
+	if v := os.Getenv("PAGENT_DATA_DIR"); v != "" {
+		cfg.DataDir = v
+	}
+	if cfg.Port < 1 || cfg.Port > 65535 {
+		return cfg, fmt.Errorf("invalid port %d", cfg.Port)
+	}
+	return cfg, nil
+}

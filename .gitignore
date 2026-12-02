@@ -1,0 +1,21 @@
+# build artifacts
+build/
+.upstream-cache/
+*.deb
+*.sha256
+
+# node
+node_modules/
+
+# go
+pagent
+pagent.exe
+
+# editors/os
+.DS_Store
+Thumbs.db
+
+# built frontend/bridge assets (CI and build.sh produce them)
+web/dist/*
+!web/dist/.keep
+bridge/dist/

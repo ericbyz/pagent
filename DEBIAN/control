@@ -1,0 +1,15 @@
+Package: pagent
+Version: 0.1.0
+Architecture: amd64
+Section: utils
+Priority: optional
+Maintainer: ericbyz <ericbyz@users.noreply.github.com>
+Depends: systemd
+Description: pagent - NAS AI assistant built on the pi agent runtime
+ A self-hosted AI assistant for TOS: streaming chat with multi-provider
+ models (OpenAI/Anthropic/Google-compatible endpoints), an open agent
+ skill system (built-in, uploaded, git/npm), a visible tool policy engine,
+ and NAS file access under user confirmation. Ships the pinned pi 1.7.0
+ standalone binary (MIT, no Node.js needed) plus a static Go host; the web
+ UI is embedded in the host binary. Listens on 127.0.0.1:18260 behind the
+ TOS app router. Project: https://github.com/ericbyz/pagent (MIT).

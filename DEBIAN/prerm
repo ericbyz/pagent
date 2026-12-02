@@ -1,0 +1,14 @@
+#!/bin/bash
+set -e
+APPID="pagent"
+case "$1" in
+    remove|deconfigure)
+        pkill -u "${APPID}" 2>/dev/null || true
+        sleep 1
+        systemctl stop "pagent.service" 2>/dev/null || true
+        systemctl disable "pagent.service" 2>/dev/null || true
+        ;;
+    upgrade|failed-upgrade) ;;
+    *) ;;
+esac
+exit 0

@@ -1,0 +1,96 @@
+// Package policy decides whether pi may execute a tool call.
+//
+// The engine is intentionally tiny: presets plus per-rule overrides kept in
+// the host config file. It is the single decision point between the agent and
+// the NAS — pi itself has no permission system (upstream docs/security.md).
+package policy
+
+import (
+	"slices"
+)
+
+// Preset is a named baseline. The names are part of the API surface
+// (config.json "policy_preset") and of the web UI settings page.
+type Preset string
+
+const (
+	// ReadOnly allows the non-mutating built-ins and pagent tools; blocks
+	// everything else.
+	ReadOnly Preset = "read-only"
+	// Balanced (default) allows read-only tools, asks for confirmation on
+	// mutating tools and network calls.
+	Balanced Preset = "balanced"
+	// Full allows everything except tools explicitly denied by overrides.
+	Full Preset = "full"
+)
+
+// Decision is the verdict for one tool call.
+type Decision string
+
+const (
+	Allow   Decision = "allow"
+	Confirm Decision = "confirm"
+	Deny    Decision = "deny"
+)
+
+// Verdict is what the engine returns for a call.
+type Verdict struct {
+	Decision Decision `json:"decision"`
+	Reason   string   `json:"reason,omitempty"`
+}
+
+// readTools never change the managed directory and never reach the network.
+var readTools = []string{"read", "ls", "grep", "find"}
+
+// confirmTools can modify files or run processes.
+var confirmTools = []string{"bash", "write", "edit"}
+
+// Engine applies a preset plus tool-name overrides to incoming calls.
+type Engine struct {
+	preset Preset
+	// allow and deny are exact tool-name overrides from the config file.
+	allow []string
+	deny  []string
+}
+
+// New builds an engine. An unknown preset falls back to Balanced.
+func New(preset Preset, allow, deny []string) *Engine {
+	if preset != ReadOnly && preset != Full {
+		preset = Balanced
+	}
+	return &Engine{preset: preset, allow: allow, deny: deny}
+}
+
+// Preset reports the active preset (normalized).
+func (e *Engine) Preset() Preset { return e.preset }
+
+// Decide returns the verdict for one tool call. Input is part of the
+// signature for future path-based rules; the preset stage ignores it.
+func (e *Engine) Decide(tool string, _ any) Verdict {
+	if slices.Contains(e.deny, tool) {
+		return Verdict{Decision: Deny, Reason: "tool denied by pagent policy"}
+	}
+	if slices.Contains(e.allow, tool) {
+		return Verdict{Decision: Allow}
+	}
+
+	switch e.preset {
+	case ReadOnly:
+		if slices.Contains(readTools, tool) {
+			return Verdict{Decision: Allow}
+		}
+		return Verdict{Decision: Deny, Reason: "preset read-only allows only read-only tools"}
+	case Balanced:
+		if slices.Contains(readTools, tool) {
+			return Verdict{Decision: Allow}
+		}
+		if slices.Contains(confirmTools, tool) {
+			return Verdict{Decision: Confirm, Reason: "preset balanced confirms mutating tools"}
+		}
+		return Verdict{Decision: Confirm, Reason: "preset balanced confirms unknown tools"}
+	case Full:
+		return Verdict{Decision: Allow}
+	}
+	// Unreachable: New normalizes the preset.
+	return Verdict{Decision: Deny, Reason: "no active preset"}
+}

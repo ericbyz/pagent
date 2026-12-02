@@ -1,0 +1,40 @@
+#!/bin/bash
+# Post-installation script — runs after the package is installed
+set -e
+
+APPID="pagent"
+APP_DIR="/usr/local/${APPID}"
+
+if ! id -u "${APPID}" > /dev/null 2>&1; then
+    useradd --system --no-create-home --shell /usr/sbin/nologin "${APPID}" 2>/dev/null || true
+fi
+
+chown -R "${APPID}:${APPID}" "${APP_DIR}" 2>/dev/null || true
+
+# Config + state dirs
+mkdir -p /etc/pagent /var/lib/pagent 2>/dev/null || true
+
+# Seed config.json on first install only
+if [ ! -f /etc/pagent/config.json ]; then
+    install -m 640 -o "${APPID}" -g "${APPID}" \
+        "${APP_DIR}/packaging-extras/pagent.config.default" /etc/pagent/config.json
+    echo "pagent: config seeded at /etc/pagent/config.json (UI: http://<NAS>:18260)"
+fi
+
+chown -R "${APPID}:${APPID}" /etc/pagent /var/lib/pagent 2>/dev/null || true
+chmod 640 /etc/pagent/config.json 2>/dev/null || true
+
+case "$1" in
+    configure)
+        if [ -n "$2" ]; then
+            echo "${APPID}: upgrading from version $2"
+        fi
+        systemctl daemon-reload 2>/dev/null || true
+        systemctl enable "pagent.service" 2>/dev/null || true
+        systemctl start "pagent.service" 2>/dev/null || true
+        ;;
+    *) ;;
+esac
+
+echo "${APPID} installed successfully."
+exit 0
