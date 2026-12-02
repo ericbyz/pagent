@@ -1,5 +1,7 @@
 #!/bin/bash
 # Post-installation script — runs after the package is installed
+# NOTE: TOS replaces coreutils `install` with its own app installer
+# (flags -path/-send/-start/-up only), so this script must use cp/chmod/chown.
 set -e
 
 APPID="pagent"
@@ -16,10 +18,16 @@ mkdir -p /etc/pagent /var/lib/pagent 2>/dev/null || true
 
 # Seed config.json on first install only
 if [ ! -f /etc/pagent/config.json ]; then
-    install -m 640 -o "${APPID}" -g "${APPID}" \
-        "${APP_DIR}/packaging-extras/pagent.config.default" /etc/pagent/config.json
+    cp "${APP_DIR}/packaging-extras/pagent.config.default" /etc/pagent/config.json
+    chown "${APPID}:${APPID}" /etc/pagent/config.json
+    chmod 640 /etc/pagent/config.json
     echo "pagent: config seeded at /etc/pagent/config.json (UI: http://<NAS>:18260)"
 fi
+
+# systemd unit: install into the system dir (idempotent with the App Center
+# installer, cleaned up in postrm)
+cp "${APP_DIR}/init.d/pagent.service" /etc/systemd/system/pagent.service
+chmod 644 /etc/systemd/system/pagent.service
 
 chown -R "${APPID}:${APPID}" /etc/pagent /var/lib/pagent 2>/dev/null || true
 chmod 640 /etc/pagent/config.json 2>/dev/null || true
