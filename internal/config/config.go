@@ -87,7 +87,9 @@ func Load(path string) (Config, error) {
 		cfg.AgentDir = DefaultDataDir + "/pi-home"
 	}
 	if cfg.ModelPath == "" {
-		cfg.ModelPath = "/etc/pagent/models.json"
+		// state, not config: it holds an API key and /etc is read-only under
+		// the unit's ProtectSystem=strict; /var/lib/pagent is whitelisted
+		cfg.ModelPath = DefaultDataDir + "/models.cfg.json"
 	}
 	if cfg.ProviderID == "" {
 		cfg.ProviderID = "pagent"

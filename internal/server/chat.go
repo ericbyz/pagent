@@ -73,7 +73,7 @@ func (s *Server) handlePutModels(w http.ResponseWriter, r *http.Request) {
 
 // requireSession resolves the chat session or answers 503 with a hint.
 func (s *Server) requireSession(w http.ResponseWriter, r *http.Request) *agent.Session {
-	sess, err := s.manager.Get(r.Context())
+	sess, err := s.manager.Get()
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
 			"error": "pi session unavailable (configure a model first?): " + err.Error()})

@@ -42,6 +42,11 @@ type Session struct {
 	subs   map[chan []byte]struct{}
 	closed bool
 
+	// runCtx/cancel own the child process lifetime: independent of any HTTP
+	// request context (a request ctx cancels the moment the handler returns,
+	// which would kill pi right after it answered).
+	runCancel context.CancelFunc
+
 	// fin is closed by Close(); the exit goroutine waits on it when there is
 	// no real child process (test sessions built via newSession(nil, ...)).
 	finOnce sync.Once
@@ -58,7 +63,8 @@ type Session struct {
 
 // Spawn starts a pi RPC child. piPath is the standalone binary, bridgePath
 // the compiled extension, workDir the managed directory the agent may touch.
-func Spawn(ctx context.Context, piPath, bridgePath, workDir, hostURL, agentDir string, logger *slog.Logger) (*Session, error) {
+// The child outlives the calling context; use Close to stop it.
+func Spawn(piPath, bridgePath, workDir, hostURL, agentDir string, logger *slog.Logger) (*Session, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -72,7 +78,8 @@ func Spawn(ctx context.Context, piPath, bridgePath, workDir, hostURL, agentDir s
 		return nil, err
 	}
 
-	cmd := exec.CommandContext(ctx, piPath,
+	runCtx, cancel := context.WithCancel(context.Background())
+	cmd := exec.CommandContext(runCtx, piPath,
 		"--mode", "rpc",
 		"--no-session", // session state lives in the host API for now
 		"-e", bridgePath,
@@ -88,31 +95,37 @@ func Spawn(ctx context.Context, piPath, bridgePath, workDir, hostURL, agentDir s
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
+		cancel()
 		return nil, err
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		cancel()
 		return nil, err
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
+		cancel()
 		return nil, err
 	}
 
 	s := &Session{
-		pending: map[string]chan json.RawMessage{},
-		subs:    map[chan []byte]struct{}{},
-		Done:    make(chan struct{}),
-		fin:     make(chan struct{}),
-		logger:  logger,
+		pending:   map[string]chan json.RawMessage{},
+		subs:      map[chan []byte]struct{}{},
+		Done:      make(chan struct{}),
+		fin:       make(chan struct{}),
+		runCancel: cancel,
+		logger:    logger,
 	}
 	s.cmd, s.stdin = cmd, stdin
 
 	if err := cmd.Start(); err != nil {
+		cancel()
 		return nil, fmt.Errorf("start pi: %w", err)
 	}
 	s.startReaderGoroutines(stdout, stderr)
-	if err := s.bootstrap(ctx); err != nil {
+	if err := s.bootstrap(); err != nil {
+		s.Close()
 		return nil, err
 	}
 	return s, nil
@@ -153,10 +166,11 @@ func (s *Session) startReaderGoroutines(stdout, stderr io.Reader) {
 	}()
 }
 
-func (s *Session) bootstrap(ctx context.Context) error {
+func (s *Session) bootstrap() error {
 	// Make sure the child answers before handing it out.
+	ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
+	defer cancel()
 	if _, err := s.Request(ctx, "get_state", nil); err != nil {
-		s.Close()
 		return fmt.Errorf("pi rpc bootstrap: %w (stderr: %s)", err, s.StderrTail())
 	}
 	return nil
@@ -275,6 +289,9 @@ func (s *Session) Close() {
 	}
 	s.pendMu.Unlock()
 	s.closeSubs()
+	if s.runCancel != nil {
+		s.runCancel()
+	}
 	if s.cmd != nil && s.cmd.Process != nil {
 		_ = s.cmd.Process.Kill()
 	}
@@ -406,8 +423,9 @@ func NewManager(piPath, bridgePath, workDir, agentDir, hostURL string, logger *s
 }
 
 // Get returns the running session, spawning one if needed. A session whose
-// child has exited is replaced.
-func (m *Manager) Get(ctx context.Context) (*Session, error) {
+// child has exited is replaced. The session is independent of the caller's
+// context — only the bootstrap handshake is time-limited.
+func (m *Manager) Get() (*Session, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.session != nil {
@@ -418,7 +436,7 @@ func (m *Manager) Get(ctx context.Context) (*Session, error) {
 			return m.session, nil
 		}
 	}
-	s, err := Spawn(ctx, m.piPath, m.bridgePath, m.workDir, m.hostURL, m.agentDir, m.logger)
+	s, err := Spawn(m.piPath, m.bridgePath, m.workDir, m.hostURL, m.agentDir, m.logger)
 	if err != nil {
 		return nil, err
 	}
