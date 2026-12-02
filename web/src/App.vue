@@ -18,7 +18,18 @@ const settings = ref({ base_url: "", api_key: "", api: "openai-completions", mod
 const settingsError = ref("");
 const savingSettings = ref(false);
 const listEl = ref<HTMLElement | null>(null);
+const notConfigured = ref(false);
 let es: EventSource | null = null;
+
+async function refreshConfigured() {
+  try {
+    const resp = await fetch("/api/models");
+    const cfg: ModelConfig = await resp.json();
+    notConfigured.value = !cfg.configured;
+  } catch {
+    /* host offline; the chat banner covers it */
+  }
+}
 
 async function scrollBottom() {
   await nextTick();
@@ -99,6 +110,7 @@ async function saveSettings() {
     }
     showSettings.value = false;
     clearChat();
+    await refreshConfigured();
   } finally {
     savingSettings.value = false;
   }
@@ -120,6 +132,7 @@ function toolLabel(status: string): string {
 onMounted(async () => {
   connect();
   await loadHistory();
+  await refreshConfigured();
   scrollBottom();
 });
 onBeforeUnmount(() => es?.close());
@@ -139,6 +152,16 @@ onBeforeUnmount(() => es?.close());
     <div ref="listEl" class="list">
       <div v-if="chat.messages.length === 0 && chat.uiRequests.length === 0" class="empty">
         <p>Chat with your NAS. Configure a model in Settings first.</p>
+      </div>
+
+      <div v-if="notConfigured" class="banner">
+        No chat model configured yet.
+        <button class="ghost" @click="openSettings">Configure now</button>
+      </div>
+
+      <div v-if="chat.providerError" class="banner error-banner">
+        {{ chat.providerError }}
+        <button class="ghost" @click="chat.providerError = ''">✕</button>
       </div>
 
       <div v-for="(m, i) in chat.messages" :key="i" class="msg" :data-role="m.role">
@@ -181,8 +204,7 @@ onBeforeUnmount(() => es?.close());
       ></textarea>
       <div class="composer-actions">
         <button v-if="chat.streaming" type="button" class="danger" @click="abort">Stop</button>
-        <button v-else type="submit" :disabled="!input.trim() || !chat.connected">Send</button>
-      </div>
+        <button v-else type="submit" :disabled="!input.trim() || !chat.connected">Send</button>      </div>
     </form>
 
     <div v-if="showSettings" class="modal-backdrop" @click.self="showSettings = false">
@@ -262,6 +284,8 @@ button.danger { background: #b3261e; }
 .tool-out { margin: .3rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere; opacity: .8; max-height: 10rem; overflow-y: auto; }
 @keyframes pulse { 50% { opacity: .4; } }
 .typing { opacity: .5; font-size: .85rem; padding: .2rem .4rem; }
+.banner { border: 1px solid #d97706aa; background: #d9770615; border-radius: .7rem; padding: .55rem .8rem; font-size: .88rem; display: flex; align-items: center; justify-content: space-between; gap: .6rem; }
+.error-banner { border-color: #b3261eaa; background: #b3261e15; }
 .confirm-card { border: 1px solid #d97706aa; background: #d9770615; border-radius: .7rem; padding: .6rem .8rem; }
 .confirm-title { font-weight: 600; }
 .confirm-msg { font-size: .85rem; opacity: .8; white-space: pre-wrap; margin: .25rem 0; }

@@ -94,6 +94,13 @@ func (s *Server) handleChatPrompt(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing message"})
 		return
 	}
+	// Fail early with an actionable message instead of letting pi retry a
+	// missing model into silent empty turns.
+	if model, err := modelcfg.Load(s.modelPath); err != nil || !model.Valid() {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error": "no chat model configured — open Settings and add an endpoint (base URL, API key, model ID)"})
+		return
+	}
 	sess := s.requireSession(w, r)
 	if sess == nil {
 		return

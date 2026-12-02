@@ -33,6 +33,7 @@ export interface ChatState {
   streaming: boolean;
   connected: boolean;
   uiRequests: UIRequest[];
+  providerError: string;
 }
 
 export const chat = reactive<ChatState>({
@@ -40,6 +41,7 @@ export const chat = reactive<ChatState>({
   streaming: false,
   connected: false,
   uiRequests: [],
+  providerError: "",
 });
 
 // current assistant message being streamed (by contentIndex blocks)
@@ -50,6 +52,7 @@ export function clearChat() {
   chat.messages = [];
   chat.streaming = false;
   chat.uiRequests = [];
+  chat.providerError = "";
   draft = null;
   execByCallId.clear();
 }
@@ -101,6 +104,10 @@ export function handleEvent(raw: string) {
       const a = ev.assistantMessageEvent ?? {};
       const d = ensureDraft();
       switch (a.type) {
+        case "error":
+          // provider stream failed (bad endpoint, no model, auth…)
+          chat.providerError = a.error ?? a.reason ?? "model call failed";
+          break;
         case "text_start":
           upsertBlock(a.contentIndex, "text");
           break;
@@ -185,7 +192,13 @@ export function handleEvent(raw: string) {
           if (p.type === "text") text += p.text ?? "";
           if (p.type === "thinking") thinking += p.thinking ?? "";
         }
-        chat.messages.push({ role: "assistant", text, thinking, tools: [] });
+        const failed = ev.message?.stopReason === "error";
+        if (failed && !text) {
+          // failed retries produce empty turns — surface one error instead
+          if (!chat.providerError) chat.providerError = "the model call failed (see Settings)";
+        } else if (text || thinking) {
+          chat.messages.push({ role: "assistant", text, thinking, tools: [] });
+        }
       } else if (role === "user") {
         // echoed user message: dedupe against optimistic append
         const last = chat.messages[chat.messages.length - 1];
