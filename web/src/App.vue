@@ -33,6 +33,27 @@ const currentModel = ref("");
 const sessions = ref<{ id: string; path: string; title: string; current: boolean }[]>([]);
 let es: EventSource | null = null;
 
+// Restore persisted UI preferences on every page load. SettingsView edits
+// them; without this the theme would revert until its page was visited.
+function applyUiPrefs(theme: string, fontSize: number) {
+  const root = document.documentElement;
+  root.dataset.theme = theme;
+  root.style.fontSize = fontSize + "px";
+}
+function restoreUiPrefs() {
+  let theme = "system";
+  let fontSize = 15;
+  try {
+    const saved = JSON.parse(localStorage.getItem("pagent-ui") ?? "");
+    if (saved?.theme) theme = saved.theme;
+    if (saved?.fontSize) fontSize = saved.fontSize;
+  } catch {
+    /* defaults */
+  }
+  applyUiPrefs(theme, fontSize);
+}
+restoreUiPrefs();
+
 async function refreshConfigured() {
   try {
     const resp = await fetch("/api/models");
