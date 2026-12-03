@@ -3,6 +3,7 @@ import { nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 
 import { chat, clearChat, handleEvent, loadHistory, render, addUserMessage } from "./chat";
 import SkillsView from "./SkillsView.vue";
+import SettingsView from "./SettingsView.vue";
 
 interface Provider {
   index?: number;
@@ -15,18 +16,15 @@ interface Provider {
   api_key?: string;
 }
 
-type Tab = "chat" | "skills";
+type Tab = "chat" | "skills" | "settings";
 const tab = ref<Tab>("chat");
 const input = ref("");
-const showSettings = ref(false);
 const providers = ref<Provider[]>([]);
 const activeIdx = ref(0);
 const settingsError = ref("");
 const savingSettings = ref(false);
 const listEl = ref<HTMLElement | null>(null);
 const notConfigured = ref(false);
-const tos = ref({ enabled: false, base_url: "http://127.0.0.1:8181", username: "", password: "", password_set: false });
-const tosError = ref("");
 const sidebarOpen = ref(false);
 const busySession = ref("");
 const availableModels = ref<string[]>([]);
@@ -50,7 +48,7 @@ async function refreshAvailableModels() {
   // primary source: the host's provider list (keys mirror pi models.json ids)
   await refreshConfigured();
   const fromConfig = providers.value
-    .filter((p) => p.base_url && p.model)
+    .filter((p: Provider) => p.base_url && p.model)
     .map((p) => `pagent-${p.index ?? 0}/${p.model}`);
   // secondary: whatever the live session reports
   let fromPi: string[] = [];
@@ -158,80 +156,6 @@ async function switchSession(path: string) {
   busySession.value = "";
 }
 
-async function openSettings() {
-  settingsError.value = "";
-  await refreshConfigured();
-  try {
-    const tresp = await fetch("/api/tos/config");
-    if (tresp.ok) {
-      const t = await tresp.json();
-      tos.value = { ...t, password: "" };
-    }
-  } catch { /* ignore */ }
-  providers.value = providers.value.map((p) => ({ ...p, api_key: "" }));
-  if (providers.value.length === 0) {
-    providers.value = [{ name: "", base_url: "", api: "openai-completions", model: "", context: 0, key_set: false, api_key: "" }];
-  }
-  showSettings.value = true;
-  sidebarOpen.value = false;
-}
-
-function addProvider() {
-  providers.value.push({ name: "", base_url: "", api: "openai-completions", model: "", context: 0, key_set: false, api_key: "" });
-}
-
-function removeProvider(i: number) {
-  providers.value.splice(i, 1);
-  if (activeIdx.value >= providers.value.length) activeIdx.value = 0;
-}
-
-async function saveSettings() {
-  savingSettings.value = true;
-  settingsError.value = "";
-  try {
-    const clean = providers.value.map((p) => {
-      const out: Record<string, unknown> = {
-        name: p.name, base_url: p.base_url, api: p.api, model: p.model,
-        context: p.context || 0,
-      };
-      if (p.api_key) out.api_key = p.api_key;
-      return out;
-    });
-    const resp = await fetch("/api/models", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ providers: clean, active: activeIdx.value }),
-    });
-    if (!resp.ok) {
-      const j = await resp.json().catch(() => ({}));
-      settingsError.value = j.error ?? `HTTP ${resp.status}`;
-      return;
-    }
-    const tresp = await fetch("/api/tos/config", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        enabled: tos.value.enabled,
-        base_url: tos.value.base_url,
-        username: tos.value.username,
-        password: tos.value.password, // empty keeps stored
-      }),
-    });
-    if (!tresp.ok) {
-      const j = await tresp.json().catch(() => ({}));
-      settingsError.value = j.error ?? `HTTP ${tresp.status}`;
-      return;
-    }
-    showSettings.value = false;
-    clearChat();
-    currentModel.value = "";
-    await refreshConfigured();
-    refreshAvailableModels();
-  } finally {
-    savingSettings.value = false;
-  }
-}
-
 async function answerUI(id: string, value: unknown, cancelled = false) {
   chat.uiRequests = chat.uiRequests.filter((r) => r.id !== id);
   await fetch("/api/chat/ui-response", {
@@ -280,7 +204,7 @@ onBeforeUnmount(() => es?.close());
       </div>
       <div class="side-foot">
         <span class="conn" :data-on="chat.connected">{{ chat.connected ? "online" : "offline" }}</span>
-        <button class="side-item" @click="openSettings">⚙ Settings</button>
+        <button class="side-item" :data-active="tab === 'settings'" @click="tab = 'settings'; sidebarOpen = false">⚙ Settings</button>
       </div>
     </aside>
     <div class="sidebar-scrim" v-if="sidebarOpen" @click="sidebarOpen = false"></div>
@@ -288,19 +212,21 @@ onBeforeUnmount(() => es?.close());
     <main class="main">
       <header class="topbar">
         <button class="burger" @click="sidebarOpen = true">☰</button>
-        <span class="crumb">{{ tab === "skills" ? "Skills" : "Chat" }}</span>
+        <span class="crumb">{{ tab === "skills" ? "Skills" : tab === "settings" ? "Settings" : "Chat" }}</span>
         <span v-if="currentModel" class="model-chip">{{ currentModel }}</span>
       </header>
 
       <SkillsView v-if="tab === 'skills'" />
 
-      <template v-else>
+      <SettingsView v-else-if="tab === 'settings'" :providers="providers" :not-configured="notConfigured" @changed="refreshConfigured(); refreshAvailableModels()" />
+
+      <template v-else-if="tab === 'chat'">
         <div ref="listEl" class="list">
           <div v-if="chat.messages.length === 0 && chat.uiRequests.length === 0" class="empty">
             <div class="empty-logo">p<span>a</span>gent</div>
             <p>Ask anything about your NAS.</p>
             <p v-if="notConfigured" class="empty-sub">
-              First time? <button class="link" @click="openSettings">Configure a model</button> to start.
+              First time? <button class="link" @click="tab = 'settings'">Configure a model</button> to start.
             </p>
           </div>
 
@@ -327,7 +253,7 @@ onBeforeUnmount(() => es?.close());
                 </div>
               </div>
             </template>
-            <template v-else>
+            <template v-else-if="tab === 'chat'">
               <div class="sys">{{ m.text }}</div>
             </template>
           </div>
@@ -372,69 +298,6 @@ onBeforeUnmount(() => es?.close());
       </template>
     </main>
 
-    <div v-if="showSettings" class="modal-backdrop" @click.self="showSettings = false">
-      <div class="modal">
-        <h2>Models</h2>
-        <p class="hint">
-          Any OpenAI-compatible endpoint works (DeepSeek, Qwen, GLM, Kimi, Ollama,
-          vLLM, new-api…). Keys stay on the NAS and never reach the browser.
-          An empty key field keeps the stored one.
-        </p>
-        <div v-for="(p, i) in providers" :key="i" class="prov" :data-active="i === activeIdx">
-          <div class="prov-head">
-            <label class="radio"><input type="radio" :checked="i === activeIdx" @change="activeIdx = i" /> default</label>
-            <button class="ghost del" @click="removeProvider(i)">Remove</button>
-          </div>
-          <div class="grid2">
-            <label>Name<input v-model="p.name" placeholder="DeepSeek" /></label>
-            <label>Model ID<input v-model="p.model" placeholder="deepseek-chat" /></label>
-          </div>
-          <label>Base URL<input v-model="p.base_url" placeholder="https://api.deepseek.com/v1" /></label>
-          <div class="grid2">
-            <label>API key
-              <input v-model="p.api_key" type="password" :placeholder="p.key_set ? '(stored)' : 'sk-…'" />
-            </label>
-            <label>API type
-              <select v-model="p.api">
-                <option value="openai-completions">openai-completions</option>
-                <option value="openai-responses">openai-responses</option>
-                <option value="anthropic-messages">anthropic-messages</option>
-                <option value="google-generative-ai">google-generative-ai</option>
-              </select>
-            </label>
-          </div>
-          <label>Context window (tokens, optional)
-            <input v-model.number="p.context" type="number" min="1024" placeholder="128000" />
-          </label>
-        </div>
-        <button class="ghost add" @click="addProvider">＋ Add provider</button>
-
-        <h2 style="margin-top:.6rem">TOS system access <span class="badge-exp">experimental, read-only</span></h2>
-        <p class="hint">
-          Let the agent answer questions about this NAS itself (installed apps,
-          storage volumes) using your TOS account. Credentials stay local.
-        </p>
-        <label class="radio" style="flex-direction:row;align-items:center;gap:.4rem">
-          <input type="checkbox" v-model="tos.enabled" /> Enable TOS tools
-        </label>
-        <template v-if="tos.enabled">
-          <div class="grid2">
-            <label>TOS username<input v-model="tos.username" placeholder="admin" /></label>
-            <label>TOS password
-              <input v-model="tos.password" type="password" :placeholder="tos.password_set ? '(stored)' : '…'" />
-            </label>
-          </div>
-          <label>TOS base URL<input v-model="tos.base_url" placeholder="http://127.0.0.1:8181" /></label>
-        </template>
-        <p v-if="settingsError" class="error">{{ settingsError }}</p>
-        <div class="modal-actions">
-          <button class="ghost" @click="showSettings = false">Cancel</button>
-          <button class="primary" :disabled="savingSettings || providers.length === 0" @click="saveSettings">
-            {{ savingSettings ? "Saving…" : "Save" }}
-          </button>
-        </div>
-      </div>
-    </div>
   </div>
 </template>
 
@@ -451,8 +314,8 @@ export default {
 </script>
 
 <style>
-:root {
-  color-scheme: light dark;
+:root, [data-theme="light"] {
+  color-scheme: light;
   --bg: #ffffff;
   --bg-side: #f9f9f9;
   --bg-hover: #ececec;
@@ -464,8 +327,21 @@ export default {
   --danger: #b3261e;
   --warn: #d97706;
 }
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #212121;
+  --bg-side: #171717;
+  --bg-hover: #2f2f2f;
+  --bubble: #2f2f2f;
+  --text: #ececec;
+  --text-dim: #9b9b9b;
+  --border: #363636;
+  --danger: #f87171;
+  --warn: #fbbf24;
+}
 @media (prefers-color-scheme: dark) {
-  :root {
+  [data-theme="system"] {
+    color-scheme: dark;
     --bg: #212121;
     --bg-side: #171717;
     --bg-hover: #2f2f2f;
