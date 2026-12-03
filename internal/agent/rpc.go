@@ -62,45 +62,59 @@ type Session struct {
 	logger *slog.Logger
 }
 
-// Spawn starts a pi RPC child. piPath is the standalone binary, bridgePath
-// the compiled extension, workDir the managed directory the agent may touch.
-// defaultModel ("provider/model", may be empty) pins the model pi uses; the
-// host passes the configured active provider so a fresh child never falls
-// back to pi's built-in default.
-// The child outlives the calling context; use Close to stop it.
-func Spawn(piPath, bridgePath, sessionsDir, workDir, hostURL, agentDir, defaultModel string, logger *slog.Logger) (*Session, error) {
+// SpawnOptions describes one pi RPC child.
+type SpawnOptions struct {
+	PiPath      string
+	BridgePath  string
+	SessionsDir string // persisted-conversation directory
+	WorkDir     string // the managed directory the agent may touch
+	HostURL     string // loopback host URL the bridge extension calls back to
+	AgentDir    string // pi's agent dir (models.json, settings)
+	Model       string // "provider/model" pin; empty lets pi pick its default
+	NoSession   bool   // fire-and-forget runs: leave no session files behind
+}
+
+// Spawn starts a pi RPC child. The child outlives the calling context; use
+// Close to stop it.
+func Spawn(o SpawnOptions, logger *slog.Logger) (*Session, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	if _, err := os.Stat(piPath); err != nil {
+	if _, err := os.Stat(o.PiPath); err != nil {
 		return nil, fmt.Errorf("pi binary: %w", err)
 	}
-	if err := os.MkdirAll(workDir, 0o755); err != nil {
+	if err := os.MkdirAll(o.WorkDir, 0o755); err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(agentDir, 0o755); err != nil {
+	if err := os.MkdirAll(o.AgentDir, 0o755); err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(sessionsDir, 0o755); err != nil {
+	if err := os.MkdirAll(o.SessionsDir, 0o755); err != nil {
 		return nil, err
 	}
 
 	runCtx, cancel := context.WithCancel(context.Background())
 	args := []string{
 		"--mode", "rpc",
-		"--session-dir", sessionsDir, // persist conversations (multi-session)
-		"-e", bridgePath,
+		"-e", o.BridgePath,
 	}
-	if defaultModel != "" {
-		args = append(args, "--model", defaultModel)
+	if o.NoSession {
+		// scheduled prompts otherwise drop one JSONL per run into the
+		// sessions directory, flooding the sidebar with ghost chats
+		args = append(args, "--no-session")
+	} else {
+		args = append(args, "--session-dir", o.SessionsDir)
 	}
-	cmd := exec.CommandContext(runCtx, piPath, args...)
-	cmd.Dir = workDir
+	if o.Model != "" {
+		args = append(args, "--model", o.Model)
+	}
+	cmd := exec.CommandContext(runCtx, o.PiPath, args...)
+	cmd.Dir = o.WorkDir
 	cmd.Env = append(os.Environ(),
-		"PI_CODING_AGENT_DIR="+agentDir,
-		"PAGENT_HOST_URL="+hostURL,
+		"PI_CODING_AGENT_DIR="+o.AgentDir,
+		"PAGENT_HOST_URL="+o.HostURL,
 		"PAGENT_TRUST_AUTO=yes",
-		"PAGENT_ROOT_DIR="+workDir,
+		"PAGENT_ROOT_DIR="+o.WorkDir,
 		"PI_OFFLINE=1", // no update checks or catalog refresh from pi.dev
 	)
 
@@ -257,20 +271,20 @@ func (s *Session) PromptAndWait(ctx context.Context, message string, maxWait tim
 			if !ok {
 				return text.String(), errors.New("session closed while waiting")
 			}
+			// pi's native message_update events carry assistantMessageEvent
+			// as a TOP-LEVEL field (the SSE bridge forwards them verbatim)
 			var ev struct {
-				Type          string `json:"type"`
-				MessageUpdate struct {
-					AssistantMessageEvent struct {
-						Type  string `json:"type"`
-						Delta string `json:"delta"`
-					} `json:"assistantMessageEvent"`
-				} `json:"message_update"`
+				Type                  string `json:"type"`
+				AssistantMessageEvent struct {
+					Type  string `json:"type"`
+					Delta string `json:"delta"`
+				} `json:"assistantMessageEvent"`
 			}
 			if json.Unmarshal(raw, &ev) != nil {
 				continue
 			}
-			if ev.Type == "message_update" && ev.MessageUpdate.AssistantMessageEvent.Type == "text_delta" {
-				text.WriteString(ev.MessageUpdate.AssistantMessageEvent.Delta)
+			if ev.Type == "message_update" && ev.AssistantMessageEvent.Type == "text_delta" {
+				text.WriteString(ev.AssistantMessageEvent.Delta)
 			}
 			if ev.Type == "agent_settled" {
 				return text.String(), nil
@@ -592,7 +606,15 @@ func (m *Manager) Get() (*Session, error) {
 			return m.session, nil
 		}
 	}
-	s, err := Spawn(m.piPath, m.bridgePath, m.sessionsDir, m.workDir, m.hostURL, m.agentDir, m.defaultModel, m.logger)
+	s, err := Spawn(SpawnOptions{
+		PiPath:      m.piPath,
+		BridgePath:  m.bridgePath,
+		SessionsDir: m.sessionsDir,
+		WorkDir:     m.workDir,
+		HostURL:     m.hostURL,
+		AgentDir:    m.agentDir,
+		Model:       m.defaultModel,
+	}, m.logger)
 	if err != nil {
 		return nil, err
 	}

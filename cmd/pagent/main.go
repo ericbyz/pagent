@@ -118,8 +118,13 @@ func serve(args []string) error {
 		if err != nil {
 			return "", err
 		}
-		sess, err := agent.Spawn(cfg.PiBinary, cfg.BridgePath, cfg.SessionsDir, cfg.WorkDir,
-			hostURL, cfg.AgentDir, cur.DefaultModelID(), logger)
+		// NoSession: a scheduled prompt must not drop a JSONL into the
+		// sessions directory every run
+		sess, err := agent.Spawn(agent.SpawnOptions{
+			PiPath: cfg.PiBinary, BridgePath: cfg.BridgePath, SessionsDir: cfg.SessionsDir,
+			WorkDir: cfg.WorkDir, HostURL: hostURL, AgentDir: cfg.AgentDir,
+			Model: cur.DefaultModelID(), NoSession: true,
+		}, logger)
 		if err != nil {
 			return "", err
 		}

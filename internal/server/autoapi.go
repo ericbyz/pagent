@@ -86,7 +86,12 @@ func (s *Server) handleAutomationsRun(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
-	sess, err := agent.Spawn(s.cfg.PiBinary, s.cfg.BridgePath, s.cfg.SessionsDir, s.cfg.WorkDir, s.hostURL(), s.cfg.AgentDir, cur.DefaultModelID(), slog.Default())
+	// NoSession: a run-now must not create a conversation in the sidebar
+	sess, err := agent.Spawn(agent.SpawnOptions{
+		PiPath: s.cfg.PiBinary, BridgePath: s.cfg.BridgePath, SessionsDir: s.cfg.SessionsDir,
+		WorkDir: s.cfg.WorkDir, HostURL: s.hostURL(), AgentDir: s.cfg.AgentDir,
+		Model: cur.DefaultModelID(), NoSession: true,
+	}, slog.Default())
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
