@@ -8,12 +8,14 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
 	"github.com/ericbyz/pagent/internal/agent"
@@ -84,6 +86,16 @@ func serve(args []string) error {
 	}
 	// point pi at the builtin skill layer (installed layer = agentDir/skills)
 	server.EnsurePiSkillsSettings(cfg.AgentDir, cfg.BuiltinSkillsDir)
+
+	// a runtime policy override (written by Settings) wins over config.json
+	if data, err := os.ReadFile(filepath.Join(cfg.DataDir, "policy.override.json")); err == nil {
+		var ov config.Config
+		if json.Unmarshal(data, &ov) == nil && ov.PolicyPreset != "" {
+			cfg.PolicyPreset = ov.PolicyPreset
+			cfg.PolicyAllow = ov.PolicyAllow
+			cfg.PolicyDeny = ov.PolicyDeny
+		}
+	}
 
 	manager := agent.NewManager(cfg.PiBinary, cfg.BridgePath, cfg.SessionsDir, cfg.WorkDir, cfg.AgentDir,
 		fmt.Sprintf("http://127.0.0.1:%d", cfg.Port), logger)

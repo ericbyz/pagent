@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { computed, onMounted, ref } from "vue";
 import PSelect from "./pSelect.vue";
 import PToggle from "./pToggle.vue";
 
@@ -14,44 +14,61 @@ interface Provider {
   api_key?: string;
 }
 
-const emit = defineEmits<{ changed: [] }>();
+const emit = defineEmits<{ changed: []; gotoSkills: [] }>();
 
-const list = ref<Provider[]>([]);
-const activeIdx = ref(0);
-const error = ref("");
-const saving = ref(false);
-const savedFlash = ref("");
+// ---- navigation ----
+const search = ref("");
+const active = ref("appearance");
 
+const navGroups = computed(() => {
+  const q = search.value.trim().toLowerCase();
+  const groups = [
+    {
+      label: "基础设置",
+      items: [
+        { key: "general", label: "常规", icon: "⚙️" },
+        { key: "appearance", label: "外观", icon: "🎨" },
+        { key: "models", label: "模型设置", icon: "📦" },
+        { key: "tos", label: "TOS 系统", icon: "🖥️" },
+      ],
+    },
+    {
+      label: "Agent 能力",
+      items: [
+        { key: "policy", label: "安全与策略", icon: "🛡️" },
+        { key: "skills-link", label: "技能", icon: "🧩", link: true },
+      ],
+    },
+    {
+      label: "其他",
+      items: [{ key: "about", label: "关于", icon: "ℹ️" }],
+    },
+  ];
+  if (!q) return groups;
+  return groups
+    .map((g) => ({ ...g, items: g.items.filter((i) => i.label.toLowerCase().includes(q)) }))
+    .filter((g) => g.items.length > 0);
+});
+
+function navTo(item: { key: string; link?: boolean }) {
+  if (item.link) {
+    emit("gotoSkills");
+    return;
+  }
+  active.value = item.key;
+}
+
+// ---- appearance ----
 const theme = ref("system");
 const fontSize = ref(15);
-
-const tos = ref({ enabled: false, base_url: "", username: "", password: "", password_set: false });
-
-const versionInfo = ref<{ version: string; pi: string } | null>(null);
-
 function applyTheme() {
   const root = document.documentElement;
   root.dataset.theme = theme.value;
   root.style.fontSize = fontSize.value + "px";
 }
-
-function onThemeChange() {
-  applyTheme();
-  persistUiPrefs();
-}
-
-function onFontSizeChange() {
-  const n = Number(fontSize.value);
-  if (Number.isFinite(n) && n >= 12 && n <= 20) {
-    applyTheme();
-    persistUiPrefs();
-  }
-}
-
 function persistUiPrefs() {
   localStorage.setItem("pagent-ui", JSON.stringify({ theme: theme.value, fontSize: fontSize.value }));
 }
-
 function loadUiPrefs() {
   try {
     const saved = JSON.parse(localStorage.getItem("pagent-ui") ?? "");
@@ -63,6 +80,39 @@ function loadUiPrefs() {
   applyTheme();
 }
 
+// ---- models ----
+const list = ref<Provider[]>([]);
+const activeIdx = ref(0);
+const emptyProvider = (): Provider => ({
+  name: "", base_url: "", api: "openai-completions", model: "",
+  context: 0, key_set: false, api_key: "",
+});
+
+async function loadModels() {
+  try {
+    const resp = await fetch("/api/models");
+    if (!resp.ok) return;
+    const cfg = await resp.json();
+    list.value = ((cfg.providers ?? []) as Provider[]).map((p) => ({ ...p, api_key: "" }));
+    activeIdx.value = cfg.active ?? 0;
+    if (list.value.length === 0) list.value = [emptyProvider()];
+  } catch {
+    /* host offline */
+  }
+}
+
+function addProvider() {
+  list.value.push(emptyProvider());
+  activeIdx.value = list.value.length - 1;
+}
+
+function removeProvider(i: number) {
+  list.value.splice(i, 1);
+  if (activeIdx.value >= list.value.length) activeIdx.value = 0;
+}
+
+// ---- TOS ----
+const tos = ref({ enabled: false, base_url: "http://127.0.0.1:8181", username: "", password: "", password_set: false });
 async function loadTOS() {
   try {
     const resp = await fetch("/api/tos/config");
@@ -75,6 +125,23 @@ async function loadTOS() {
   }
 }
 
+// ---- policy ----
+const policyForm = ref({ preset: "balanced", allow: "", deny: "" });
+async function loadPolicy() {
+  try {
+    const resp = await fetch("/api/policy");
+    if (!resp.ok) return;
+    const p = await resp.json();
+    policyForm.value.preset = p.preset ?? "balanced";
+    policyForm.value.allow = (p.allow ?? []).join(", ");
+    policyForm.value.deny = (p.deny ?? []).join(", ");
+  } catch {
+    /* ignore */
+  }
+}
+
+// ---- about ----
+const versionInfo = ref<{ version: string; pi: string } | null>(null);
 async function loadVersion() {
   try {
     const resp = await fetch("/api/version");
@@ -84,11 +151,19 @@ async function loadVersion() {
   }
 }
 
-async function saveModels() {
+// ---- save ----
+const error = ref("");
+const savedFlash = ref("");
+const saving = ref(false);
+
+async function save() {
   saving.value = true;
   error.value = "";
   savedFlash.value = "";
   try {
+    persistUiPrefs();
+    applyTheme();
+
     const clean = list.value.map((p) => {
       const out: Record<string, unknown> = {
         name: p.name, base_url: p.base_url, api: p.api, model: p.model,
@@ -97,7 +172,7 @@ async function saveModels() {
       if (p.api_key) out.api_key = p.api_key;
       return out;
     });
-    const resp = await fetch("/api/models", {
+    let resp = await fetch("/api/models", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ providers: clean, active: activeIdx.value }),
@@ -107,20 +182,23 @@ async function saveModels() {
       error.value = j.error ?? `HTTP ${resp.status}`;
       return;
     }
-    savedFlash.value = "chat model saved";
-    emit("changed");
-    await loadModels(); // re-sync: clears edited key fields, reflects storage
-  } finally {
-    saving.value = false;
-  }
-}
 
-async function saveTOS() {
-  saving.value = true;
-  error.value = "";
-  savedFlash.value = "";
-  try {
-    const resp = await fetch("/api/tos/config", {
+    resp = await fetch("/api/policy", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        preset: policyForm.value.preset,
+        allow: policyForm.value.allow.split(",").map((s) => s.trim()).filter(Boolean),
+        deny: policyForm.value.deny.split(",").map((s) => s.trim()).filter(Boolean),
+      }),
+    });
+    if (!resp.ok) {
+      const j = await resp.json().catch(() => ({}));
+      error.value = j.error ?? `HTTP ${resp.status}`;
+      return;
+    }
+
+    resp = await fetch("/api/tos/config", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -135,208 +213,288 @@ async function saveTOS() {
       error.value = j.error ?? `HTTP ${resp.status}`;
       return;
     }
-    savedFlash.value = "TOS settings saved";
+
+    savedFlash.value = "已保存";
+    emit("changed");
+    await loadModels(); // re-sync key fields
   } finally {
     saving.value = false;
   }
 }
 
-function addProvider() {
-  list.value.push(emptyProvider());
-  activeIdx.value = list.value.length - 1;
-}
-
-function removeProvider(i: number) {
-  list.value.splice(i, 1);
-  if (activeIdx.value >= list.value.length) activeIdx.value = 0;
-}
-
-const emptyProvider = (): Provider => ({
-  name: "", base_url: "", api: "openai-completions", model: "",
-  context: 0, key_set: false, api_key: "",
-});
-
-// Self-sufficient: fetch the stored config here instead of relying on the
-// parent's async load, otherwise a fast open after refresh shows an empty
-// form (and saving it would wipe the real config).
-async function loadModels() {
-  try {
-    const resp = await fetch("/api/models");
-    if (!resp.ok) return;
-    const cfg = await resp.json();
-    list.value = ((cfg.providers ?? []) as Provider[]).map((p) => ({ ...p, api_key: "" }));
-    activeIdx.value = cfg.active ?? 0;
-    if (list.value.length === 0) list.value = [emptyProvider()];
-  } catch {
-    /* host offline */
-  }
-}
-
 onMounted(async () => {
   loadUiPrefs();
-  await loadModels();
-  await loadTOS();
-  await loadVersion();
+  await Promise.all([loadModels(), loadTOS(), loadPolicy(), loadVersion()]);
 });
 </script>
 
 <template>
   <div class="settings-page">
-    <!-- interface -->
-    <section class="s-section">
-      <h2>界面设置</h2>
-      <p class="s-desc">设置应用主题和界面文字大小。</p>
-      <div class="s-card">
-        <div class="s-row">
-          <div class="s-info">
-            <div class="s-title">界面主题</div>
-            <div class="s-sub">选择浅色、深色或跟随系统主题。</div>
-          </div>
-          <p-select
-            :model-value="theme"
-            :options="[
-              { value: 'system', label: '🌐 跟随系统' },
-              { value: 'light', label: '☀️ 浅色' },
-              { value: 'dark', label: '🌙 深色' },
-            ]"
-            @update:model-value="theme = $event; onThemeChange()"
-          />
-        </div>
-        <div class="s-row">
-          <div class="s-info">
-            <div class="s-title">界面字号</div>
-            <div class="s-sub">调整应用界面的文字大小，图标和布局尺寸不受影响。</div>
-          </div>
-          <div class="s-input-unit">
-            <input class="s-input num" v-model.number="fontSize" type="number" min="12" max="20" @change="onFontSizeChange" />
-            <span class="unit">px</span>
-          </div>
-        </div>
+    <aside class="set-nav">
+      <div class="search-wrap">
+        <span class="search-icon">🔍</span>
+        <input v-model="search" class="search" placeholder="搜索设置" />
       </div>
-    </section>
-
-    <!-- chat models -->
-    <section class="s-section">
-      <h2>聊天模型</h2>
-      <p class="s-desc">
-        配置任意 OpenAI 兼容端点(DeepSeek、Qwen、GLM、Kimi、Ollama、vLLM、new-api…)。
-        API 密钥保存在 NAS 本地,不会回传浏览器;密钥留空表示沿用已存值。
-        <template v-if="list.length === 1 && !list[0].base_url">当前尚未配置可用模型,请在下方填写。</template>
-      </p>
-      <div class="s-card" v-for="(p, i) in list" :key="i" :data-active="i === activeIdx">
-        <div class="s-row">
-          <div class="s-info">
-            <div class="s-title">
-              <label class="radio"><input type="radio" :checked="i === activeIdx" @change="activeIdx = i" /> 默认模型</label>
-            </div>
-            <div class="s-sub">对话默认使用此端点。</div>
-          </div>
-          <button class="ghost danger-text" @click="removeProvider(i)">删除</button>
-        </div>
-        <div class="s-row">
-          <div class="s-info"><div class="s-title">显示名称</div><div class="s-sub">界面上展示的名字。</div></div>
-          <input class="s-input" v-model="p.name" placeholder="DeepSeek" />
-        </div>
-        <div class="s-row">
-          <div class="s-info"><div class="s-title">模型 ID</div><div class="s-sub">发送给 API 的模型标识。</div></div>
-          <input class="s-input" v-model="p.model" placeholder="deepseek-chat" />
-        </div>
-        <div class="s-row">
-          <div class="s-info"><div class="s-title">Base URL</div><div class="s-sub">OpenAI 兼容端点地址。</div></div>
-          <input class="s-input" v-model="p.base_url" placeholder="https://api.deepseek.com/v1" />
-        </div>
-        <div class="s-row">
-          <div class="s-info"><div class="s-title">API 密钥</div><div class="s-sub">{{ p.key_set ? "已保存,留空沿用。" : "保存在 NAS 本地。" }}</div></div>
-          <input class="s-input" v-model="p.api_key" type="password" :placeholder="p.key_set ? '(已存储)' : 'sk-…'" />
-        </div>
-        <div class="s-row">
-          <div class="s-info"><div class="s-title">接口协议</div><div class="s-sub">端点使用的 API 类型。</div></div>
-          <p-select
-            :model-value="p.api"
-            :options="[
-              { value: 'openai-completions', label: 'openai-completions' },
-              { value: 'openai-responses', label: 'openai-responses' },
-              { value: 'anthropic-messages', label: 'anthropic-messages' },
-              { value: 'google-generative-ai', label: 'google-generative-ai' },
-            ]"
-            @update:model-value="p.api = $event"
-          />
-        </div>
-        <div class="s-row">
-          <div class="s-info"><div class="s-title">上下文窗口</div><div class="s-sub">令牌数,留空用默认 128000。</div></div>
-          <div class="s-input-unit">
-            <input class="s-input num" v-model.number="p.context" type="number" min="1024" placeholder="128000" />
-            <span class="unit">tok</span>
-          </div>
-        </div>
+      <div v-for="g in navGroups" :key="g.label" class="nav-group">
+        <div class="nav-group-label">{{ g.label }}</div>
+        <button
+          v-for="item in g.items" :key="item.key"
+          class="nav-item" :data-active="active === item.key"
+          @click="navTo(item)"
+        >
+          <span class="nav-icon">{{ item.icon }}</span>
+          {{ item.label }}
+          <span v-if="item.link" class="nav-ext">↗</span>
+        </button>
       </div>
-      <button class="ghost add-btn" @click="addProvider">＋ 添加模型</button>
-    </section>
+    </aside>
 
-    <!-- TOS -->
-    <section class="s-section">
-      <h2>TOS 系统访问</h2>
-      <p class="s-desc">让 pagent 回答关于本机系统的问题(已装应用、存储卷)。实验特性,默认关闭,凭据只保存在 NAS 本地。</p>
-      <div class="s-card">
-        <div class="s-row">
-          <div class="s-info">
-            <div class="s-title">启用 TOS 工具</div>
-            <div class="s-sub">开启后 agent 可查询已装应用与存储卷(只读)。</div>
-          </div>
-          <p-toggle v-model="tos.enabled" />
-        </div>
-        <template v-if="tos.enabled">
-          <div class="s-row">
-            <div class="s-info"><div class="s-title">TOS 用户名</div><div class="s-sub">用于登录本机 TOS 接口。</div></div>
-            <input class="s-input" v-model="tos.username" placeholder="admin" />
-          </div>
-          <div class="s-row">
-            <div class="s-info"><div class="s-title">TOS 密码</div><div class="s-sub">{{ tos.password_set ? "已保存,留空沿用。" : "保存在 NAS 本地。" }}</div></div>
-            <input class="s-input" v-model="tos.password" type="password" :placeholder="tos.password_set ? '(已存储)' : '…'" />
-          </div>
-          <div class="s-row">
-            <div class="s-info"><div class="s-title">TOS 地址</div><div class="s-sub">通常保持默认本机地址。</div></div>
-            <input class="s-input" v-model="tos.base_url" placeholder="http://127.0.0.1:8181" />
-          </div>
-        </template>
-      </div>
-    </section>
-
-    <!-- about -->
-    <section class="s-section">
-      <h2>关于</h2>
-      <div class="s-card">
-        <div class="s-row">
-          <div class="s-info"><div class="s-title">pagent 版本</div><div class="s-sub">宿主程序版本。</div></div>
-          <span class="s-value">{{ versionInfo?.version ?? "—" }}</span>
-        </div>
-        <div class="s-row">
-          <div class="s-info"><div class="s-title">pi 运行时</div><div class="s-sub">内嵌的 agent 内核版本。</div></div>
-          <span class="s-value">{{ versionInfo?.pi ?? "—" }}</span>
-        </div>
-        <div class="s-row">
-          <div class="s-info"><div class="s-title">项目主页</div><div class="s-sub">问题反馈与文档。</div></div>
-          <a class="s-value link" href="https://github.com/ericbyz/pagent" target="_blank">ericbyz/pagent</a>
-        </div>
-      </div>
-    </section>
-
-    <div class="save-bar">
+    <div class="set-panel">
       <span v-if="savedFlash" class="saved">{{ savedFlash }}</span>
       <span v-if="error" class="err">{{ error }}</span>
-      <button class="primary" :disabled="saving" @click="saveModels(); saveTOS()">
-        {{ saving ? "保存中…" : "保存设置" }}
-      </button>
+
+      <!-- 常规 -->
+      <template v-if="active === 'general'">
+        <section class="s-section">
+          <h2>常规</h2>
+          <p class="s-desc">关于 pagent 与内嵌运行时的基本信息。</p>
+          <div class="s-card">
+            <div class="s-row">
+              <div class="s-info"><div class="s-title">pagent 版本</div><div class="s-sub">宿主程序版本。</div></div>
+              <span class="s-value">{{ versionInfo?.version ?? "—" }}</span>
+            </div>
+            <div class="s-row">
+              <div class="s-info"><div class="s-title">pi 运行时</div><div class="s-sub">内嵌的 agent 内核版本。</div></div>
+              <span class="s-value">{{ versionInfo?.pi ?? "—" }}</span>
+            </div>
+            <div class="s-row">
+              <div class="s-info"><div class="s-title">项目主页</div><div class="s-sub">问题反馈与文档。</div></div>
+              <a class="s-value link" href="https://github.com/ericbyz/pagent" target="_blank">ericbyz/pagent</a>
+            </div>
+          </div>
+        </section>
+      </template>
+
+      <!-- 外观 -->
+      <template v-else-if="active === 'appearance'">
+        <section class="s-section">
+          <h2>外观</h2>
+          <p class="s-desc">设置应用主题和界面文字大小。</p>
+          <div class="s-card">
+            <div class="s-row">
+              <div class="s-info">
+                <div class="s-title">界面主题</div>
+                <div class="s-sub">选择浅色、深色或跟随系统主题。</div>
+              </div>
+              <p-select
+                :model-value="theme"
+                :options="[
+                  { value: 'system', label: '🌐 跟随系统' },
+                  { value: 'light', label: '☀️ 浅色' },
+                  { value: 'dark', label: '🌙 深色' },
+                ]"
+                @update:model-value="theme = $event; applyTheme(); persistUiPrefs()"
+              />
+            </div>
+            <div class="s-row">
+              <div class="s-info">
+                <div class="s-title">界面字号</div>
+                <div class="s-sub">调整应用界面的文字大小，图标和布局尺寸不受影响。</div>
+              </div>
+              <div class="s-input-unit">
+                <input class="s-input num" v-model.number="fontSize" type="number" min="12" max="20" @change="applyTheme(); persistUiPrefs()" />
+                <span class="unit">px</span>
+              </div>
+            </div>
+          </div>
+        </section>
+      </template>
+
+      <!-- 模型设置 -->
+      <template v-else-if="active === 'models'">
+        <section class="s-section">
+          <h2>模型设置</h2>
+          <p class="s-desc">
+            配置任意 OpenAI 兼容端点（DeepSeek、Qwen、GLM、Kimi、Ollama、vLLM、new-api…）。
+            密钥保存在 NAS 本地；密钥留空表示沿用已存值。勾选"默认"的端点用于新对话。
+          </p>
+          <div class="s-card" v-for="(p, i) in list" :key="i" :data-active="i === activeIdx">
+            <div class="s-row">
+              <div class="s-info">
+                <div class="s-title"><label class="radio"><input type="radio" :checked="i === activeIdx" @change="activeIdx = i" /> 默认模型</label></div>
+                <div class="s-sub">新对话默认使用此端点。</div>
+              </div>
+              <button class="ghost danger-text" @click="removeProvider(i)">删除</button>
+            </div>
+            <div class="s-row">
+              <div class="s-info"><div class="s-title">显示名称</div><div class="s-sub">界面上展示的名字。</div></div>
+              <input class="s-input" v-model="p.name" placeholder="DeepSeek" />
+            </div>
+            <div class="s-row">
+              <div class="s-info"><div class="s-title">模型 ID</div><div class="s-sub">发送给 API 的模型标识。</div></div>
+              <input class="s-input" v-model="p.model" placeholder="deepseek-chat" />
+            </div>
+            <div class="s-row">
+              <div class="s-info"><div class="s-title">Base URL</div><div class="s-sub">OpenAI 兼容端点地址。</div></div>
+              <input class="s-input" v-model="p.base_url" placeholder="https://api.deepseek.com/v1" />
+            </div>
+            <div class="s-row">
+              <div class="s-info"><div class="s-title">API 密钥</div><div class="s-sub">{{ p.key_set ? "已保存，留空沿用。" : "保存在 NAS 本地。" }}</div></div>
+              <input class="s-input" v-model="p.api_key" type="password" :placeholder="p.key_set ? '(已存储)' : 'sk-…'" />
+            </div>
+            <div class="s-row">
+              <div class="s-info"><div class="s-title">接口协议</div><div class="s-sub">端点使用的 API 类型。</div></div>
+              <p-select
+                :model-value="p.api"
+                :options="[
+                  { value: 'openai-completions', label: 'openai-completions' },
+                  { value: 'openai-responses', label: 'openai-responses' },
+                  { value: 'anthropic-messages', label: 'anthropic-messages' },
+                  { value: 'google-generative-ai', label: 'google-generative-ai' },
+                ]"
+                @update:model-value="p.api = $event"
+              />
+            </div>
+            <div class="s-row">
+              <div class="s-info"><div class="s-title">上下文窗口</div><div class="s-sub">令牌数，留空用默认 128000。</div></div>
+              <div class="s-input-unit">
+                <input class="s-input num" v-model.number="p.context" type="number" min="1024" placeholder="128000" />
+                <span class="unit">tok</span>
+              </div>
+            </div>
+          </div>
+          <button class="ghost add-btn" @click="addProvider">＋ 添加模型</button>
+        </section>
+      </template>
+
+      <!-- TOS -->
+      <template v-else-if="active === 'tos'">
+        <section class="s-section">
+          <h2>TOS 系统访问</h2>
+          <p class="s-desc">让 pagent 回答关于本机系统的问题（已装应用、存储卷）。实验特性，默认关闭，凭据只保存在 NAS 本地。</p>
+          <div class="s-card">
+            <div class="s-row">
+              <div class="s-info">
+                <div class="s-title">启用 TOS 工具</div>
+                <div class="s-sub">开启后 agent 可查询已装应用与存储卷（只读）。</div>
+              </div>
+              <p-toggle v-model="tos.enabled" />
+            </div>
+            <template v-if="tos.enabled">
+              <div class="s-row">
+                <div class="s-info"><div class="s-title">TOS 用户名</div><div class="s-sub">用于登录本机 TOS 接口。</div></div>
+                <input class="s-input" v-model="tos.username" placeholder="admin" />
+              </div>
+              <div class="s-row">
+                <div class="s-info"><div class="s-title">TOS 密码</div><div class="s-sub">{{ tos.password_set ? "已保存，留空沿用。" : "保存在 NAS 本地。" }}</div></div>
+                <input class="s-input" v-model="tos.password" type="password" :placeholder="tos.password_set ? '(已存储)' : '…'" />
+              </div>
+              <div class="s-row">
+                <div class="s-info"><div class="s-title">TOS 地址</div><div class="s-sub">通常保持默认本机地址。</div></div>
+                <input class="s-input" v-model="tos.base_url" placeholder="http://127.0.0.1:8181" />
+              </div>
+            </template>
+          </div>
+        </section>
+      </template>
+
+      <!-- 策略 -->
+      <template v-else-if="active === 'policy'">
+        <section class="s-section">
+          <h2>安全与策略</h2>
+          <p class="s-desc">控制 agent 使用工具的权限级别。写操作和删除在所有级别下都会请求用户确认。</p>
+          <div class="s-card">
+            <div class="s-row">
+              <div class="s-info">
+                <div class="s-title">策略级别</div>
+                <div class="s-sub">read-only：只允许读取；balanced：写入需确认（推荐）；full：除拒绝清单外全部放行。</div>
+              </div>
+              <p-select
+                :model-value="policyForm.preset"
+                :options="[
+                  { value: 'read-only', label: 'read-only（只读）' },
+                  { value: 'balanced', label: 'balanced（均衡）' },
+                  { value: 'full', label: 'full（完全控制）' },
+                ]"
+                @update:model-value="policyForm.preset = $event"
+              />
+            </div>
+            <div class="s-row">
+              <div class="s-info"><div class="s-title">允许清单</div><div class="s-sub">逗号分隔的工具名，始终放行。</div></div>
+              <input class="s-input" v-model="policyForm.allow" placeholder="pagent_host_info" />
+            </div>
+            <div class="s-row">
+              <div class="s-info"><div class="s-title">拒绝清单</div><div class="s-sub">逗号分隔的工具名，始终拒绝（优先级最高）。</div></div>
+              <input class="s-input" v-model="policyForm.deny" placeholder="bash" />
+            </div>
+          </div>
+        </section>
+      </template>
+
+      <!-- 关于 -->
+      <template v-else-if="active === 'about'">
+        <section class="s-section">
+          <h2>关于</h2>
+          <p class="s-desc">pagent 与内嵌运行时的基本信息。</p>
+          <div class="s-card">
+            <div class="s-row">
+              <div class="s-info"><div class="s-title">pagent 版本</div><div class="s-sub">宿主程序版本。</div></div>
+              <span class="s-value">{{ versionInfo?.version ?? "—" }}</span>
+            </div>
+            <div class="s-row">
+              <div class="s-info"><div class="s-title">pi 运行时</div><div class="s-sub">内嵌的 agent 内核版本。</div></div>
+              <span class="s-value">{{ versionInfo?.pi ?? "—" }}</span>
+            </div>
+            <div class="s-row">
+              <div class="s-info"><div class="s-title">项目主页</div><div class="s-sub">问题反馈与文档。</div></div>
+              <a class="s-value link" href="https://github.com/ericbyz/pagent" target="_blank">ericbyz/pagent</a>
+            </div>
+          </div>
+        </section>
+      </template>
+
+      <div class="save-row" v-if="active !== 'general' && active !== 'about'">
+        <button class="primary" :disabled="saving" @click="save">
+          {{ saving ? "保存中…" : "保存设置" }}
+        </button>
+      </div>
     </div>
   </div>
 </template>
 
 <style scoped>
-.settings-page {
+.settings-page { flex: 1; display: flex; min-height: 0; }
+.set-nav {
+  width: 13rem; flex-shrink: 0;
+  border-right: 1px solid var(--border);
+  padding: 1rem .6rem;
+  display: flex; flex-direction: column; gap: .8rem;
+  overflow-y: auto;
+}
+.search-wrap { position: relative; }
+.search-icon { position: absolute; left: .5rem; top: 50%; transform: translateY(-50%); font-size: .75rem; opacity: .6; }
+.search {
+  width: 100%; border: 1px solid var(--border); border-radius: .6rem;
+  background: var(--bg-side); color: inherit; font: inherit;
+  padding: .4rem .6rem .4rem 1.6rem; font-size: .85rem;
+}
+.search:focus { outline: none; border-color: var(--accent); }
+.nav-group { display: flex; flex-direction: column; gap: .05rem; }
+.nav-group-label { font-size: .72rem; color: var(--text-dim); padding: .3rem .5rem; }
+.nav-item {
+  display: flex; align-items: center; gap: .5rem;
+  text-align: left; padding: .45rem .6rem;
+  border-radius: .5rem; font-size: .9rem;
+}
+.nav-item:hover { background: var(--bg-hover); }
+.nav-item[data-active="true"] { background: var(--bg-hover); font-weight: 600; }
+.nav-icon { width: 1.2rem; text-align: center; }
+.nav-ext { margin-left: auto; color: var(--text-dim); font-size: .75rem; }
+.set-panel {
   flex: 1; overflow-y: auto;
-  width: 100%; max-width: 52rem; margin: 0 auto;
-  padding: 1.5rem 1.5rem 5rem;
+  padding: 1.4rem 2rem 3rem;
   display: flex; flex-direction: column; gap: 1.4rem;
+  min-width: 0;
 }
 .s-section h2 { margin: 0 0 .2rem; font-size: 1.05rem; }
 .s-desc { margin: 0 0 .7rem; font-size: .84rem; color: var(--text-dim); }
@@ -345,6 +503,7 @@ onMounted(async () => {
   border: 1px solid var(--border);
   border-radius: .9rem;
   padding: 0 .2rem;
+  margin-bottom: .7rem;
 }
 .s-card[data-active="true"] { border-color: var(--accent); }
 .s-row {
@@ -360,25 +519,20 @@ onMounted(async () => {
   background: var(--bg-side); color: inherit; font: inherit;
   padding: .4rem .6rem; width: 15rem; max-width: 45vw;
 }
-.s-input.num, .s-input-unit .s-input { width: 5.5rem; text-align: right; }
+.s-input.num { width: 5.5rem; text-align: right; }
 .s-input-unit { display: flex; align-items: center; gap: .35rem; }
 .unit { font-size: .8rem; color: var(--text-dim); }
 .s-value { font-size: .92rem; color: var(--text-dim); }
 .radio { display: flex; align-items: center; gap: .35rem; font-size: .85rem; }
 .add-btn { border: 1px dashed var(--border); border-radius: .7rem; padding: .55rem; width: 100%; }
 .danger-text { color: var(--danger); }
-.save-bar {
-  position: fixed; bottom: 1.2rem; right: 1.6rem;
-  display: flex; align-items: center; gap: .8rem;
-  background: var(--bg); border: 1px solid var(--border);
-  border-radius: .9rem; padding: .55rem .9rem;
-  box-shadow: 0 4px 16px rgba(0,0,0,.12);
-}
+.save-row { display: flex; justify-content: flex-end; }
+.primary { background: var(--accent); color: #fff; border-radius: .5rem; padding: .45rem 1.2rem; }
+.primary:disabled { opacity: .5; }
 .saved { color: var(--accent); font-size: .85rem; }
-.err { color: var(--danger); font-size: .85rem; max-width: 26rem; white-space: pre-wrap; }
-.link { color: var(--accent); }
+.err { color: var(--danger); font-size: .85rem; }
 @media (max-width: 48rem) {
-  .s-select, .s-input { width: 10rem; }
-  .settings-page { padding: 1rem 1rem 5rem; }
+  .set-nav { width: 9rem; }
+  .s-select, .s-input { width: 9rem; }
 }
 </style>

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/ericbyz/pagent/internal/agent"
@@ -23,7 +24,7 @@ import (
 // Server serves the JSON API under /api/ and the web UI from assets.
 type Server struct {
 	cfg       config.Config
-	policy    *policy.Engine
+	policy    atomic.Pointer[policy.Engine]
 	manager   *agent.Manager
 	modelPath string
 	nas       *nasfs.Service
@@ -40,14 +41,17 @@ func New(cfg config.Config, logger *slog.Logger, assets fs.FS, manager *agent.Ma
 	}
 	s := &Server{
 		cfg:       cfg,
-		policy:    policy.New(policy.Preset(cfg.PolicyPreset), cfg.PolicyAllow, cfg.PolicyDeny),
 		manager:   manager,
 		modelPath: cfg.ModelPath,
 		nas:       nas,
 		tosPath:   cfg.TOSConfigPath,
 	}
 
+	s.policy.Store(policy.New(policy.Preset(cfg.PolicyPreset), cfg.PolicyAllow, cfg.PolicyDeny))
+
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/policy", s.handleGetPolicy)
+	mux.HandleFunc("PUT /api/policy", s.handlePutPolicy)
 	mux.HandleFunc("GET /api/health", s.handleHealth)
 	mux.HandleFunc("GET /api/version", s.handleVersion)
 	mux.HandleFunc("POST /api/bridge/policy", s.handleBridgePolicy)
@@ -124,7 +128,7 @@ func (s *Server) handleBridgePolicy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing tool"})
 		return
 	}
-	v := s.policy.Decide(req.Tool, req.Input)
+	v := s.policy.Load().Decide(req.Tool, req.Input)
 	writeJSON(w, http.StatusOK, v)
 }
 

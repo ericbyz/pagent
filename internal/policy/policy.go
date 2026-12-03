@@ -84,6 +84,12 @@ func New(preset Preset, allow, deny []string) *Engine {
 // Preset reports the active preset (normalized).
 func (e *Engine) Preset() Preset { return e.preset }
 
+// AllowList returns the exact tool-name allow overrides.
+func (e *Engine) AllowList() []string { return e.allow }
+
+// DenyList returns the exact tool-name deny overrides.
+func (e *Engine) DenyList() []string { return e.deny }
+
 // Decide returns the verdict for one tool call. Input is part of the
 // signature for future path-based rules; the preset stage ignores it.
 func (e *Engine) Decide(tool string, _ any) Verdict {
