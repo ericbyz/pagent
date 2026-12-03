@@ -85,7 +85,7 @@ func serve(args []string) error {
 	// point pi at the builtin skill layer (installed layer = agentDir/skills)
 	server.EnsurePiSkillsSettings(cfg.AgentDir, cfg.BuiltinSkillsDir)
 
-	manager := agent.NewManager(cfg.PiBinary, cfg.BridgePath, cfg.WorkDir, cfg.AgentDir,
+	manager := agent.NewManager(cfg.PiBinary, cfg.BridgePath, cfg.SessionsDir, cfg.WorkDir, cfg.AgentDir,
 		fmt.Sprintf("http://127.0.0.1:%d", cfg.Port), logger)
 	nas := nasfs.NewService(cfg.WorkDir, nasRoots(cfg.FSRoots))
 	srv := server.New(cfg, logger, web.Dist(), manager, nas)

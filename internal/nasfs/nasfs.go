@@ -4,7 +4,9 @@
 package nasfs
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -233,4 +235,76 @@ func (s *Service) Usage(path string) (Usage, error) {
 		return Usage{}, err
 	}
 	return statfs(sub)
+}
+
+// SearchHit is one text match.
+type SearchHit struct {
+	Path string `json:"path"`
+	Line int    `json:"line"`
+	Text string `json:"text"`
+}
+
+// Search walks a fenced root and returns case-insensitive substring matches,
+// skipping binaries, hidden dirs, node_modules and files over 1 MiB. At most
+// maxHits results.
+func (s *Service) Search(path, query string, maxHits int) ([]SearchHit, error) {
+	_, sub, err := s.resolve(path)
+	if err != nil {
+		return nil, err
+	}
+	q := strings.ToLower(query)
+	if q == "" {
+		return nil, fmt.Errorf("empty query")
+	}
+	var hits []SearchHit
+	skipDir := func(name string) bool {
+		return strings.HasPrefix(name, ".") || name == "node_modules" || name == "@eaDir"
+	}
+	err = filepath.WalkDir(sub, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil // unreadable entries are skipped, not fatal
+		}
+		if d.IsDir() {
+			if p != sub && skipDir(d.Name()) {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil || info.Size() > maxReadSize {
+			return nil
+		}
+		data, err := os.ReadFile(p)
+		if err != nil || strings.ContainsRune(string(data[:min(len(data), 8000)]), 0) {
+			return nil // binary-ish
+		}
+		lines := strings.Split(string(data), "\n")
+		for i, line := range lines {
+			if strings.Contains(strings.ToLower(line), q) {
+				text := strings.TrimSpace(line)
+				if len(text) > 300 {
+					text = text[:300] + "…"
+				}
+				hits = append(hits, SearchHit{Path: p, Line: i + 1, Text: text})
+				if len(hits) >= maxHits {
+					return errHitLimit
+				}
+			}
+		}
+		return nil
+	})
+	if errors.Is(err, errHitLimit) {
+		err = nil
+	}
+	return hits, err
+}
+
+// errHitLimit stops the walk once enough hits were collected.
+var errHitLimit = errors.New("search hit limit")
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }

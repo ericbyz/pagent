@@ -21,8 +21,8 @@ func (s *Server) registerFSRoutes(mux *http.ServeMux) {
 		entries, err := svc.List(in.Path)
 		return entries, err
 	}))
-	mux.HandleFunc("GET /api/fs/read", s.fsHandlerGet(func(svc *nasfs.Service, path string) (any, error) {
-		content, size, err := svc.Read(path)
+	mux.HandleFunc("GET /api/fs/read", s.fsHandlerGet(func(svc *nasfs.Service, r *http.Request) (any, error) {
+		content, size, err := svc.Read(r.URL.Query().Get("path"))
 		if err != nil {
 			return nil, err
 		}
@@ -67,8 +67,13 @@ func (s *Server) registerFSRoutes(mux *http.ServeMux) {
 		}
 		return map[string]bool{"ok": true}, svc.Remove(in.Path)
 	}))
-	mux.HandleFunc("GET /api/fs/usage", s.fsHandlerGet(func(svc *nasfs.Service, path string) (any, error) {
-		return svc.Usage(path)
+	mux.HandleFunc("GET /api/fs/usage", s.fsHandlerGet(func(svc *nasfs.Service, r *http.Request) (any, error) {
+		return svc.Usage(r.URL.Query().Get("path"))
+	}))
+	mux.HandleFunc("GET /api/fs/search", s.fsHandlerGet(func(svc *nasfs.Service, r *http.Request) (any, error) {
+		q := r.URL.Query()
+		hits, err := svc.Search(q.Get("path"), q.Get("query"), 50)
+		return hits, err
 	}))
 }
 
@@ -86,9 +91,9 @@ func (s *Server) fsHandler(op func(*nasfs.Service, *json.Decoder) (any, error)) 
 }
 
 // fsHandlerGet adapts a query-parameter file operation.
-func (s *Server) fsHandlerGet(op func(*nasfs.Service, string) (any, error)) http.HandlerFunc {
+func (s *Server) fsHandlerGet(op func(*nasfs.Service, *http.Request) (any, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		out, err := op(s.nas, r.URL.Query().Get("path"))
+		out, err := op(s.nas, r)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return

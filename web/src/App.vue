@@ -26,8 +26,10 @@ const savingSettings = ref(false);
 const listEl = ref<HTMLElement | null>(null);
 const notConfigured = ref(false);
 const sidebarOpen = ref(false);
+const busySession = ref("");
 const availableModels = ref<string[]>([]);
 const currentModel = ref("");
+const sessions = ref<{ id: string; path: string; title: string; current: boolean }[]>([]);
 let es: EventSource | null = null;
 
 async function refreshConfigured() {
@@ -43,19 +45,27 @@ async function refreshConfigured() {
 }
 
 async function refreshAvailableModels() {
+  // primary source: the host's provider list (keys mirror pi models.json ids)
+  await refreshConfigured();
+  const fromConfig = providers.value
+    .filter((p) => p.base_url && p.model)
+    .map((p) => `pagent-${p.index ?? 0}/${p.model}`);
+  // secondary: whatever the live session reports
+  let fromPi: string[] = [];
   try {
     const resp = await fetch("/api/chat/models");
-    if (!resp.ok) return;
-    const data = await resp.json();
-    const list: any[] = Array.isArray(data) ? data : (data.models ?? []);
-    availableModels.value = list
-      .map((m) => (typeof m === "string" ? m : `${m.provider ?? ""}/${m.id ?? m.model ?? m.name ?? ""}`))
-      .filter((s) => s.length > 1);
-    if (availableModels.value.length > 0 && !currentModel.value) {
-      currentModel.value = availableModels.value[0];
+    if (resp.ok) {
+      const data = await resp.json();
+      const list: any[] = Array.isArray(data) ? data : (data.models ?? []);
+      fromPi = list
+        .map((m) => (typeof m === "string" ? m : `${m.provider ?? ""}/${m.id ?? m.model ?? m.name ?? ""}`))
+        .filter((s) => s.length > 1);
     }
-  } catch {
-    /* ignore */
+  } catch { /* ignore */ }
+  const merged = [...new Set([...fromPi, ...fromConfig])];
+  if (merged.length > 0) availableModels.value = merged;
+  if (availableModels.value.length > 0 && !currentModel.value) {
+    currentModel.value = availableModels.value[0];
   }
 }
 
@@ -118,7 +128,32 @@ async function abort() {
 async function newChat() {
   await fetch("/api/chat/new", { method: "POST" });
   clearChat();
+  await loadSessions();
   sidebarOpen.value = false;
+}
+
+async function loadSessions() {
+  try {
+    const resp = await fetch("/api/chat/sessions");
+    if (resp.ok) sessions.value = await resp.json();
+  } catch { /* ignore */ }
+}
+
+async function switchSession(path: string) {
+  busySession.value = path;
+  const resp = await fetch("/api/chat/session/switch", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path }),
+  });
+  if (resp.ok) {
+    clearChat();
+    await loadHistory();
+    await loadSessions();
+    sidebarOpen.value = false;
+    scrollBottom();
+  }
+  busySession.value = "";
 }
 
 async function openSettings() {
@@ -190,6 +225,7 @@ onMounted(async () => {
   connect();
   await loadHistory();
   await refreshConfigured();
+  await loadSessions();
   scrollBottom();
 });
 onBeforeUnmount(() => es?.close());
@@ -204,6 +240,14 @@ onBeforeUnmount(() => es?.close());
         <button class="side-item" :data-active="tab === 'chat'" @click="tab = 'chat'; sidebarOpen = false">💬 Chat</button>
         <button class="side-item" :data-active="tab === 'skills'" @click="tab = 'skills'; sidebarOpen = false">🧩 Skills</button>
       </nav>
+      <div class="side-sessions" v-if="sessions.length">
+        <div class="side-label">Conversations</div>
+        <button
+          v-for="s in sessions" :key="s.path"
+          class="side-item session" :data-active="s.current" :disabled="busySession === s.path"
+          @click="switchSession(s.path)" :title="s.title"
+        >{{ s.title }}</button>
+      </div>
       <div class="side-model" v-if="availableModels.length">
         <label class="side-label">Model</label>
         <select v-model="currentModel" @change="switchModel">
@@ -439,6 +483,9 @@ button:disabled { opacity: .4; cursor: default; }
   background: var(--bg); color: var(--text);
   border: 1px solid var(--border); border-radius: .45rem; padding: .3rem .4rem;
 }
+.side-sessions { display: flex; flex-direction: column; gap: .05rem; overflow-y: auto; max-height: 30vh; }
+.session { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: .85rem; opacity: .85; }
+.session[data-active="true"] { opacity: 1; }
 .side-foot { display: flex; flex-direction: column; gap: .2rem; padding-top: .5rem; border-top: 1px solid var(--border); }
 .conn { font-size: .75rem; color: var(--text-dim); padding: .2rem .7rem; }
 .conn[data-on="true"] { color: var(--accent); }

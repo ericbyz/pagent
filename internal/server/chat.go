@@ -17,6 +17,8 @@ func (s *Server) registerChatRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/models", s.handlePutModels)
 	mux.HandleFunc("GET /api/chat/models", s.handleChatModels)
 	mux.HandleFunc("POST /api/chat/model", s.handleChatSetModel)
+	mux.HandleFunc("GET /api/chat/sessions", s.handleChatSessions)
+	mux.HandleFunc("POST /api/chat/session/switch", s.handleChatSessionSwitch)
 	mux.HandleFunc("GET /api/chat/events", s.handleChatEvents)
 	mux.HandleFunc("POST /api/chat/prompt", s.handleChatPrompt)
 	mux.HandleFunc("POST /api/chat/abort", s.handleChatAbort)
@@ -247,6 +249,39 @@ func (s *Server) handleChatUIResponse(w http.ResponseWriter, r *http.Request) {
 		msg["value"] = in.Value
 	}
 	if err := sess.SendRaw(msg); err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// handleChatSessions lists persisted conversations, marking the live one.
+func (s *Server) handleChatSessions(w http.ResponseWriter, _ *http.Request) {
+	var out []agent.SessionInfo
+	if s.manager != nil {
+		out = s.manager.ListSessions(s.manager.CurrentID())
+	}
+	if out == nil {
+		out = []agent.SessionInfo{}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// handleChatSessionSwitch loads another persisted conversation into the
+// live pi child. The web client clears its view and reloads history.
+func (s *Server) handleChatSessionSwitch(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Path string `json:"path"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	if s.manager == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "chat not available"})
+		return
+	}
+	if err := s.manager.SwitchTo(in.Path); err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}

@@ -64,7 +64,7 @@ type Session struct {
 // Spawn starts a pi RPC child. piPath is the standalone binary, bridgePath
 // the compiled extension, workDir the managed directory the agent may touch.
 // The child outlives the calling context; use Close to stop it.
-func Spawn(piPath, bridgePath, workDir, hostURL, agentDir string, logger *slog.Logger) (*Session, error) {
+func Spawn(piPath, bridgePath, sessionsDir, workDir, hostURL, agentDir string, logger *slog.Logger) (*Session, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -77,11 +77,14 @@ func Spawn(piPath, bridgePath, workDir, hostURL, agentDir string, logger *slog.L
 	if err := os.MkdirAll(agentDir, 0o755); err != nil {
 		return nil, err
 	}
+	if err := os.MkdirAll(sessionsDir, 0o755); err != nil {
+		return nil, err
+	}
 
 	runCtx, cancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(runCtx, piPath,
 		"--mode", "rpc",
-		"--no-session", // session state lives in the host API for now
+		"--session-dir", sessionsDir, // persist conversations (multi-session)
 		"-e", bridgePath,
 	)
 	cmd.Dir = workDir
@@ -401,25 +404,52 @@ func joinLines(lines []string) string {
 // Manager lazily owns the single chat session and restarts it when the
 // model configuration changes.
 type Manager struct {
-	mu         sync.Mutex
-	session    *Session
-	piPath     string
-	bridgePath string
-	workDir    string
-	agentDir   string
-	hostURL    string
-	logger     *slog.Logger
+	mu          sync.Mutex
+	session     *Session
+	piPath      string
+	bridgePath  string
+	sessionsDir string
+	workDir     string
+	agentDir    string
+	hostURL     string
+	logger      *slog.Logger
 }
 
-func NewManager(piPath, bridgePath, workDir, agentDir, hostURL string, logger *slog.Logger) *Manager {
+func NewManager(piPath, bridgePath, sessionsDir, workDir, agentDir, hostURL string, logger *slog.Logger) *Manager {
 	return &Manager{
-		piPath:     piPath,
-		bridgePath: bridgePath,
-		workDir:    workDir,
-		agentDir:   agentDir,
-		hostURL:    hostURL,
-		logger:     logger,
+		piPath:      piPath,
+		bridgePath:  bridgePath,
+		sessionsDir: sessionsDir,
+		workDir:     workDir,
+		agentDir:    agentDir,
+		hostURL:     hostURL,
+		logger:      logger,
 	}
+}
+
+// ListSessions scans the session directory for persisted conversations.
+func (m *Manager) ListSessions(currentID string) []SessionInfo {
+	return ListSessions(m.sessionsDir, currentID)
+}
+
+// CurrentID returns the live child's session id.
+func (m *Manager) CurrentID() string {
+	m.mu.Lock()
+	s := m.session
+	m.mu.Unlock()
+	if s == nil {
+		return ""
+	}
+	return s.CurrentSessionID(nil)
+}
+
+// SwitchTo loads another persisted conversation into the live child.
+func (m *Manager) SwitchTo(path string) error {
+	s, err := m.Get()
+	if err != nil {
+		return err
+	}
+	return s.SwitchTo(nil, path)
 }
 
 // Get returns the running session, spawning one if needed. A session whose
@@ -436,7 +466,7 @@ func (m *Manager) Get() (*Session, error) {
 			return m.session, nil
 		}
 	}
-	s, err := Spawn(m.piPath, m.bridgePath, m.workDir, m.hostURL, m.agentDir, m.logger)
+	s, err := Spawn(m.piPath, m.bridgePath, m.sessionsDir, m.workDir, m.hostURL, m.agentDir, m.logger)
 	if err != nil {
 		return nil, err
 	}

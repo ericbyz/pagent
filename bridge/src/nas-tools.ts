@@ -134,6 +134,30 @@ export function nasTools(host: HostClient): ToolSpec[] {
         return `total ${gb(u.total)} GiB, free ${gb(u.free)} GiB`;
       },
     },
+    {
+      name: "pagent_fs_search",
+      label: "search text",
+      description:
+        "Full-text search inside a fenced root: case-insensitive substring match " +
+        "across text files (binaries, hidden dirs and node_modules are skipped). " +
+        "Returns up to 50 hits with file, line number and matching line. Use it " +
+        "to find documents or notes by keyword.",
+      parameters: schema(
+        {
+          path: str("Absolute root path to search under"),
+          query: str("Text to search for (case-insensitive)"),
+        },
+        ["path", "query"],
+      ),
+      run: async (h, i) => {
+        const hits = await h.fs<{ path: string; line: number; text: string }[]>("search", {
+          path: String(i.path),
+          query: String(i.query),
+        });
+        if (hits.length === 0) return "no matches";
+        return hits.map((x) => `${x.path}:${x.line}: ${x.text}`).join("\n");
+      },
+    },
   ];
 }
 

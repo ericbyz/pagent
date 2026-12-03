@@ -39,6 +39,9 @@ type Config struct {
 	BuiltinSkillsDir   string `json:"builtin_skills_dir,omitempty"`
 	InstalledSkillsDir string `json:"installed_skills_dir,omitempty"`
 
+	// SessionsDir holds pi's persisted conversation JSONL trees.
+	SessionsDir string `json:"sessions_dir,omitempty"`
+
 	// FSRoots are additional browsable trees for the agent's NAS tools.
 	// The workdir is always read-write; roots default to read-only unless
 	// mode is "rw". Paths must be absolute.
@@ -115,6 +118,9 @@ func Load(path string) (Config, error) {
 	}
 	if cfg.InstalledSkillsDir == "" {
 		cfg.InstalledSkillsDir = DefaultDataDir + "/skills"
+	}
+	if cfg.SessionsDir == "" {
+		cfg.SessionsDir = DefaultDataDir + "/sessions"
 	}
 	if v := os.Getenv("PAGENT_PORT"); v != "" {
 		port, err := strconv.Atoi(v)
