@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -224,6 +225,51 @@ func (s *Session) Prompt(ctx context.Context, message string) error {
 		"streamingBehavior": promptQueued,
 	})
 	return err
+}
+
+// PromptAndWait sends a message and blocks until the turn settles, returning
+// the streamed assistant text. Used by fire-and-forget callers (automations,
+// run-now) that cannot watch the SSE stream themselves.
+func (s *Session) PromptAndWait(ctx context.Context, message string, maxWait time.Duration) (string, error) {
+	events, unsub := s.Subscribe()
+	defer unsub()
+
+	if err := s.Prompt(ctx, message); err != nil {
+		return "", err
+	}
+
+	var text strings.Builder
+	deadline := time.After(maxWait)
+	for {
+		select {
+		case <-ctx.Done():
+			return text.String(), ctx.Err()
+		case <-deadline:
+			return text.String(), nil // return partial content on timeout
+		case raw, ok := <-events:
+			if !ok {
+				return text.String(), errors.New("session closed while waiting")
+			}
+			var ev struct {
+				Type          string `json:"type"`
+				MessageUpdate struct {
+					AssistantMessageEvent struct {
+						Type  string `json:"type"`
+						Delta string `json:"delta"`
+					} `json:"assistantMessageEvent"`
+				} `json:"message_update"`
+			}
+			if json.Unmarshal(raw, &ev) != nil {
+				continue
+			}
+			if ev.Type == "message_update" && ev.MessageUpdate.AssistantMessageEvent.Type == "text_delta" {
+				text.WriteString(ev.MessageUpdate.AssistantMessageEvent.Delta)
+			}
+			if ev.Type == "agent_settled" {
+				return text.String(), nil
+			}
+		}
+	}
 }
 
 // SendRaw writes one JSON line without creating a pending entry. Used for

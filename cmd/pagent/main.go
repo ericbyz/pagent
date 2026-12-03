@@ -17,6 +17,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/ericbyz/pagent/internal/agent"
 	"github.com/ericbyz/pagent/internal/automation"
@@ -117,10 +118,7 @@ func serve(args []string) error {
 			return "", err
 		}
 		defer sess.Close()
-		if err := sess.Prompt(ctx, prompt); err != nil {
-			return "", err
-		}
-		return sess.LastAssistantText(ctx)
+		return sess.PromptAndWait(ctx, prompt, 5*time.Minute)
 	}
 
 	// The TOS unit omits Restart= on purpose (the platform owns the service

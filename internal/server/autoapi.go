@@ -87,11 +87,7 @@ func (s *Server) handleAutomationsRun(w http.ResponseWriter, r *http.Request) {
 	}
 	defer sess.Close()
 
-	if err := sess.Prompt(runCtx, in.Prompt); err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
-		return
-	}
-	text, err := sess.LastAssistantText(runCtx)
+	text, err := sess.PromptAndWait(runCtx, in.Prompt, 4*time.Minute)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
