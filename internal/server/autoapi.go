@@ -9,6 +9,7 @@ import (
 
 	"github.com/ericbyz/pagent/internal/agent"
 	"github.com/ericbyz/pagent/internal/automation"
+	"github.com/ericbyz/pagent/internal/modelcfg"
 )
 
 // registerAutomationRoutes wires the scheduled-prompt CRUD + run-now.
@@ -80,7 +81,12 @@ func (s *Server) handleAutomationsRun(w http.ResponseWriter, r *http.Request) {
 
 	runCtx, cancel := contextWithTimeout(r.Context(), 5*time.Minute)
 	defer cancel()
-	sess, err := agent.Spawn(s.cfg.PiBinary, s.cfg.BridgePath, s.cfg.SessionsDir, s.cfg.WorkDir, s.hostURL(), s.cfg.AgentDir, slog.Default())
+	cur, err := modelcfg.Load(s.modelPath)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	sess, err := agent.Spawn(s.cfg.PiBinary, s.cfg.BridgePath, s.cfg.SessionsDir, s.cfg.WorkDir, s.hostURL(), s.cfg.AgentDir, cur.DefaultModelID(), slog.Default())
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return

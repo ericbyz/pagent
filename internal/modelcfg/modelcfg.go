@@ -33,6 +33,17 @@ func (c Config) Valid() bool {
 	return c.ActiveProvider().complete()
 }
 
+// DefaultModelID renders the active provider as pi's "provider/model" id,
+// passed as the --model spawn flag so children never fall back to pi's own
+// default (which silently lands on a dead endpoint). Empty when no usable
+// provider is configured.
+func (c Config) DefaultModelID() string {
+	if !c.Valid() {
+		return ""
+	}
+	return fmt.Sprintf("pagent-%d/%s", c.Active, c.ActiveProvider().Model)
+}
+
 // ActiveProvider returns the default provider, or an empty one.
 func (c Config) ActiveProvider() Provider {
 	if c.Active >= 0 && c.Active < len(c.Providers) {

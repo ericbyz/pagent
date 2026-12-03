@@ -64,8 +64,11 @@ type Session struct {
 
 // Spawn starts a pi RPC child. piPath is the standalone binary, bridgePath
 // the compiled extension, workDir the managed directory the agent may touch.
+// defaultModel ("provider/model", may be empty) pins the model pi uses; the
+// host passes the configured active provider so a fresh child never falls
+// back to pi's built-in default.
 // The child outlives the calling context; use Close to stop it.
-func Spawn(piPath, bridgePath, sessionsDir, workDir, hostURL, agentDir string, logger *slog.Logger) (*Session, error) {
+func Spawn(piPath, bridgePath, sessionsDir, workDir, hostURL, agentDir, defaultModel string, logger *slog.Logger) (*Session, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -83,11 +86,15 @@ func Spawn(piPath, bridgePath, sessionsDir, workDir, hostURL, agentDir string, l
 	}
 
 	runCtx, cancel := context.WithCancel(context.Background())
-	cmd := exec.CommandContext(runCtx, piPath,
+	args := []string{
 		"--mode", "rpc",
 		"--session-dir", sessionsDir, // persist conversations (multi-session)
 		"-e", bridgePath,
-	)
+	}
+	if defaultModel != "" {
+		args = append(args, "--model", defaultModel)
+	}
+	cmd := exec.CommandContext(runCtx, piPath, args...)
 	cmd.Dir = workDir
 	cmd.Env = append(os.Environ(),
 		"PI_CODING_AGENT_DIR="+agentDir,
@@ -450,27 +457,37 @@ func joinLines(lines []string) string {
 // Manager lazily owns the single chat session and restarts it when the
 // model configuration changes.
 type Manager struct {
-	mu          sync.Mutex
-	session     *Session
-	piPath      string
-	bridgePath  string
-	sessionsDir string
-	workDir     string
-	agentDir    string
-	hostURL     string
-	logger      *slog.Logger
+	mu           sync.Mutex
+	session      *Session
+	piPath       string
+	bridgePath   string
+	sessionsDir  string
+	workDir      string
+	agentDir     string
+	hostURL      string
+	defaultModel string
+	logger       *slog.Logger
 }
 
-func NewManager(piPath, bridgePath, sessionsDir, workDir, agentDir, hostURL string, logger *slog.Logger) *Manager {
+func NewManager(piPath, bridgePath, sessionsDir, workDir, agentDir, hostURL, defaultModel string, logger *slog.Logger) *Manager {
 	return &Manager{
-		piPath:      piPath,
-		bridgePath:  bridgePath,
-		sessionsDir: sessionsDir,
-		workDir:     workDir,
-		agentDir:    agentDir,
-		hostURL:     hostURL,
-		logger:      logger,
+		piPath:       piPath,
+		bridgePath:   bridgePath,
+		sessionsDir:  sessionsDir,
+		workDir:      workDir,
+		agentDir:     agentDir,
+		hostURL:      hostURL,
+		defaultModel: defaultModel,
+		logger:       logger,
 	}
+}
+
+// SetDefaultModel updates the model future spawns pin with --model. Called
+// when the model configuration is saved so restarts pick the new default.
+func (m *Manager) SetDefaultModel(model string) {
+	m.mu.Lock()
+	m.defaultModel = model
+	m.mu.Unlock()
 }
 
 // ListSessions scans the session directory for persisted conversations.
@@ -575,7 +592,7 @@ func (m *Manager) Get() (*Session, error) {
 			return m.session, nil
 		}
 	}
-	s, err := Spawn(m.piPath, m.bridgePath, m.sessionsDir, m.workDir, m.hostURL, m.agentDir, m.logger)
+	s, err := Spawn(m.piPath, m.bridgePath, m.sessionsDir, m.workDir, m.hostURL, m.agentDir, m.defaultModel, m.logger)
 	if err != nil {
 		return nil, err
 	}

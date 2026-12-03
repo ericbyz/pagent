@@ -103,8 +103,9 @@ func serve(args []string) error {
 		}
 	}
 
+	hostURL := fmt.Sprintf("http://127.0.0.1:%d", cfg.Port)
 	manager := agent.NewManager(cfg.PiBinary, cfg.BridgePath, cfg.SessionsDir, cfg.WorkDir, cfg.AgentDir,
-		fmt.Sprintf("http://127.0.0.1:%d", cfg.Port), logger)
+		hostURL, model.DefaultModelID(), logger)
 	nas := nasfs.NewService(cfg.WorkDir, nasRoots(cfg.FSRoots))
 	srv := server.New(cfg, logger, web.Dist(), manager, nas)
 
@@ -112,8 +113,13 @@ func serve(args []string) error {
 	// and every minute afterwards.
 	autoStore := automation.NewStore(filepath.Join(cfg.DataDir, "automations.json"))
 	runner := func(ctx context.Context, prompt string) (string, error) {
+		// re-read the config so a task spawned later uses the current default
+		cur, err := modelcfg.Load(cfg.ModelPath)
+		if err != nil {
+			return "", err
+		}
 		sess, err := agent.Spawn(cfg.PiBinary, cfg.BridgePath, cfg.SessionsDir, cfg.WorkDir,
-			fmt.Sprintf("http://127.0.0.1:%d", cfg.Port), cfg.AgentDir, logger)
+			hostURL, cfg.AgentDir, cur.DefaultModelID(), logger)
 		if err != nil {
 			return "", err
 		}

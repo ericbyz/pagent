@@ -90,6 +90,8 @@ func (s *Server) handlePutModels(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	// respawned children must pin the new active provider, not pi's default
+	s.manager.SetDefaultModel(in.DefaultModelID())
 	s.manager.Restart()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "restarted": true})
 }
@@ -352,6 +354,8 @@ func (s *Server) handleChatEvents(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-s.stopCh: // shutdown: release the stream for httpSrv.Shutdown
 			return
 		case <-heartbeat.C:
 			if _, err := w.Write([]byte(": ping\n\n")); err != nil {

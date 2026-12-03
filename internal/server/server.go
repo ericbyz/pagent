@@ -33,6 +33,11 @@ type Server struct {
 	tosPath   string
 	auto      *automation.Store
 	handler   http.Handler
+
+	// stopCh is closed when the process begins shutting down; SSE handlers
+	// watch it so http.Server.Shutdown does not block on their open streams
+	// (Shutdown does not cancel request contexts).
+	stopCh chan struct{}
 }
 
 // New builds the handler tree. assets is the root of the built web UI
@@ -49,6 +54,7 @@ func New(cfg config.Config, logger *slog.Logger, assets fs.FS, manager *agent.Ma
 		nas:       nas,
 		tosPath:   cfg.TOSConfigPath,
 		auto:      automation.NewStore(filepath.Join(cfg.DataDir, "automations.json")),
+		stopCh:    make(chan struct{}),
 	}
 
 	s.policy.Store(policy.New(policy.Preset(cfg.PolicyPreset), cfg.PolicyAllow, cfg.PolicyDeny))
@@ -129,9 +135,16 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 		return err
 	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		// abort SSE streams first: Shutdown waits for active handlers, and
+		// open event streams would otherwise block it until the timeout.
+		close(s.stopCh)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		return httpSrv.Shutdown(shutdownCtx)
+		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+			_ = httpSrv.Close() // still-held connections (rare): drop them
+			return err
+		}
+		return nil
 	}
 }
 
