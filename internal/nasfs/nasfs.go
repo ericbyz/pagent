@@ -87,9 +87,10 @@ func (s *Service) writable(p string) error {
 
 // Entry is one directory listing row.
 type Entry struct {
-	Name  string `json:"name"`
-	IsDir bool   `json:"is_dir"`
-	Size  int64  `json:"size"`
+	Name    string `json:"name"`
+	IsDir   bool   `json:"is_dir"`
+	Size    int64  `json:"size"`
+	ModTime int64  `json:"mtime"` // unix millis
 }
 
 const maxReadSize = 1 << 20 // 1 MiB
@@ -107,10 +108,9 @@ func (s *Service) List(path string) ([]Entry, error) {
 	out := make([]Entry, 0, len(dirEntries))
 	for _, e := range dirEntries {
 		entry := Entry{Name: e.Name(), IsDir: e.IsDir()}
-		if !e.IsDir() {
-			if info, err := e.Info(); err == nil {
-				entry.Size = info.Size()
-			}
+		if info, err := e.Info(); err == nil {
+			entry.Size = info.Size()
+			entry.ModTime = info.ModTime().UnixMilli()
 		}
 		out = append(out, entry)
 	}
@@ -146,8 +146,14 @@ func (s *Service) Read(path string) (string, int64, error) {
 	return string(data), info.Size(), nil
 }
 
-// Write creates or overwrites a file inside a writable root.
+// Write creates or overwrites a text file inside a writable root.
 func (s *Service) Write(path, content string, overwrite bool) error {
+	return s.WriteBytes(path, []byte(content), overwrite)
+}
+
+// WriteBytes creates or overwrites a file with raw bytes inside a writable
+// root (uploads).
+func (s *Service) WriteBytes(path string, data []byte, overwrite bool) error {
 	if err := s.writable(path); err != nil {
 		return err
 	}
@@ -158,7 +164,27 @@ func (s *Service) Write(path, content string, overwrite bool) error {
 	if err := os.MkdirAll(filepath.Dir(sub), 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(sub, []byte(content), 0o644)
+	return os.WriteFile(sub, data, 0o644)
+}
+
+// Download opens a fenced file for streaming. The caller owns closing.
+func (s *Service) Download(path string) (*os.File, int64, error) {
+	_, sub, err := s.resolve(path)
+	if err != nil {
+		return nil, 0, err
+	}
+	info, err := os.Stat(sub)
+	if err != nil {
+		return nil, 0, err
+	}
+	if info.IsDir() {
+		return nil, 0, fmt.Errorf("%s is a directory", path)
+	}
+	f, err := os.Open(sub)
+	if err != nil {
+		return nil, 0, err
+	}
+	return f, info.Size(), nil
 }
 
 // Mkdir creates a directory (with parents) inside a writable root.

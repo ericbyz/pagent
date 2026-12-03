@@ -2,7 +2,11 @@ package server
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
+	"net/url"
+	"path/filepath"
+	"time"
 
 	"github.com/ericbyz/pagent/internal/nasfs"
 )
@@ -70,6 +74,46 @@ func (s *Server) registerFSRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/fs/usage", s.fsHandlerGet(func(svc *nasfs.Service, r *http.Request) (any, error) {
 		return svc.Usage(r.URL.Query().Get("path"))
 	}))
+	mux.HandleFunc("GET /api/fs/download", func(w http.ResponseWriter, r *http.Request) {
+		path := r.URL.Query().Get("path")
+		f, size, err := s.nas.Download(path)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		defer f.Close()
+		name := filepath.Base(filepath.Clean(path))
+		w.Header().Set("Content-Disposition", `attachment; filename="`+url.PathEscape(name)+`"`)
+		http.ServeContent(w, r, name, time.Unix(0, 0), f)
+		_ = size
+	})
+	mux.HandleFunc("POST /api/fs/upload", func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseMultipartForm(256 << 20); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "expected multipart form with a file"})
+			return
+		}
+		target := r.FormValue("path")
+		if target == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing path"})
+			return
+		}
+		file, _, err := r.FormFile("file")
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing file field"})
+			return
+		}
+		defer file.Close()
+		data, err := io.ReadAll(io.LimitReader(file, 2<<30))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if err := s.nas.WriteBytes(target, data, true); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "size": len(data)})
+	})
 	mux.HandleFunc("GET /api/fs/search", s.fsHandlerGet(func(svc *nasfs.Service, r *http.Request) (any, error) {
 		q := r.URL.Query()
 		hits, err := svc.Search(q.Get("path"), q.Get("query"), 50)

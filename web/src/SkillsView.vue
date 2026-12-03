@@ -11,37 +11,51 @@ interface Skill {
 const skills = ref<Skill[]>([]);
 const busy = ref(false);
 const error = ref("");
+const savedFlash = ref("");
 const fileEl = ref<HTMLInputElement | null>(null);
+const pickedName = ref("");
 
 async function load() {
   const resp = await fetch("/api/skills");
   if (resp.ok) skills.value = await resp.json();
 }
 
+function pick(f: File) {
+  pickedName.value = f.name;
+  fileEl.value = f;
+}
+
 async function upload() {
-  const f = fileEl.value?.files?.[0];
-  if (!f) return;
+  if (!fileEl.value) return;
   busy.value = true;
   error.value = "";
+  savedFlash.value = "";
   const form = new FormData();
-  form.append("file", f);
+  form.append("file", fileEl.value);
   const resp = await fetch("/api/skills", { method: "POST", body: form });
   if (!resp.ok) {
     const j = await resp.json().catch(() => ({}));
     error.value = j.error ?? `HTTP ${resp.status}`;
   } else {
-    if (fileEl.value) fileEl.value.value = "";
+    savedFlash.value = `已安装 ${pickedName.value}`;
+    fileEl.value = null;
+    pickedName.value = "";
     await load();
   }
   busy.value = false;
 }
 
 async function remove(name: string) {
+  if (!confirm(`卸载技能 ${name}？`)) return;
   busy.value = true;
+  error.value = "";
+  savedFlash.value = "";
   const resp = await fetch(`/api/skills/${encodeURIComponent(name)}`, { method: "DELETE" });
   if (!resp.ok) {
     const j = await resp.json().catch(() => ({}));
     error.value = j.error ?? `HTTP ${resp.status}`;
+  } else {
+    savedFlash.value = `已卸载 ${name}`;
   }
   await load();
   busy.value = false;
@@ -51,46 +65,98 @@ onMounted(load);
 </script>
 
 <template>
-  <section class="skills">
-    <div class="upload-row">
-      <input ref="fileEl" type="file" accept=".zip" />
-      <button :disabled="busy || !fileEl?.files?.length" @click="upload">
-        {{ busy ? "Working…" : "Install skill (zip)" }}
-      </button>
-    </div>
-    <p v-if="error" class="error">{{ error }}</p>
-    <p class="hint">
-      Skills are Agent Skills (SKILL.md folders) — the same format Claude Code,
-      Codex and OpenClaw use. Built-in ones ship with the app; installed ones
-      are yours and override built-ins on name collisions.
-    </p>
-
-    <div v-for="s in skills" :key="s.dir" class="skill">
-      <div class="skill-head">
-        <span class="skill-name">{{ s.name }}</span>
-        <span class="badge" :data-builtin="s.builtin">{{ s.builtin ? "built-in" : "installed" }}</span>
-        <button v-if="!s.builtin" class="ghost danger-btn" :disabled="busy" @click="remove(s.name)">
-          Remove
-        </button>
+  <div class="skills-page">
+    <section class="s-section">
+      <h2>安装技能</h2>
+      <p class="s-desc">
+        技能是 Agent Skills 格式（含 SKILL.md 的目录打包为 zip）——与 Claude Code、
+        Codex、OpenClaw 生态通用。安装后 agent 立即可用，同名覆盖内置技能。
+      </p>
+      <div class="s-card">
+        <div class="s-row">
+          <div class="s-info">
+            <div class="s-title">{{ pickedName || "选择技能包（.zip）" }}</div>
+            <div class="s-sub">上传前会校验包结构与路径安全，SKILL.md 必须位于压缩包根目录。</div>
+          </div>
+          <div class="upload-cluster">
+            <label class="primary upload-label">
+              选择文件
+              <input ref="fileEl" type="file" accept=".zip" hidden @change="pick($event.target.files![0])" />
+            </label>
+            <button class="primary" :disabled="busy || !fileEl" @click="upload">
+              {{ busy ? "安装中…" : "安装" }}
+            </button>
+          </div>
+        </div>
       </div>
-      <p class="skill-desc">{{ s.description || "(no description)" }}</p>
+    </section>
+
+    <section class="s-section">
+      <h2>已装技能</h2>
+      <p class="s-desc">内置技能随应用发布（只读）；已装技能可卸载，同名时优先于内置技能生效。</p>
+      <div class="s-card" v-for="s in skills" :key="s.dir">
+        <div class="s-row">
+          <div class="s-info">
+            <div class="s-title">
+              {{ s.name }}
+              <span class="badge" :data-builtin="s.builtin">{{ s.builtin ? "内置" : "已安装" }}</span>
+            </div>
+            <div class="s-sub">{{ s.description || "（无描述）" }}</div>
+          </div>
+          <button v-if="!s.builtin" class="ghost danger-text" :disabled="busy" @click="remove(s.name)">卸载</button>
+        </div>
+      </div>
+      <p v-if="skills.length === 0" class="s-desc">尚未发现任何技能。</p>
+    </section>
+
+    <div class="flash-row">
+      <span v-if="savedFlash" class="saved">{{ savedFlash }}</span>
+      <span v-if="error" class="err">{{ error }}</span>
     </div>
-    <p v-if="skills.length === 0" class="hint">No skills discovered.</p>
-  </section>
+  </div>
 </template>
 
 <style scoped>
-.skills { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: .6rem; padding: .5rem 0; }
-.upload-row { display: flex; gap: .5rem; align-items: center; }
-.upload-row input { font-size: .85rem; color: inherit; }
-.hint { font-size: .8rem; opacity: .6; margin: 0; }
-.error { color: #b3261e; font-size: .85rem; margin: 0; }
-.skill { border: 1px solid rgba(127,127,127,.25); border-radius: .7rem; padding: .55rem .8rem; background: #fff; }
-@media (prefers-color-scheme: dark) { .skill { background: #1a2029; } }
-.skill-head { display: flex; align-items: center; gap: .5rem; }
-.skill-name { font-weight: 600; }
-.badge { font-size: .7rem; border-radius: 999px; padding: .05rem .5rem; border: 1px solid rgba(127,127,127,.4); opacity: .8; }
-.badge[data-builtin="false"] { color: #1a7f4b; border-color: #1a7f4b88; }
-.danger-btn { margin-left: auto; color: #b3261e; }
-.skill-desc { margin: .25rem 0 0; font-size: .85rem; opacity: .8; }
+.skills-page {
+  flex: 1; overflow-y: auto;
+  width: 100%; max-width: 52rem; margin: 0 auto;
+  padding: 1.4rem 2rem 3rem;
+  display: flex; flex-direction: column; gap: 1.4rem;
+}
+.s-section h2 { margin: 0 0 .2rem; font-size: 1.05rem; }
+.s-desc { margin: 0 0 .7rem; font-size: .84rem; color: var(--text-dim); }
+.s-card {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: .9rem;
+  padding: 0 .2rem;
+  margin-bottom: .7rem;
+}
+.s-row {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 1rem; padding: .75rem .9rem;
+}
+.s-row + .s-row { border-top: 1px solid var(--border); }
+.s-info { min-width: 0; }
+.s-title { font-weight: 600; font-size: .92rem; display: flex; align-items: center; gap: .5rem; }
+.s-sub { font-size: .78rem; color: var(--text-dim); margin-top: .1rem; }
+.badge {
+  font-size: .68rem; font-weight: 400;
+  border-radius: 999px; padding: .05rem .5rem;
+  border: 1px solid var(--border); color: var(--text-dim);
+}
+.badge[data-builtin="false"] { color: var(--accent); border-color: var(--accent); }
+.upload-cluster { display: flex; align-items: center; gap: .5rem; }
+.upload-label {
+  background: var(--bg-side); border: 1px solid var(--border);
+  border-radius: .5rem; padding: .42rem .8rem;
+  cursor: pointer; font-size: .88rem;
+}
+.upload-label:hover { border-color: var(--accent); }
+.primary { background: var(--accent); color: #fff; border-radius: .5rem; padding: .42rem 1rem; }
+.primary:disabled { opacity: .5; cursor: default; }
+.danger-text { color: var(--danger); }
+.flash-row { display: flex; flex-direction: column; gap: .3rem; }
+.saved { color: var(--accent); font-size: .85rem; }
+.err { color: var(--danger); font-size: .85rem; }
 </style>

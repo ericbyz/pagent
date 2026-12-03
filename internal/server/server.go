@@ -109,6 +109,7 @@ func (s *Server) handleVersion(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{
 		"version": version.Version,
 		"pi":      version.Pi,
+		"workdir": s.cfg.WorkDir,
 	})
 }
 

@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 
 import { chat, clearChat, handleEvent, loadHistory, render, addUserMessage } from "./chat";
 import SkillsView from "./SkillsView.vue";
 import SettingsView from "./SettingsView.vue";
+import FileBrowser from "./FileBrowser.vue";
 import PSelect from "./pSelect.vue";
 
 interface Provider {
@@ -17,7 +18,7 @@ interface Provider {
   api_key?: string;
 }
 
-type Tab = "chat" | "skills" | "settings";
+type Tab = "chat" | "files" | "skills" | "settings";
 const tab = ref<Tab>("chat");
 const input = ref("");
 const providers = ref<Provider[]>([]);
@@ -31,7 +32,9 @@ const busySession = ref("");
 const availableModels = ref<string[]>([]);
 const currentModel = ref("");
 const sessions = ref<{ id: string; path: string; title: string; current: boolean }[]>([]);
+const workdir = ref("");
 let es: EventSource | null = null;
+const crumbLabel = computed(() => ({ chat: "Chat", skills: "Skills", settings: "Settings", files: "Files" }[tab.value] ?? "Chat"));
 
 // Restore persisted UI preferences on every page load. SettingsView edits
 // them; without this the theme would revert until its page was visited.
@@ -63,6 +66,16 @@ async function refreshConfigured() {
     activeIdx.value = cfg.active ?? 0;
   } catch {
     /* host offline; the chat banner covers it */
+  }
+}
+
+async function loadWorkdir() {
+  try {
+    const resp = await fetch("/api/version");
+    const v = await resp.json();
+    if (v.workdir) workdir.value = v.workdir;
+  } catch {
+    /* ignore */
   }
 }
 
@@ -215,6 +228,7 @@ onMounted(async () => {
   await loadHistory();
   await refreshConfigured();
   await loadSessions();
+  await loadWorkdir();
   scrollBottom();
 });
 onBeforeUnmount(() => es?.close());
@@ -227,6 +241,7 @@ onBeforeUnmount(() => es?.close());
       <button class="new-chat" @click="newChat"><span class="plus">＋</span> New chat</button>
       <nav class="side-nav">
         <button class="side-item" :data-active="tab === 'chat'" @click="tab = 'chat'; sidebarOpen = false">💬 Chat</button>
+        <button class="side-item" :data-active="tab === 'files'" @click="tab = 'files'; sidebarOpen = false">📁 Files</button>
         <button class="side-item" :data-active="tab === 'skills'" @click="tab = 'skills'; sidebarOpen = false">🧩 Skills</button>
       </nav>
       <div class="side-sessions" v-if="sessions.length">
@@ -259,11 +274,12 @@ onBeforeUnmount(() => es?.close());
     <main class="main">
       <header class="topbar">
         <button class="burger" @click="sidebarOpen = true">☰</button>
-        <span class="crumb">{{ tab === "skills" ? "Skills" : tab === "settings" ? "Settings" : "Chat" }}</span>
+        <span class="crumb">{{ crumbLabel }}</span>
         <span v-if="currentModel" class="model-chip">{{ currentModel }}</span>
       </header>
 
       <SkillsView v-if="tab === 'skills'" />
+      <FileBrowser v-else-if="tab === 'files'" :workdir="workdir" />
 
       <SettingsView v-else-if="tab === 'settings'" @changed="refreshConfigured(); refreshAvailableModels()" @goto-skills="tab = 'skills'" />
 
