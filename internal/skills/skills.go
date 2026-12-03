@@ -110,6 +110,9 @@ func Install(zipPath, installedDir string) (Info, error) {
 	}
 	defer zr.Close()
 
+	if err := os.MkdirAll(installedDir, 0o755); err != nil {
+		return Info{}, err
+	}
 	tmp, err := os.MkdirTemp(installedDir, ".install-")
 	if err != nil {
 		return Info{}, err
