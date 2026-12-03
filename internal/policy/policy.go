@@ -7,6 +7,7 @@ package policy
 
 import (
 	"slices"
+	"strings"
 )
 
 // Preset is a named baseline. The names are part of the API surface
@@ -45,6 +46,25 @@ var readTools = []string{"read", "ls", "grep", "find"}
 // confirmTools can modify files or run processes.
 var confirmTools = []string{"bash", "write", "edit"}
 
+// toolClass buckets a tool for the preset stages.
+func toolClass(tool string) string {
+	switch {
+	case slices.Contains(readTools, tool):
+		return "read"
+	case slices.Contains(confirmTools, tool):
+		return "mutating"
+	case strings.HasPrefix(tool, "pagent_fs_read") ||
+		tool == "pagent_fs_list" || tool == "pagent_fs_usage":
+		return "read"
+	case strings.HasPrefix(tool, "pagent_fs_remove"):
+		return "destructive"
+	case strings.HasPrefix(tool, "pagent_fs_"):
+		return "mutating"
+	default:
+		return "unknown"
+	}
+}
+
 // Engine applies a preset plus tool-name overrides to incoming calls.
 type Engine struct {
 	preset Preset
@@ -76,18 +96,19 @@ func (e *Engine) Decide(tool string, _ any) Verdict {
 
 	switch e.preset {
 	case ReadOnly:
-		if slices.Contains(readTools, tool) {
+		if toolClass(tool) == "read" {
 			return Verdict{Decision: Allow}
 		}
 		return Verdict{Decision: Deny, Reason: "preset read-only allows only read-only tools"}
 	case Balanced:
-		if slices.Contains(readTools, tool) {
+		switch toolClass(tool) {
+		case "read":
 			return Verdict{Decision: Allow}
-		}
-		if slices.Contains(confirmTools, tool) {
+		case "destructive":
+			return Verdict{Decision: Confirm, Reason: "preset balanced confirms deletions"}
+		case "mutating", "unknown":
 			return Verdict{Decision: Confirm, Reason: "preset balanced confirms mutating tools"}
 		}
-		return Verdict{Decision: Confirm, Reason: "preset balanced confirms unknown tools"}
 	case Full:
 		return Verdict{Decision: Allow}
 	}

@@ -19,10 +19,20 @@ import (
 	"github.com/ericbyz/pagent/internal/agent"
 	"github.com/ericbyz/pagent/internal/config"
 	"github.com/ericbyz/pagent/internal/modelcfg"
+	"github.com/ericbyz/pagent/internal/nasfs"
 	"github.com/ericbyz/pagent/internal/server"
 	"github.com/ericbyz/pagent/internal/version"
 	"github.com/ericbyz/pagent/web"
 )
+
+// nasRoots converts config entries to fence roots.
+func nasRoots(in []config.FSRoot) []nasfs.Root {
+	out := make([]nasfs.Root, 0, len(in))
+	for _, r := range in {
+		out = append(out, nasfs.Root{Path: r.Path, Mode: r.Mode})
+	}
+	return out
+}
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -72,10 +82,13 @@ func serve(args []string) error {
 	if _, err := modelcfg.WritePiModels(cfg.AgentDir, cfg.ProviderID, model); err != nil {
 		logger.Warn("pi models.json not written", "err", err)
 	}
+	// point pi at the builtin skill layer (installed layer = agentDir/skills)
+	server.EnsurePiSkillsSettings(cfg.AgentDir, cfg.BuiltinSkillsDir)
 
 	manager := agent.NewManager(cfg.PiBinary, cfg.BridgePath, cfg.WorkDir, cfg.AgentDir,
 		fmt.Sprintf("http://127.0.0.1:%d", cfg.Port), logger)
-	srv := server.New(cfg, logger, web.Dist(), manager)
+	nas := nasfs.NewService(cfg.WorkDir, nasRoots(cfg.FSRoots))
+	srv := server.New(cfg, logger, web.Dist(), manager, nas)
 
 	// The TOS unit omits Restart= on purpose (the platform owns the service
 	// lifecycle), so stop cleanly on the first signal.

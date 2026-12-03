@@ -19,7 +19,7 @@ func newTestServer(t *testing.T) *httptest.Server {
 		"assets/app.js": &fstest.MapFile{Data: []byte("console.log('app')")},
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	srv := New(config.Config{Port: 0}, logger, assets, nil)
+	srv := New(config.Config{Port: 0}, logger, assets, nil, nil)
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 	return ts
@@ -110,7 +110,7 @@ func TestBridgePolicyRespectsConfiguredPreset(t *testing.T) {
 		Port:         0,
 		PolicyPreset: "read-only",
 		PolicyDeny:   []string{"grep"},
-	}, logger, assets, nil)
+	}, logger, assets, nil, nil)
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 

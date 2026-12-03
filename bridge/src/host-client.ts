@@ -42,6 +42,17 @@ export class HostClient {
     return this.post<PolicyVerdict>("/api/bridge/policy", req);
   }
 
+  /** Call one fenced file operation on the host (see /api/fs/*). */
+  async fs<T = Record<string, unknown>>(op: string, body: Record<string, unknown>): Promise<T> {
+    return this.post<T>(`/api/fs/${op}`, body);
+  }
+
+  /** Read variant goes over GET with a query parameter. */
+  async fsGet<T = Record<string, unknown>>(op: string, query: Record<string, string>): Promise<T> {
+    const qs = new URLSearchParams(query).toString();
+    return this.get<T>(`/api/fs/${op}?${qs}`);
+  }
+
   private async get<T>(path: string): Promise<T> {
     const resp = await this.fetchWithTimeout(path, { method: "GET" });
     return this.parse<T>(resp);

@@ -116,8 +116,9 @@ build_platform() {
     chmod 755 "${pi_dest}/pi"
 
     # ---- bridge extension (compiled, dependency-free JS) ----
-    install -m 644 bridge/dist/index.js       "${staging}/usr/local/${APP_ID}/bridge/index.js"
-    install -m 644 bridge/dist/host-client.js "${staging}/usr/local/${APP_ID}/bridge/host-client.js"
+    for js in bridge/dist/*.js; do
+        install -m 644 "$js" "${staging}/usr/local/${APP_ID}/bridge/$(basename "$js")"
+    done
 
     # ---- metadata + docs ----
     install -m 644 config.ini    "${staging}/usr/local/${APP_ID}/config.ini"

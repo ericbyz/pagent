@@ -15,6 +15,7 @@ import (
 
 	"github.com/ericbyz/pagent/internal/agent"
 	"github.com/ericbyz/pagent/internal/config"
+	"github.com/ericbyz/pagent/internal/nasfs"
 	"github.com/ericbyz/pagent/internal/policy"
 	"github.com/ericbyz/pagent/internal/version"
 )
@@ -25,13 +26,14 @@ type Server struct {
 	policy    *policy.Engine
 	manager   *agent.Manager
 	modelPath string
+	nas       *nasfs.Service
 	handler   http.Handler
 }
 
 // New builds the handler tree. assets is the root of the built web UI
-// (web.Dist() in production); manager may be nil in minimal deployments,
-// which makes the chat endpoints answer 503.
-func New(cfg config.Config, logger *slog.Logger, assets fs.FS, manager *agent.Manager) *Server {
+// (web.Dist() in production); manager and nas may be nil in minimal
+// deployments, which makes the chat/fs endpoints answer 503.
+func New(cfg config.Config, logger *slog.Logger, assets fs.FS, manager *agent.Manager, nas *nasfs.Service) *Server {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -40,12 +42,17 @@ func New(cfg config.Config, logger *slog.Logger, assets fs.FS, manager *agent.Ma
 		policy:    policy.New(policy.Preset(cfg.PolicyPreset), cfg.PolicyAllow, cfg.PolicyDeny),
 		manager:   manager,
 		modelPath: cfg.ModelPath,
+		nas:       nas,
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/health", s.handleHealth)
 	mux.HandleFunc("GET /api/version", s.handleVersion)
 	mux.HandleFunc("POST /api/bridge/policy", s.handleBridgePolicy)
+	if s.nas != nil {
+		s.registerFSRoutes(mux)
+		s.registerSkillsRoutes(mux)
+	}
 	s.registerChatRoutes(mux)
 	// Unknown API routes answer with JSON, not with the SPA shell.
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {

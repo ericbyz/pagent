@@ -17,6 +17,7 @@ import type { ExtensionAPI, ProjectTrustEventResult } from "@earendil-works/pi-c
 import type { TSchema } from "typebox";
 
 import { HostClient, type PolicyVerdict } from "./host-client.js";
+import { asSchema, nasTools } from "./nas-tools.js";
 
 // The bridge is shipped as plain compiled JS without node_modules (pi loads
 // it with jiti). Type imports are erased by tsc, and the one tool schema is
@@ -107,6 +108,33 @@ export default function pagentBridge(pi: ExtensionAPI) {
       }
     },
   });
+
+  // NAS file tools (list/read/write/mkdir/move/remove/usage). The host's
+  // fence enforces where they can touch; the policy gate above already
+  // confirmed each call before execute runs.
+  for (const tool of nasTools(host)) {
+    pi.registerTool({
+      name: tool.name,
+      label: tool.label,
+      description: tool.description,
+      parameters: asSchema(tool.parameters),
+      annotations: tool.name.startsWith("pagent_fs_remove")
+        ? { readOnlyHint: false, destructiveHint: true }
+        : { readOnlyHint: tool.name.endsWith("_read") || tool.name.endsWith("_list") || tool.name.endsWith("_usage") },
+      async execute(_toolCallId, params) {
+        try {
+          const text = await tool.run(host, params as Record<string, unknown>);
+          return { content: [{ type: "text", text }], details: undefined };
+        } catch (err) {
+          return {
+            content: [{ type: "text", text: `pagent fs error: ${String(err)}` }],
+            details: undefined,
+            isError: true,
+          };
+        }
+      },
+    });
+  }
 
   // -- diagnostics ---------------------------------------------------------
 

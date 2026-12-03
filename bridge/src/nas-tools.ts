@@ -1,0 +1,142 @@
+// NAS file tools exposed to the agent. Every call goes through the host's
+// fenced file service (/api/fs/*), which enforces the path fence and the
+// policy engine; the tools here are thin typed wrappers.
+import type { TSchema } from "typebox";
+
+import type { HostClient } from "./host-client.js";
+
+// Literal JSON schemas: the bridge ships without node_modules, so TypeBox
+// values cannot be constructed at runtime (type-only import, erased by tsc).
+type Schema = Record<string, unknown>;
+const schema = (properties: Schema, required: string[]): Schema => ({
+  type: "object",
+  properties,
+  required,
+});
+
+const str = (description: string) => ({ type: "string", description });
+
+export interface ToolSpec {
+  name: string;
+  label: string;
+  description: string;
+  parameters: Schema;
+  run: (host: HostClient, input: Record<string, unknown>) => Promise<string>;
+}
+
+export function nasTools(host: HostClient): ToolSpec[] {
+  return [
+    {
+      name: "pagent_fs_list",
+      label: "list directory",
+      description:
+        "List a directory on the NAS (fenced: the managed workdir and configured " +
+        "shared roots). Returns entries with type and size. Use this to explore " +
+        "before any file operation.",
+      parameters: schema({ path: str("Absolute directory path, e.g. /Volume1/photos") }, ["path"]),
+      run: async (h, i) => {
+        const entries = await h.fs<{ name: string; is_dir: boolean; size: number }[]>("list", {
+          path: String(i.path),
+        });
+        return entries
+          .map((e) => (e.is_dir ? `[dir]  ${e.name}` : `[file] ${e.name} (${e.size} bytes)`))
+          .join("\n");
+      },
+    },
+    {
+      name: "pagent_fs_read",
+      label: "read file",
+      description:
+        "Read a text file (up to 1 MiB) from the fenced NAS roots. Returns the full " +
+        "content. For larger files report the size error instead of retrying.",
+      parameters: schema({ path: str("Absolute file path") }, ["path"]),
+      run: async (h, i) => {
+        const r = await h.fsGet<{ content: string; size: number }>("read", {
+          path: String(i.path),
+        });
+        return r.content;
+      },
+    },
+    {
+      name: "pagent_fs_write",
+      label: "write file",
+      description:
+        "Create or overwrite a text file inside a writable root (the managed " +
+        "workdir, or roots marked rw in the pagent config). Shared roots are " +
+        "read-only by default.",
+      parameters: schema(
+        {
+          path: str("Absolute file path inside a writable root"),
+          content: str("Full file content to write"),
+          overwrite: { type: "boolean", description: "Replace an existing file" },
+        },
+        ["path", "content"],
+      ),
+      run: async (h, i) => {
+        await h.fs("write", {
+          path: String(i.path),
+          content: String(i.content ?? ""),
+          overwrite: Boolean(i.overwrite),
+        });
+        return `written: ${i.path}`;
+      },
+    },
+    {
+      name: "pagent_fs_mkdir",
+      label: "create directory",
+      description: "Create a directory (with parents) inside a writable root.",
+      parameters: schema({ path: str("Absolute directory path") }, ["path"]),
+      run: async (h, i) => {
+        await h.fs("mkdir", { path: String(i.path) });
+        return `created: ${i.path}`;
+      },
+    },
+    {
+      name: "pagent_fs_move",
+      label: "move / rename",
+      description:
+        "Rename or move a file or directory. Both paths must stay inside the " +
+        "fenced roots and the destination must be in a writable root.",
+      parameters: schema(
+        { from: str("Absolute source path"), to: str("Absolute destination path") },
+        ["from", "to"],
+      ),
+      run: async (h, i) => {
+        await h.fs("move", { from: String(i.from), to: String(i.to) });
+        return `moved ${i.from} -> ${i.to}`;
+      },
+    },
+    {
+      name: "pagent_fs_remove",
+      label: "delete",
+      description:
+        "Delete a file or an EMPTY directory inside a writable root. Non-empty " +
+        "directories are refused: delete their files individually so every " +
+        "removal is confirmed. Destructive — expect user confirmation.",
+      parameters: schema({ path: str("Absolute path to delete") }, ["path"]),
+      run: async (h, i) => {
+        await h.fs("remove", { path: String(i.path) });
+        return `removed: ${i.path}`;
+      },
+    },
+    {
+      name: "pagent_fs_usage",
+      label: "disk usage",
+      description:
+        "Report total and free bytes of the filesystem containing a fenced path. " +
+        "Use it before large writes or to answer storage questions.",
+      parameters: schema({ path: str("Absolute path inside a fenced root") }, ["path"]),
+      run: async (h, i) => {
+        const u = await h.fsGet<{ total: number; free: number }>("usage", {
+          path: String(i.path),
+        });
+        const gb = (n: number) => (n / 1024 ** 3).toFixed(1);
+        return `total ${gb(u.total)} GiB, free ${gb(u.free)} GiB`;
+      },
+    },
+  ];
+}
+
+// Type guard helper: pi's ToolDefinition wants a TSchema; our literals satisfy
+// the shape at runtime and are cast once here.
+export const asSchema = (s: Schema) => s as unknown as TSchema;

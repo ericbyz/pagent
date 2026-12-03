@@ -33,6 +33,22 @@ type Config struct {
 	AgentDir   string `json:"agent_dir,omitempty"`
 	ModelPath  string `json:"model_path,omitempty"`
 	ProviderID string `json:"provider_id,omitempty"`
+
+	// BuiltinSkillsDir ships read-only with the deb; InstalledSkillsDir is
+	// the user layer (zip uploads), entries there win on name collisions.
+	BuiltinSkillsDir   string `json:"builtin_skills_dir,omitempty"`
+	InstalledSkillsDir string `json:"installed_skills_dir,omitempty"`
+
+	// FSRoots are additional browsable trees for the agent's NAS tools.
+	// The workdir is always read-write; roots default to read-only unless
+	// mode is "rw". Paths must be absolute.
+	FSRoots []FSRoot `json:"fs_roots,omitempty"`
+}
+
+// FSRoot is one fenced NAS tree (see internal/nasfs).
+type FSRoot struct {
+	Path string `json:"path"`
+	Mode string `json:"mode,omitempty"` // "ro" (default) | "rw"
 }
 
 // Defaults matching packaging-extras/pagent.config.default. The port must be
@@ -93,6 +109,12 @@ func Load(path string) (Config, error) {
 	}
 	if cfg.ProviderID == "" {
 		cfg.ProviderID = "pagent"
+	}
+	if cfg.BuiltinSkillsDir == "" {
+		cfg.BuiltinSkillsDir = "/usr/local/pagent/resources/skills"
+	}
+	if cfg.InstalledSkillsDir == "" {
+		cfg.InstalledSkillsDir = DefaultDataDir + "/skills"
 	}
 	if v := os.Getenv("PAGENT_PORT"); v != "" {
 		port, err := strconv.Atoi(v)

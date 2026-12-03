@@ -2,6 +2,7 @@
 import { nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 
 import { chat, clearChat, handleEvent, loadHistory, render, addUserMessage } from "./chat";
+import SkillsView from "./SkillsView.vue";
 
 interface ModelConfig {
   configured: boolean;
@@ -12,6 +13,8 @@ interface ModelConfig {
   key_set: boolean;
 }
 
+type Tab = "chat" | "skills";
+const tab = ref<Tab>("chat");
 const input = ref("");
 const showSettings = ref(false);
 const settings = ref({ base_url: "", api_key: "", api: "openai-completions", model: "", context: 0 });
@@ -143,13 +146,19 @@ onBeforeUnmount(() => es?.close());
     <header class="header">
       <h1>pagent</h1>
       <span class="conn" :data-on="chat.connected">{{ chat.connected ? "connected" : "offline" }}</span>
+      <nav class="tabs">
+        <button class="ghost tab" :data-active="tab === 'chat'" @click="tab = 'chat'">Chat</button>
+        <button class="ghost tab" :data-active="tab === 'skills'" @click="tab = 'skills'">Skills</button>
+      </nav>
       <div class="actions">
         <button class="ghost" @click="newSession" title="Start a new conversation">New</button>
         <button class="ghost" @click="openSettings" title="Configure the chat model">Settings</button>
       </div>
     </header>
 
-    <div ref="listEl" class="list">
+    <SkillsView v-if="tab === 'skills'" />
+
+    <div v-else ref="listEl" class="list">
       <div v-if="chat.messages.length === 0 && chat.uiRequests.length === 0" class="empty">
         <p>Chat with your NAS. Configure a model in Settings first.</p>
       </div>
@@ -302,4 +311,6 @@ button.danger { background: #b3261e; }
 .modal input, .modal select { border: 1px solid rgba(127,127,127,.4); border-radius: .45rem; padding: .4rem .55rem; background: inherit; color: inherit; font: inherit; }
 .modal .error { color: #b3261e; font-size: .8rem; margin: 0; }
 .modal-actions { display: flex; justify-content: flex-end; gap: .5rem; }
+.tabs { display: flex; gap: .2rem; margin-left: .5rem; }
+.tab[data-active="true"] { background: #2b6cb0; color: #fff; opacity: 1; }
 </style>
