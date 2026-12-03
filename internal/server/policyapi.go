@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"sync"
 
-	"github.com/ericbyz/pagent/internal/config"
 	"github.com/ericbyz/pagent/internal/policy"
 )
 
@@ -42,7 +41,11 @@ func (s *Server) handlePutPolicy(w http.ResponseWriter, r *http.Request) {
 	engine := policy.New(policy.Preset(in.Preset), in.Allow, in.Deny)
 	s.policy.Store(engine)
 
-	override := config.Config{
+	override := struct {
+		PolicyPreset string   `json:"policy_preset"`
+		PolicyAllow  []string `json:"policy_allow,omitempty"`
+		PolicyDeny   []string `json:"policy_deny,omitempty"`
+	}{
 		PolicyPreset: string(engine.Preset()),
 		PolicyAllow:  in.Allow,
 		PolicyDeny:   in.Deny,

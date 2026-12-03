@@ -89,7 +89,11 @@ func serve(args []string) error {
 
 	// a runtime policy override (written by Settings) wins over config.json
 	if data, err := os.ReadFile(filepath.Join(cfg.DataDir, "policy.override.json")); err == nil {
-		var ov config.Config
+		var ov struct {
+			PolicyPreset string   `json:"policy_preset"`
+			PolicyAllow  []string `json:"policy_allow"`
+			PolicyDeny   []string `json:"policy_deny"`
+		}
 		if json.Unmarshal(data, &ov) == nil && ov.PolicyPreset != "" {
 			cfg.PolicyPreset = ov.PolicyPreset
 			cfg.PolicyAllow = ov.PolicyAllow
