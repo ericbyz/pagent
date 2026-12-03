@@ -452,6 +452,22 @@ func (m *Manager) SwitchTo(path string) error {
 	return s.SwitchTo(nil, path)
 }
 
+// RemoveSession deletes a persisted conversation; if it is the live one the
+// child is reset to a fresh session first.
+func (m *Manager) RemoveSession(path string) error {
+	m.mu.Lock()
+	current := m.session
+	m.mu.Unlock()
+	if current != nil {
+		if id := current.CurrentSessionID(nil); id != "" {
+			if info, ok := scanSession(path); ok && info.ID == id {
+				_ = current.NewSession(nil)
+			}
+		}
+	}
+	return RemoveSession(m.sessionsDir, path)
+}
+
 // Get returns the running session, spawning one if needed. A session whose
 // child has exited is replaced. The session is independent of the caller's
 // context — only the bootstrap handshake is time-limited.

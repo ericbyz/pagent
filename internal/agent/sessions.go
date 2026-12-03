@@ -153,3 +153,13 @@ func (s *Session) SwitchTo(ctx context.Context, sessionPath string) error {
 	_, err := s.Request(ctx, "switch_session", map[string]any{"sessionPath": sessionPath})
 	return err
 }
+
+// RemoveSession deletes a persisted conversation file. Paths must live in
+// the session directory and carry the .jsonl suffix.
+func RemoveSession(dir, path string) error {
+	clean := filepath.Clean(path)
+	if !strings.HasSuffix(clean, ".jsonl") || filepath.Dir(clean) != filepath.Clean(dir) {
+		return errors.New("invalid session path")
+	}
+	return os.Remove(clean)
+}

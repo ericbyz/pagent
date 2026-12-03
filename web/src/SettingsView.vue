@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
+import PSelect from "./pSelect.vue";
+import PToggle from "./pToggle.vue";
 
 interface Provider {
   index?: number;
@@ -175,11 +177,15 @@ onMounted(async () => {
             <div class="s-title">界面主题</div>
             <div class="s-sub">选择浅色、深色或跟随系统主题。</div>
           </div>
-          <select class="s-select" v-model="theme" @change="onThemeChange">
-            <option value="system">🌐 跟随系统</option>
-            <option value="light">☀️ 浅色</option>
-            <option value="dark">🌙 深色</option>
-          </select>
+          <p-select
+            :model-value="theme"
+            :options="[
+              { value: 'system', label: '🌐 跟随系统' },
+              { value: 'light', label: '☀️ 浅色' },
+              { value: 'dark', label: '🌙 深色' },
+            ]"
+            @update:model-value="theme = $event; onThemeChange()"
+          />
         </div>
         <div class="s-row">
           <div class="s-info">
@@ -230,12 +236,16 @@ onMounted(async () => {
         </div>
         <div class="s-row">
           <div class="s-info"><div class="s-title">接口协议</div><div class="s-sub">端点使用的 API 类型。</div></div>
-          <select class="s-select" v-model="p.api">
-            <option value="openai-completions">openai-completions</option>
-            <option value="openai-responses">openai-responses</option>
-            <option value="anthropic-messages">anthropic-messages</option>
-            <option value="google-generative-ai">google-generative-ai</option>
-          </select>
+          <p-select
+            :model-value="p.api"
+            :options="[
+              { value: 'openai-completions', label: 'openai-completions' },
+              { value: 'openai-responses', label: 'openai-responses' },
+              { value: 'anthropic-messages', label: 'anthropic-messages' },
+              { value: 'google-generative-ai', label: 'google-generative-ai' },
+            ]"
+            @update:model-value="p.api = $event"
+          />
         </div>
         <div class="s-row">
           <div class="s-info"><div class="s-title">上下文窗口</div><div class="s-sub">令牌数,留空用默认 128000。</div></div>
@@ -258,7 +268,7 @@ onMounted(async () => {
             <div class="s-title">启用 TOS 工具</div>
             <div class="s-sub">开启后 agent 可查询已装应用与存储卷(只读)。</div>
           </div>
-          <label class="toggle"><input type="checkbox" v-model="tos.enabled" /><span class="knob"></span></label>
+          <p-toggle v-model="tos.enabled" />
         </div>
         <template v-if="tos.enabled">
           <div class="s-row">
@@ -342,22 +352,6 @@ onMounted(async () => {
 .radio { display: flex; align-items: center; gap: .35rem; font-size: .85rem; }
 .add-btn { border: 1px dashed var(--border); border-radius: .7rem; padding: .55rem; width: 100%; }
 .danger-text { color: var(--danger); }
-.toggle { position: relative; display: inline-block; width: 2.6rem; height: 1.45rem; flex-shrink: 0; }
-.toggle input { opacity: 0; width: 0; height: 0; }
-.toggle .knob {
-  position: absolute; inset: 0;
-  background: var(--border); border-radius: 999px;
-  transition: background .18s;
-}
-.toggle .knob::after {
-  content: ""; position: absolute;
-  width: 1.15rem; height: 1.15rem; border-radius: 50%;
-  background: #fff; top: .15rem; left: .15rem;
-  transition: transform .18s;
-  box-shadow: 0 1px 3px rgba(0,0,0,.3);
-}
-.toggle input:checked + .knob { background: var(--accent); }
-.toggle input:checked + .knob::after { transform: translateX(1.15rem); }
 .save-bar {
   position: fixed; bottom: 1.2rem; right: 1.6rem;
   display: flex; align-items: center; gap: .8rem;

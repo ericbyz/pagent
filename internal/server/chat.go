@@ -18,6 +18,7 @@ func (s *Server) registerChatRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/chat/models", s.handleChatModels)
 	mux.HandleFunc("POST /api/chat/model", s.handleChatSetModel)
 	mux.HandleFunc("GET /api/chat/sessions", s.handleChatSessions)
+	mux.HandleFunc("DELETE /api/chat/sessions", s.handleChatSessionDelete)
 	if s.tosPath != "" {
 		s.registerTOSRoutes(mux)
 	}
@@ -253,6 +254,24 @@ func (s *Server) handleChatUIResponse(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := sess.SendRaw(msg); err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// handleChatSessionDelete removes a persisted conversation.
+func (s *Server) handleChatSessionDelete(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Query().Get("path")
+	if path == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing path"})
+		return
+	}
+	if s.manager == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "chat not available"})
+		return
+	}
+	if err := s.manager.RemoveSession(path); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})

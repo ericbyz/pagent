@@ -4,6 +4,7 @@ import { nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 import { chat, clearChat, handleEvent, loadHistory, render, addUserMessage } from "./chat";
 import SkillsView from "./SkillsView.vue";
 import SettingsView from "./SettingsView.vue";
+import PSelect from "./pSelect.vue";
 
 interface Provider {
   index?: number;
@@ -139,6 +140,16 @@ async function loadSessions() {
   } catch { /* ignore */ }
 }
 
+async function deleteSession(path: string) {
+  busySession.value = path;
+  await fetch("/api/chat/sessions?path=" + encodeURIComponent(path), { method: "DELETE" });
+  const stillThere = sessions.value.find((s) => s.path === path);
+  if (stillThere?.current) await fetch("/api/chat/new", { method: "POST" });
+  clearChat();
+  await loadSessions();
+  busySession.value = "";
+}
+
 async function switchSession(path: string) {
   busySession.value = path;
   const resp = await fetch("/api/chat/session/switch", {
@@ -190,17 +201,23 @@ onBeforeUnmount(() => es?.close());
       </nav>
       <div class="side-sessions" v-if="sessions.length">
         <div class="side-label">Conversations</div>
-        <button
-          v-for="s in sessions" :key="s.path"
-          class="side-item session" :data-active="s.current" :disabled="busySession === s.path"
-          @click="switchSession(s.path)" :title="s.title"
-        >{{ s.title }}</button>
+        <div v-for="s in sessions" :key="s.path" class="session-row">
+          <button
+            class="side-item session" :data-active="s.current" :disabled="busySession === s.path"
+            @click="switchSession(s.path)" :title="s.title"
+          >{{ s.title }}</button>
+          <button class="session-del" :title="'Delete conversation'" :disabled="busySession === s.path"
+            @click.stop="deleteSession(s.path)">✕</button>
+        </div>
       </div>
       <div class="side-model" v-if="availableModels.length">
         <label class="side-label">Model</label>
-        <select v-model="currentModel" @change="switchModel">
-          <option v-for="m in availableModels" :key="m" :value="m">{{ m }}</option>
-        </select>
+        <p-select
+          :model-value="currentModel"
+          :options="availableModels.map((m) => ({ value: m, label: m }))"
+          placeholder="Select model"
+          @update:model-value="currentModel = $event; switchModel()"
+        />
       </div>
       <div class="side-foot">
         <span class="conn" :data-on="chat.connected">{{ chat.connected ? "online" : "offline" }}</span>
@@ -402,7 +419,11 @@ button:disabled { opacity: .4; cursor: default; }
   border: 1px solid var(--border); border-radius: .45rem; padding: .3rem .4rem;
 }
 .side-sessions { display: flex; flex-direction: column; gap: .05rem; overflow-y: auto; max-height: 30vh; }
-.session { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: .85rem; opacity: .85; }
+.session-row { display: flex; align-items: center; gap: .15rem; }
+.session { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: .85rem; opacity: .85; text-align: left; }
+.session-del { opacity: 0; color: var(--text-dim); padding: .1rem .3rem; border-radius: .35rem; font-size: .75rem; }
+.session-row:hover .session-del { opacity: .8; }
+.session-del:hover { color: var(--danger); background: var(--bg-hover); }
 .session[data-active="true"] { opacity: 1; }
 .side-foot { display: flex; flex-direction: column; gap: .2rem; padding-top: .5rem; border-top: 1px solid var(--border); }
 .conn { font-size: .75rem; color: var(--text-dim); padding: .2rem .7rem; }
