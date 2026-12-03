@@ -97,6 +97,7 @@ build_platform() {
              "${staging}/usr/local/${APP_ID}/images/icons" \
              "${staging}/usr/local/${APP_ID}/init.d" \
              "${staging}/usr/local/${APP_ID}/packaging-extras" \
+             "${staging}/usr/local/${APP_ID}/resources/skills" \
              "${staging}/usr/share/doc/${APP_ID}" \
              "${staging}/DEBIAN"
 
@@ -127,6 +128,9 @@ build_platform() {
     install -m 644 images/icons/pagent.svg "${staging}/usr/local/${APP_ID}/images/icons/pagent.svg"
     install -m 644 init.d/pagent.service "${staging}/usr/local/${APP_ID}/init.d/pagent.service"
     install -m 644 packaging-extras/pagent.config.default "${staging}/usr/local/${APP_ID}/packaging-extras/pagent.config.default"
+
+    # ---- builtin skills (read-only layer for the agent) ----
+    cp -r skills/builtin/. "${staging}/usr/local/${APP_ID}/resources/skills/"
 
     cat > "${staging}/usr/share/doc/${APP_ID}/copyright" <<EOF
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
