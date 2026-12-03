@@ -25,6 +25,8 @@ const settingsError = ref("");
 const savingSettings = ref(false);
 const listEl = ref<HTMLElement | null>(null);
 const notConfigured = ref(false);
+const tos = ref({ enabled: false, base_url: "http://127.0.0.1:8181", username: "", password: "", password_set: false });
+const tosError = ref("");
 const sidebarOpen = ref(false);
 const busySession = ref("");
 const availableModels = ref<string[]>([]);
@@ -159,6 +161,13 @@ async function switchSession(path: string) {
 async function openSettings() {
   settingsError.value = "";
   await refreshConfigured();
+  try {
+    const tresp = await fetch("/api/tos/config");
+    if (tresp.ok) {
+      const t = await tresp.json();
+      tos.value = { ...t, password: "" };
+    }
+  } catch { /* ignore */ }
   providers.value = providers.value.map((p) => ({ ...p, api_key: "" }));
   if (providers.value.length === 0) {
     providers.value = [{ name: "", base_url: "", api: "openai-completions", model: "", context: 0, key_set: false, api_key: "" }];
@@ -196,6 +205,21 @@ async function saveSettings() {
     if (!resp.ok) {
       const j = await resp.json().catch(() => ({}));
       settingsError.value = j.error ?? `HTTP ${resp.status}`;
+      return;
+    }
+    const tresp = await fetch("/api/tos/config", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        enabled: tos.value.enabled,
+        base_url: tos.value.base_url,
+        username: tos.value.username,
+        password: tos.value.password, // empty keeps stored
+      }),
+    });
+    if (!tresp.ok) {
+      const j = await tresp.json().catch(() => ({}));
+      settingsError.value = j.error ?? `HTTP ${tresp.status}`;
       return;
     }
     showSettings.value = false;
@@ -384,6 +408,24 @@ onBeforeUnmount(() => es?.close());
           </label>
         </div>
         <button class="ghost add" @click="addProvider">＋ Add provider</button>
+
+        <h2 style="margin-top:.6rem">TOS system access <span class="badge-exp">experimental, read-only</span></h2>
+        <p class="hint">
+          Let the agent answer questions about this NAS itself (installed apps,
+          storage volumes) using your TOS account. Credentials stay local.
+        </p>
+        <label class="radio" style="flex-direction:row;align-items:center;gap:.4rem">
+          <input type="checkbox" v-model="tos.enabled" /> Enable TOS tools
+        </label>
+        <template v-if="tos.enabled">
+          <div class="grid2">
+            <label>TOS username<input v-model="tos.username" placeholder="admin" /></label>
+            <label>TOS password
+              <input v-model="tos.password" type="password" :placeholder="tos.password_set ? '(stored)' : '…'" />
+            </label>
+          </div>
+          <label>TOS base URL<input v-model="tos.base_url" placeholder="http://127.0.0.1:8181" /></label>
+        </template>
         <p v-if="settingsError" class="error">{{ settingsError }}</p>
         <div class="modal-actions">
           <button class="ghost" @click="showSettings = false">Cancel</button>
@@ -633,6 +675,7 @@ button:disabled { opacity: .4; cursor: default; }
 .prov-head .del { color: var(--danger); }
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: .5rem; }
 .add { border: 1px dashed var(--border); border-radius: .6rem; padding: .5rem; }
+.badge-exp { font-size: .68rem; color: var(--warn); border: 1px solid var(--warn); border-radius: 999px; padding: .05rem .5rem; vertical-align: middle; margin-left: .4rem; font-weight: 400; }
 
 @media (max-width: 48rem) {
   .sidebar { position: fixed; inset: 0 auto 0 0; z-index: 30; transform: translateX(-100%); transition: transform .2s; }

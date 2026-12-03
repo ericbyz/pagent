@@ -27,6 +27,7 @@ type Server struct {
 	manager   *agent.Manager
 	modelPath string
 	nas       *nasfs.Service
+	tosPath   string
 	handler   http.Handler
 }
 
@@ -43,6 +44,7 @@ func New(cfg config.Config, logger *slog.Logger, assets fs.FS, manager *agent.Ma
 		manager:   manager,
 		modelPath: cfg.ModelPath,
 		nas:       nas,
+		tosPath:   cfg.TOSConfigPath,
 	}
 
 	mux := http.NewServeMux()

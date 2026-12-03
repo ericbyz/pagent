@@ -47,6 +47,11 @@ export class HostClient {
     return this.post<T>(`/api/fs/${op}`, body);
   }
 
+  /** Whitelisted read from the TOS web API. */
+  async tosGet<T = Record<string, unknown>>(path: string): Promise<T> {
+    return this.post<T>("/api/tos/get", { path });
+  }
+
   /** Read variant goes over GET with a query parameter. */
   async fsGet<T = Record<string, unknown>>(op: string, query: Record<string, string>): Promise<T> {
     const qs = new URLSearchParams(query).toString();

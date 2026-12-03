@@ -18,6 +18,7 @@ import type { TSchema } from "typebox";
 
 import { HostClient, type PolicyVerdict } from "./host-client.js";
 import { asSchema, nasTools } from "./nas-tools.js";
+import { tosEmptyParams, tosTools } from "./tos-tools.js";
 
 // The bridge is shipped as plain compiled JS without node_modules (pi loads
 // it with jiti). Type imports are erased by tsc, and the one tool schema is
@@ -149,6 +150,30 @@ export default function pagentBridge(pi: ExtensionAPI) {
       }
     },
   });
+
+  // Read-only TOS system tools (experimental; disabled until configured).
+  for (const tool of tosTools()) {
+    pi.registerTool({
+      name: tool.name,
+      label: tool.label,
+      description: tool.description,
+      parameters: tosEmptyParams as never,
+      annotations: { readOnlyHint: true },
+      async execute() {
+        try {
+          const raw = await host.tosGet(tool.path);
+          const text = JSON.stringify(raw).slice(0, 12000);
+          return { content: [{ type: "text", text }], details: undefined };
+        } catch (err) {
+          return {
+            content: [{ type: "text", text: `TOS API error: ${String(err)}` }],
+            details: undefined,
+            isError: true,
+          };
+        }
+      },
+    });
+  }
 }
 
 function describeCall(tool: string, input: unknown): string {

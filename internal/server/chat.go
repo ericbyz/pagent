@@ -18,6 +18,9 @@ func (s *Server) registerChatRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/chat/models", s.handleChatModels)
 	mux.HandleFunc("POST /api/chat/model", s.handleChatSetModel)
 	mux.HandleFunc("GET /api/chat/sessions", s.handleChatSessions)
+	if s.tosPath != "" {
+		s.registerTOSRoutes(mux)
+	}
 	mux.HandleFunc("POST /api/chat/session/switch", s.handleChatSessionSwitch)
 	mux.HandleFunc("GET /api/chat/events", s.handleChatEvents)
 	mux.HandleFunc("POST /api/chat/prompt", s.handleChatPrompt)

@@ -42,6 +42,9 @@ type Config struct {
 	// SessionsDir holds pi's persisted conversation JSONL trees.
 	SessionsDir string `json:"sessions_dir,omitempty"`
 
+	// TOSConfigPath holds the optional TOS bridge credentials state.
+	TOSConfigPath string `json:"tos_config_path,omitempty"`
+
 	// FSRoots are additional browsable trees for the agent's NAS tools.
 	// The workdir is always read-write; roots default to read-only unless
 	// mode is "rw". Paths must be absolute.
@@ -121,6 +124,9 @@ func Load(path string) (Config, error) {
 	}
 	if cfg.SessionsDir == "" {
 		cfg.SessionsDir = DefaultDataDir + "/sessions"
+	}
+	if cfg.TOSConfigPath == "" {
+		cfg.TOSConfigPath = DefaultDataDir + "/tos.cfg.json"
 	}
 	if v := os.Getenv("PAGENT_PORT"); v != "" {
 		port, err := strconv.Atoi(v)
