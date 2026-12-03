@@ -452,6 +452,53 @@ func (m *Manager) SwitchTo(path string) error {
 	return s.SwitchTo(nil, path)
 }
 
+// Clone duplicates the current conversation into a new persisted session.
+func (s *Session) Clone(ctx context.Context) error {
+	_, err := s.Request(ctx, "clone", nil)
+	return err
+}
+
+// RenameSession sets the display name of the current session.
+func (s *Session) RenameSession(ctx context.Context, name string) error {
+	_, err := s.Request(ctx, "set_session_name", map[string]any{"name": name})
+	return err
+}
+
+// LastAssistantText returns the final assistant reply of the session.
+func (s *Session) LastAssistantText(ctx context.Context) (string, error) {
+	raw, err := s.Request(ctx, "get_last_assistant_text", nil)
+	if err != nil {
+		return "", err
+	}
+	var resp struct {
+		Data struct {
+			Text string `json:"text"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return "", err
+	}
+	return resp.Data.Text, nil
+}
+
+// CloneSession duplicates the live conversation as a new persisted session.
+func (m *Manager) CloneSession() error {
+	s, err := m.Get()
+	if err != nil {
+		return err
+	}
+	return s.Clone(nil)
+}
+
+// RenameSession renames the live session.
+func (m *Manager) RenameSession(name string) error {
+	s, err := m.Get()
+	if err != nil {
+		return err
+	}
+	return s.RenameSession(nil, name)
+}
+
 // RemoveSession deletes a persisted conversation; if it is the live one the
 // child is reset to a fresh session first.
 func (m *Manager) RemoveSession(path string) error {

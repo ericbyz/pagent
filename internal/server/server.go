@@ -10,11 +10,13 @@ import (
 	"log/slog"
 	"net/http"
 	"path"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/ericbyz/pagent/internal/agent"
+	"github.com/ericbyz/pagent/internal/automation"
 	"github.com/ericbyz/pagent/internal/config"
 	"github.com/ericbyz/pagent/internal/nasfs"
 	"github.com/ericbyz/pagent/internal/policy"
@@ -29,6 +31,7 @@ type Server struct {
 	modelPath string
 	nas       *nasfs.Service
 	tosPath   string
+	auto      *automation.Store
 	handler   http.Handler
 }
 
@@ -45,6 +48,7 @@ func New(cfg config.Config, logger *slog.Logger, assets fs.FS, manager *agent.Ma
 		modelPath: cfg.ModelPath,
 		nas:       nas,
 		tosPath:   cfg.TOSConfigPath,
+		auto:      automation.NewStore(filepath.Join(cfg.DataDir, "automations.json")),
 	}
 
 	s.policy.Store(policy.New(policy.Preset(cfg.PolicyPreset), cfg.PolicyAllow, cfg.PolicyDeny))
@@ -58,6 +62,9 @@ func New(cfg config.Config, logger *slog.Logger, assets fs.FS, manager *agent.Ma
 	if s.nas != nil {
 		s.registerFSRoutes(mux)
 		s.registerSkillsRoutes(mux)
+	}
+	if s.auto != nil {
+		s.registerAutomationRoutes(mux)
 	}
 	s.registerChatRoutes(mux)
 	// Unknown API routes answer with JSON, not with the SPA shell.
@@ -74,6 +81,33 @@ func New(cfg config.Config, logger *slog.Logger, assets fs.FS, manager *agent.Ma
 
 // Handler returns the fully wired handler, for tests and for custom servers.
 func (s *Server) Handler() http.Handler { return s.handler }
+
+// hostURL is the loopback address the bridge extension uses.
+func (s *Server) hostURL() string {
+	return "http://127.0.0.1:" + itoa(s.cfg.Port)
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var b [20]byte
+	i := len(b)
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	if neg {
+		i--
+		b[i] = '-'
+	}
+	return string(b[i:])
+}
 
 // Run listens on the configured port until ctx is cancelled, then shuts down
 // gracefully.

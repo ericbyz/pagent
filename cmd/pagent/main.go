@@ -19,6 +19,7 @@ import (
 	"syscall"
 
 	"github.com/ericbyz/pagent/internal/agent"
+	"github.com/ericbyz/pagent/internal/automation"
 	"github.com/ericbyz/pagent/internal/config"
 	"github.com/ericbyz/pagent/internal/modelcfg"
 	"github.com/ericbyz/pagent/internal/nasfs"
@@ -106,10 +107,27 @@ func serve(args []string) error {
 	nas := nasfs.NewService(cfg.WorkDir, nasRoots(cfg.FSRoots))
 	srv := server.New(cfg, logger, web.Dist(), manager, nas)
 
+	// scheduled agent prompts (Settings → 自动化): run due tasks on start
+	// and every minute afterwards.
+	autoStore := automation.NewStore(filepath.Join(cfg.DataDir, "automations.json"))
+	runner := func(ctx context.Context, prompt string) (string, error) {
+		sess, err := agent.Spawn(cfg.PiBinary, cfg.BridgePath, cfg.SessionsDir, cfg.WorkDir,
+			fmt.Sprintf("http://127.0.0.1:%d", cfg.Port), cfg.AgentDir, logger)
+		if err != nil {
+			return "", err
+		}
+		defer sess.Close()
+		if err := sess.Prompt(ctx, prompt); err != nil {
+			return "", err
+		}
+		return sess.LastAssistantText(ctx)
+	}
+
 	// The TOS unit omits Restart= on purpose (the platform owns the service
 	// lifecycle), so stop cleanly on the first signal.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	automation.NewScheduler(autoStore, runner).Start(ctx)
 	return srv.Run(ctx)
 }
 
