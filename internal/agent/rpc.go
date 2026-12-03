@@ -490,6 +490,20 @@ func (m *Manager) Get() (*Session, error) {
 	return s, nil
 }
 
+// Peek returns the live session without spawning one (nil when none).
+func (m *Manager) Peek() *Session {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.session != nil {
+		select {
+		case <-m.session.Done:
+			m.session = nil
+		default:
+		}
+	}
+	return m.session
+}
+
 // SetSession installs a pre-built session (test helper and config-reload).
 func (m *Manager) SetSession(s *Session) {
 	m.mu.Lock()

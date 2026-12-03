@@ -135,7 +135,7 @@ async function send() {
   });
   if (!resp.ok) {
     const body = await resp.json().catch(() => ({ error: resp.statusText }));
-    chat.providerError = body.error ?? "";
+    chat.providerError = body.error ?? resp.statusText;
     chat.streaming = false;
     if (String(body.error ?? "").includes("no chat model")) {
       await refreshConfigured();
@@ -144,7 +144,16 @@ async function send() {
 }
 
 async function abort() {
-  await fetch("/api/chat/abort", { method: "POST" });
+  // restore the composer immediately; pi finishes aborting in the
+  // background (agent_settled still arrives and reconciles the view)
+  chat.streaming = false;
+  const ctrl = new AbortController();
+  setTimeout(() => ctrl.abort(), 3000);
+  try {
+    await fetch("/api/chat/abort", { method: "POST", signal: ctrl.signal });
+  } catch {
+    /* the host may already be busy failing the turn; the next event settles */
+  }
 }
 
 async function newChat() {

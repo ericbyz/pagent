@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"time"
@@ -181,11 +182,22 @@ func (s *Server) handleChatPrompt(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleChatAbort(w http.ResponseWriter, r *http.Request) {
-	sess := s.requireSession(w, r)
+	if s.manager == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "chat not available"})
+		return
+	}
+	sess := s.manager.Peek()
+	if sess == nil {
+		// nothing is running; the UI just wanted its streaming state cleared
+		writeJSON(w, http.StatusOK, map[string]bool{"aborted": true})
+		return
+	}
 	if sess == nil {
 		return
 	}
-	if err := sess.Abort(r.Context()); err != nil {
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	if err := sess.Abort(ctx); err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
