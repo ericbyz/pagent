@@ -83,10 +83,56 @@ function loadUiPrefs() {
 // ---- models ----
 const list = ref<Provider[]>([]);
 const activeIdx = ref(0);
+const expandedIdx = ref(-1);
+const showPresets = ref(false);
 const emptyProvider = (): Provider => ({
   name: "", base_url: "", api: "openai-completions", model: "",
   context: 0, key_set: false, api_key: "",
 });
+
+// mainstream one-click presets: color mark, display label, prefilled endpoint
+const PRESETS = [
+  { key: "deepseek",  label: "DeepSeek",       mark: "DS",  color: "#4D6BFE", base_url: "https://api.deepseek.com/v1",       api: "openai-completions",  model: "deepseek-chat" },
+  { key: "zhipu",     label: "智谱 GLM",        mark: "GLM", color: "#3859FF", base_url: "https://open.bigmodel.cn/api/paas/v4", api: "openai-completions", model: "glm-4.6" },
+  { key: "kimi",      label: "Kimi 月之暗面",    mark: "K",   color: "#171D25", base_url: "https://api.moonshot.cn/v1",        api: "openai-completions",  model: "kimi-k2-0905-preview" },
+  { key: "openai",    label: "OpenAI",         mark: "AI",  color: "#000000", base_url: "https://api.openai.com/v1",         api: "openai-completions",  model: "gpt-4o-mini" },
+  { key: "anthropic", label: "Anthropic",      mark: "A",   color: "#D97757", base_url: "https://api.anthropic.com/v1",      api: "anthropic-messages",  model: "claude-sonnet-4-20250514" },
+  { key: "ollama",    label: "Ollama 本机",     mark: "O",   color: "#6B7280", base_url: "http://127.0.0.1:11434/v1",         api: "openai-completions",  model: "" },
+  { key: "custom",    label: "自定义端点",       mark: "⚙",   color: "#6B7280", base_url: "",                                  api: "openai-completions",  model: "" },
+];
+
+function markColor(p: Provider) {
+  const hit = (PRESETS as { base_url: string; color: string; mark: string }[]).find((x) => p.base_url === x.base_url);
+  if (hit) return hit.color;
+  return "#6B7280";
+}
+function markText(p: Provider) {
+  if (p.name) return p.name.slice(0, 2).toUpperCase();
+  const hit = (PRESETS as { base_url: string; color: string; mark: string }[]).find((x) => p.base_url === x.base_url);
+  return hit ? hit.mark : "⚙";
+}
+
+function addFromPreset(key: string) {
+  const preset = PRESETS.find((x) => x.key === key);
+  if (!preset) return;
+  list.value.push({
+    name: preset.label,
+    base_url: preset.base_url,
+    api: preset.api,
+    model: preset.model,
+    context: 0,
+    key_set: false,
+    api_key: "",
+  });
+  const idx = list.value.length - 1;
+  activeIdx.value = idx;
+  expandedIdx.value = idx;
+  showPresets.value = false;
+}
+
+function toggleEdit(i: number) {
+  expandedIdx.value = expandedIdx.value === i ? -1 : i;
+}
 
 async function loadModels() {
   try {
@@ -315,55 +361,87 @@ onMounted(async () => {
         <section class="s-section">
           <h2>模型设置</h2>
           <p class="s-desc">
-            配置任意 OpenAI 兼容端点（DeepSeek、Qwen、GLM、Kimi、Ollama、vLLM、new-api…）。
-            密钥保存在 NAS 本地；密钥留空表示沿用已存值。勾选"默认"的端点用于新对话。
+            支持任意 OpenAI 兼容端点。密钥保存在 NAS 本地；留空表示沿用已存值。
+            勾选"默认"的端点用于新对话。
           </p>
-          <div class="s-card" v-for="(p, i) in list" :key="i" :data-active="i === activeIdx">
-            <div class="s-row">
-              <div class="s-info">
-                <div class="s-title"><label class="radio"><input type="radio" :checked="i === activeIdx" @change="activeIdx = i" /> 默认模型</label></div>
-                <div class="s-sub">新对话默认使用此端点。</div>
+
+          <div class="s-card">
+            <div v-for="(p, i) in list" :key="i" class="prov-line" :data-active="i === activeIdx">
+              <span class="prov-logo" :style="{ background: markColor(p) }">{{ markText(p) }}</span>
+              <span class="prov-name">
+                {{ p.name || p.model || "(未命名)" }}
+                <span v-if="i === activeIdx" class="def-badge">默认</span>
+                <span v-if="!p.key_set" class="nokey">未设密钥</span>
+              </span>
+              <span class="prov-model">{{ p.model }}</span>
+              <span class="prov-ops">
+                <button class="ghost" @click="toggleEdit(i); activeIdx = i">
+                  {{ expandedIdx === i ? "收起" : "编辑" }}
+                </button>
+                <button class="ghost danger-text" @click="removeProvider(i)">删除</button>
+              </span>
+            </div>
+            <p v-if="list.length === 0" class="empty-line">尚未添加模型。</p>
+          </div>
+
+          <!-- expanded editor -->
+          <div v-for="(p, i) in list" :key="'e' + i">
+            <div v-if="expandedIdx === i" class="s-card edit-card" :data-active="i === activeIdx">
+              <div class="s-row">
+                <div class="s-info"><div class="s-title">显示名称</div><div class="s-sub">界面上展示的名字。</div></div>
+                <input class="s-input" v-model="p.name" placeholder="DeepSeek" />
               </div>
-              <button class="ghost danger-text" @click="removeProvider(i)">删除</button>
-            </div>
-            <div class="s-row">
-              <div class="s-info"><div class="s-title">显示名称</div><div class="s-sub">界面上展示的名字。</div></div>
-              <input class="s-input" v-model="p.name" placeholder="DeepSeek" />
-            </div>
-            <div class="s-row">
-              <div class="s-info"><div class="s-title">模型 ID</div><div class="s-sub">发送给 API 的模型标识。</div></div>
-              <input class="s-input" v-model="p.model" placeholder="deepseek-chat" />
-            </div>
-            <div class="s-row">
-              <div class="s-info"><div class="s-title">Base URL</div><div class="s-sub">OpenAI 兼容端点地址。</div></div>
-              <input class="s-input" v-model="p.base_url" placeholder="https://api.deepseek.com/v1" />
-            </div>
-            <div class="s-row">
-              <div class="s-info"><div class="s-title">API 密钥</div><div class="s-sub">{{ p.key_set ? "已保存，留空沿用。" : "保存在 NAS 本地。" }}</div></div>
-              <input class="s-input" v-model="p.api_key" type="password" :placeholder="p.key_set ? '(已存储)' : 'sk-…'" />
-            </div>
-            <div class="s-row">
-              <div class="s-info"><div class="s-title">接口协议</div><div class="s-sub">端点使用的 API 类型。</div></div>
-              <p-select
-                :model-value="p.api"
-                :options="[
-                  { value: 'openai-completions', label: 'openai-completions' },
-                  { value: 'openai-responses', label: 'openai-responses' },
-                  { value: 'anthropic-messages', label: 'anthropic-messages' },
-                  { value: 'google-generative-ai', label: 'google-generative-ai' },
-                ]"
-                @update:model-value="p.api = $event"
-              />
-            </div>
-            <div class="s-row">
-              <div class="s-info"><div class="s-title">上下文窗口</div><div class="s-sub">令牌数，留空用默认 128000。</div></div>
-              <div class="s-input-unit">
-                <input class="s-input num" v-model.number="p.context" type="number" min="1024" placeholder="128000" />
-                <span class="unit">tok</span>
+              <div class="s-row">
+                <div class="s-info"><div class="s-title">模型 ID</div><div class="s-sub">发送给 API 的模型标识。</div></div>
+                <input class="s-input" v-model="p.model" placeholder="deepseek-chat" />
+              </div>
+              <div class="s-row">
+                <div class="s-info"><div class="s-title">Base URL</div><div class="s-sub">OpenAI 兼容端点地址。</div></div>
+                <input class="s-input" v-model="p.base_url" placeholder="https://api.deepseek.com/v1" />
+              </div>
+              <div class="s-row">
+                <div class="s-info"><div class="s-title">API 密钥</div><div class="s-sub">{{ p.key_set ? "已保存，留空沿用。" : "保存在 NAS 本地。" }}</div></div>
+                <input class="s-input" v-model="p.api_key" type="password" :placeholder="p.key_set ? '(已存储)' : 'sk-…'" />
+              </div>
+              <div class="s-row">
+                <div class="s-info"><div class="s-title">接口协议</div><div class="s-sub">端点使用的 API 类型。</div></div>
+                <p-select
+                  :model-value="p.api"
+                  :options="[
+                    { value: 'openai-completions', label: 'openai-completions' },
+                    { value: 'openai-responses', label: 'openai-responses' },
+                    { value: 'anthropic-messages', label: 'anthropic-messages' },
+                    { value: 'google-generative-ai', label: 'google-generative-ai' },
+                  ]"
+                  @update:model-value="p.api = $event"
+                />
+              </div>
+              <div class="s-row">
+                <div class="s-info"><div class="s-title">上下文窗口</div><div class="s-sub">令牌数，留空用默认 128000。</div></div>
+                <div class="s-input-unit">
+                  <input class="s-input num" v-model.number="p.context" type="number" min="1024" placeholder="128000" />
+                  <span class="unit">tok</span>
+                </div>
               </div>
             </div>
           </div>
-          <button class="ghost add-btn" @click="addProvider">＋ 添加模型</button>
+
+          <!-- one-click presets -->
+          <div class="s-card add-card">
+            <div class="s-row" style="border-top:none">
+              <div class="s-info">
+                <div class="s-title">添加模型</div>
+                <div class="s-sub">选择服务商一键填入地址与模型，只需补充 API 密钥。</div>
+              </div>
+              <button class="ghost" @click="showPresets = !showPresets">{{ showPresets ? "收起" : "＋ 添加" }}</button>
+            </div>
+            <div v-if="showPresets" class="preset-grid">
+              <button v-for="x in PRESETS" :key="x.key" class="preset-item" @click="addFromPreset(x.key)">
+                <span class="preset-logo" :style="{ background: x.color }">{{ x.mark }}</span>
+                <span class="preset-label">{{ x.label }}</span>
+              </button>
+            </div>
+          </div>
         </section>
       </template>
 
@@ -535,4 +613,43 @@ onMounted(async () => {
   .set-nav { width: 9rem; }
   .s-select, .s-input { width: 9rem; }
 }
+    .prov-line {
+      display: flex; align-items: center; gap: .7rem;
+      padding: .6rem .9rem;
+    }
+    .prov-line + .prov-line { border-top: 1px solid var(--border); }
+    .prov-line[data-active="true"] { background: color-mix(in srgb, var(--accent) 6%, transparent); }
+    .prov-logo {
+      flex-shrink: 0;
+      width: 1.7rem; height: 1.7rem; border-radius: 50%;
+      color: #fff; font-size: .62rem; font-weight: 700;
+      display: grid; place-items: center;
+    }
+    .prov-name { font-weight: 600; font-size: .92rem; display: flex; align-items: center; gap: .45rem; min-width: 0; }
+    .def-badge { font-size: .66rem; color: var(--accent); border: 1px solid var(--accent); border-radius: 999px; padding: 0 .45rem; font-weight: 400; }
+    .nokey { font-size: .66rem; color: var(--warn); border: 1px solid var(--warn); border-radius: 999px; padding: 0 .45rem; font-weight: 400; }
+    .prov-model { flex: 1; font-size: .8rem; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; }
+    .prov-ops { display: flex; gap: .3rem; }
+    .empty-line { padding: .8rem .9rem; font-size: .85rem; color: var(--text-dim); margin: 0; }
+    .edit-card { margin: -.3rem .6rem .6rem; }
+    .add-card .s-row { border-top: none; }
+    .preset-grid {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(9.5rem, 1fr));
+      gap: .5rem; padding: .6rem .9rem .9rem;
+    }
+    .preset-item {
+      display: flex; align-items: center; gap: .5rem;
+      border: 1px solid var(--border); border-radius: .6rem;
+      padding: .5rem .6rem; font-size: .86rem;
+      background: var(--bg-side); color: inherit;
+    }
+    .preset-item:hover { border-color: var(--accent); }
+    .preset-logo {
+      flex-shrink: 0;
+      width: 1.5rem; height: 1.5rem; border-radius: 50%;
+      color: #fff; font-size: .6rem; font-weight: 700;
+      display: grid; place-items: center;
+    }
+    .preset-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
 </style>
