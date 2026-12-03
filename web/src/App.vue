@@ -4,34 +4,68 @@ import { nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 import { chat, clearChat, handleEvent, loadHistory, render, addUserMessage } from "./chat";
 import SkillsView from "./SkillsView.vue";
 
-interface ModelConfig {
-  configured: boolean;
+interface Provider {
+  index?: number;
+  name: string;
   base_url: string;
   api: string;
   model: string;
   context: number;
   key_set: boolean;
+  api_key?: string;
 }
 
 type Tab = "chat" | "skills";
 const tab = ref<Tab>("chat");
 const input = ref("");
 const showSettings = ref(false);
-const settings = ref({ base_url: "", api_key: "", api: "openai-completions", model: "", context: 0 });
+const providers = ref<Provider[]>([]);
+const activeIdx = ref(0);
 const settingsError = ref("");
 const savingSettings = ref(false);
 const listEl = ref<HTMLElement | null>(null);
 const notConfigured = ref(false);
+const sidebarOpen = ref(false);
+const availableModels = ref<string[]>([]);
+const currentModel = ref("");
 let es: EventSource | null = null;
 
 async function refreshConfigured() {
   try {
     const resp = await fetch("/api/models");
-    const cfg: ModelConfig = await resp.json();
+    const cfg = await resp.json();
     notConfigured.value = !cfg.configured;
+    providers.value = (cfg.providers ?? []) as Provider[];
+    activeIdx.value = cfg.active ?? 0;
   } catch {
     /* host offline; the chat banner covers it */
   }
+}
+
+async function refreshAvailableModels() {
+  try {
+    const resp = await fetch("/api/chat/models");
+    if (!resp.ok) return;
+    const data = await resp.json();
+    const list: any[] = Array.isArray(data) ? data : (data.models ?? []);
+    availableModels.value = list
+      .map((m) => (typeof m === "string" ? m : `${m.provider ?? ""}/${m.id ?? m.model ?? m.name ?? ""}`))
+      .filter((s) => s.length > 1);
+    if (availableModels.value.length > 0 && !currentModel.value) {
+      currentModel.value = availableModels.value[0];
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+async function switchModel() {
+  if (!currentModel.value) return;
+  await fetch("/api/chat/model", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ model: currentModel.value }),
+  });
 }
 
 async function scrollBottom() {
@@ -44,14 +78,14 @@ function connect() {
   es = new EventSource("/api/chat/events");
   es.onopen = () => {
     chat.connected = true;
+    refreshAvailableModels();
   };
   es.onerror = () => {
     chat.connected = false;
   };
   es.onmessage = (m) => {
     handleEvent(m.data);
-    if (m.data.includes("agent_settled")) scrollBottom();
-    else if (chat.streaming) scrollBottom();
+    scrollBottom();
   };
 }
 
@@ -69,8 +103,11 @@ async function send() {
   });
   if (!resp.ok) {
     const body = await resp.json().catch(() => ({ error: resp.statusText }));
-    chat.messages.push({ role: "system", text: `host error: ${body.error ?? ""}`, thinking: "", tools: [] });
+    chat.providerError = body.error ?? "";
     chat.streaming = false;
+    if (String(body.error ?? "").includes("no chat model")) {
+      await refreshConfigured();
+    }
   }
 }
 
@@ -78,33 +115,48 @@ async function abort() {
   await fetch("/api/chat/abort", { method: "POST" });
 }
 
-async function newSession() {
+async function newChat() {
   await fetch("/api/chat/new", { method: "POST" });
   clearChat();
+  sidebarOpen.value = false;
 }
 
 async function openSettings() {
   settingsError.value = "";
-  const resp = await fetch("/api/models");
-  const cfg: ModelConfig = await resp.json();
-  settings.value.base_url = cfg.base_url ?? "";
-  settings.value.api = cfg.api || "openai-completions";
-  settings.value.model = cfg.model ?? "";
-  settings.value.context = cfg.context ?? 0;
-  settings.value.api_key = "";
+  await refreshConfigured();
+  providers.value = providers.value.map((p) => ({ ...p, api_key: "" }));
+  if (providers.value.length === 0) {
+    providers.value = [{ name: "", base_url: "", api: "openai-completions", model: "", context: 0, key_set: false, api_key: "" }];
+  }
   showSettings.value = true;
+  sidebarOpen.value = false;
+}
+
+function addProvider() {
+  providers.value.push({ name: "", base_url: "", api: "openai-completions", model: "", context: 0, key_set: false, api_key: "" });
+}
+
+function removeProvider(i: number) {
+  providers.value.splice(i, 1);
+  if (activeIdx.value >= providers.value.length) activeIdx.value = 0;
 }
 
 async function saveSettings() {
   savingSettings.value = true;
   settingsError.value = "";
   try {
-    const body: Record<string, unknown> = { ...settings.value };
-    if (!body.api_key) delete body.api_key; // empty = keep stored key
+    const clean = providers.value.map((p) => {
+      const out: Record<string, unknown> = {
+        name: p.name, base_url: p.base_url, api: p.api, model: p.model,
+        context: p.context || 0,
+      };
+      if (p.api_key) out.api_key = p.api_key;
+      return out;
+    });
     const resp = await fetch("/api/models", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+      body: JSON.stringify({ providers: clean, active: activeIdx.value }),
     });
     if (!resp.ok) {
       const j = await resp.json().catch(() => ({}));
@@ -113,7 +165,9 @@ async function saveSettings() {
     }
     showSettings.value = false;
     clearChat();
+    currentModel.value = "";
     await refreshConfigured();
+    refreshAvailableModels();
   } finally {
     savingSettings.value = false;
   }
@@ -142,175 +196,402 @@ onBeforeUnmount(() => es?.close());
 </script>
 
 <template>
-  <main class="shell">
-    <header class="header">
-      <h1>pagent</h1>
-      <span class="conn" :data-on="chat.connected">{{ chat.connected ? "connected" : "offline" }}</span>
-      <nav class="tabs">
-        <button class="ghost tab" :data-active="tab === 'chat'" @click="tab = 'chat'">Chat</button>
-        <button class="ghost tab" :data-active="tab === 'skills'" @click="tab = 'skills'">Skills</button>
+  <div class="app">
+    <aside class="sidebar" :data-open="sidebarOpen">
+      <div class="side-head"><span class="logo">p<span class="logo-dot">a</span>gent</span></div>
+      <button class="new-chat" @click="newChat"><span class="plus">＋</span> New chat</button>
+      <nav class="side-nav">
+        <button class="side-item" :data-active="tab === 'chat'" @click="tab = 'chat'; sidebarOpen = false">💬 Chat</button>
+        <button class="side-item" :data-active="tab === 'skills'" @click="tab = 'skills'; sidebarOpen = false">🧩 Skills</button>
       </nav>
-      <div class="actions">
-        <button class="ghost" @click="newSession" title="Start a new conversation">New</button>
-        <button class="ghost" @click="openSettings" title="Configure the chat model">Settings</button>
+      <div class="side-model" v-if="availableModels.length">
+        <label class="side-label">Model</label>
+        <select v-model="currentModel" @change="switchModel">
+          <option v-for="m in availableModels" :key="m" :value="m">{{ m }}</option>
+        </select>
       </div>
-    </header>
-
-    <SkillsView v-if="tab === 'skills'" />
-
-    <div v-else ref="listEl" class="list">
-      <div v-if="chat.messages.length === 0 && chat.uiRequests.length === 0" class="empty">
-        <p>Chat with your NAS. Configure a model in Settings first.</p>
+      <div class="side-foot">
+        <span class="conn" :data-on="chat.connected">{{ chat.connected ? "online" : "offline" }}</span>
+        <button class="side-item" @click="openSettings">⚙ Settings</button>
       </div>
+    </aside>
+    <div class="sidebar-scrim" v-if="sidebarOpen" @click="sidebarOpen = false"></div>
 
-      <div v-if="notConfigured" class="banner">
-        No chat model configured yet.
-        <button class="ghost" @click="openSettings">Configure now</button>
-      </div>
+    <main class="main">
+      <header class="topbar">
+        <button class="burger" @click="sidebarOpen = true">☰</button>
+        <span class="crumb">{{ tab === "skills" ? "Skills" : "Chat" }}</span>
+        <span v-if="currentModel" class="model-chip">{{ currentModel }}</span>
+      </header>
 
-      <div v-if="chat.providerError" class="banner error-banner">
-        {{ chat.providerError }}
-        <button class="ghost" @click="chat.providerError = ''">✕</button>
-      </div>
+      <SkillsView v-if="tab === 'skills'" />
 
-      <div v-for="(m, i) in chat.messages" :key="i" class="msg" :data-role="m.role">
-        <div class="role">{{ m.role }}</div>
-        <div v-if="m.thinking" class="thinking">{{ m.thinking }}</div>
-        <div class="text" v-html="render(m.text, m.role)"></div>
-        <div v-for="t in m.tools" :key="t.toolCallId" class="tool" :data-status="t.status">
-          <span class="tool-name">{{ t.name }} · {{ toolLabel(t.status) }}</span>
-          <pre v-if="t.output" class="tool-out">{{ t.output }}</pre>
+      <template v-else>
+        <div ref="listEl" class="list">
+          <div v-if="chat.messages.length === 0 && chat.uiRequests.length === 0" class="empty">
+            <div class="empty-logo">p<span>a</span>gent</div>
+            <p>Ask anything about your NAS.</p>
+            <p v-if="notConfigured" class="empty-sub">
+              First time? <button class="link" @click="openSettings">Configure a model</button> to start.
+            </p>
+          </div>
+
+          <div v-for="(m, i) in chat.messages" :key="i" class="turn" :data-role="m.role">
+            <template v-if="m.role === 'user'">
+              <div class="user-bubble">{{ m.text }}</div>
+            </template>
+            <template v-else-if="m.role === 'assistant'">
+              <div class="assistant-row">
+                <div class="avatar">p</div>
+                <div class="assistant-body">
+                  <details v-if="m.thinking" class="thinking"><summary>Thinking</summary><div>{{ m.thinking }}</div></details>
+                  <div class="md" v-html="render(m.text, 'assistant')"></div>
+                  <div v-for="t in m.tools" :key="t.toolCallId" class="tool">
+                    <details>
+                      <summary>
+                        <span class="tool-icon" :data-status="t.status">{{ t.status === "running" ? "⟳" : t.status === "error" ? "✕" : "✓" }}</span>
+                        {{ t.name }} <span class="tool-state">{{ toolLabel(t.status) }}</span>
+                      </summary>
+                      <pre v-if="t.argsPreview" class="tool-args">{{ t.argsPreview }}</pre>
+                      <pre v-if="t.output" class="tool-out">{{ t.output }}</pre>
+                    </details>
+                  </div>
+                </div>
+              </div>
+            </template>
+            <template v-else>
+              <div class="sys">{{ m.text }}</div>
+            </template>
+          </div>
+
+          <div v-for="r in chat.uiRequests" :key="r.id" class="confirm-card">
+            <div class="confirm-title">{{ r.title }}</div>
+            <div class="confirm-msg">{{ r.message }}</div>
+            <div class="confirm-actions">
+              <template v-if="r.method === 'confirm'">
+                <button class="primary" @click="answerUI(r.id, true)">Allow</button>
+                <button class="ghost" @click="answerUI(r.id, false)">Deny</button>
+              </template>
+              <template v-else-if="r.method === 'select'">
+                <button v-for="opt in r.options ?? []" :key="opt" class="ghost" @click="answerUI(r.id, opt)">{{ opt }}</button>
+              </template>
+              <button class="ghost" @click="answerUI(r.id, undefined, true)">Cancel</button>
+            </div>
+          </div>
+
+          <div v-if="chat.streaming" class="typing"><span></span><span></span><span></span></div>
         </div>
-      </div>
 
-      <div v-for="r in chat.uiRequests" :key="r.id" class="confirm-card">
-        <div class="confirm-title">{{ r.title }}</div>
-        <div class="confirm-msg">{{ r.message }}</div>
-        <div class="confirm-actions">
-          <template v-if="r.method === 'confirm'">
-            <button class="danger" @click="answerUI(r.id, true)">Allow</button>
-            <button class="ghost" @click="answerUI(r.id, false)">Deny</button>
-          </template>
-          <template v-else-if="r.method === 'select'">
-            <button v-for="opt in r.options ?? []" :key="opt" class="ghost" @click="answerUI(r.id, opt)">
-              {{ opt }}
-            </button>
-          </template>
-          <button class="ghost" @click="answerUI(r.id, undefined, true)">Cancel</button>
+        <div class="composer-wrap">
+          <div v-if="chat.providerError" class="err-line">
+            <span>{{ chat.providerError }}</span>
+            <button class="link" @click="chat.providerError = ''">dismiss</button>
+          </div>
+          <div class="composer">
+            <textarea
+              v-model="input"
+              :disabled="!chat.connected"
+              rows="1"
+              placeholder="Message pagent…"
+              @keydown.enter.exact.prevent="send"
+              @input="autoGrow($event)"
+            ></textarea>
+            <button v-if="chat.streaming" class="send stop" @click="abort" title="Stop">■</button>
+            <button v-else class="send" :disabled="!input.trim() || !chat.connected" @click="send" title="Send">↑</button>
+          </div>
+          <p class="foot-note">pagent can make mistakes. Write operations always ask for confirmation.</p>
         </div>
-      </div>
-
-      <div v-if="chat.streaming" class="typing">working…</div>
-    </div>
-
-    <form class="composer" @submit.prevent="send">
-      <textarea
-        v-model="input"
-        :disabled="!chat.connected"
-        rows="2"
-        placeholder="Ask about your NAS…"
-        @keydown.enter.exact.prevent="send"
-      ></textarea>
-      <div class="composer-actions">
-        <button v-if="chat.streaming" type="button" class="danger" @click="abort">Stop</button>
-        <button v-else type="submit" :disabled="!input.trim() || !chat.connected">Send</button>      </div>
-    </form>
+      </template>
+    </main>
 
     <div v-if="showSettings" class="modal-backdrop" @click.self="showSettings = false">
       <div class="modal">
-        <h2>Chat model</h2>
+        <h2>Models</h2>
         <p class="hint">
           Any OpenAI-compatible endpoint works (DeepSeek, Qwen, GLM, Kimi, Ollama,
-          vLLM, new-api…). Keys stay on the NAS and are never sent to the browser.
+          vLLM, new-api…). Keys stay on the NAS and never reach the browser.
+          An empty key field keeps the stored one.
         </p>
-        <label>Base URL
-          <input v-model="settings.base_url" placeholder="https://api.deepseek.com/v1" />
-        </label>
-        <label>API key
-          <input v-model="settings.api_key" type="password"
-                 :placeholder="settings.base_url ? '(unchanged)' : 'sk-…'" />
-        </label>
-        <label>API type
-          <select v-model="settings.api">
-            <option value="openai-completions">openai-completions</option>
-            <option value="openai-responses">openai-responses</option>
-            <option value="anthropic-messages">anthropic-messages</option>
-            <option value="google-generative-ai">google-generative-ai</option>
-          </select>
-        </label>
-        <label>Model ID
-          <input v-model="settings.model" placeholder="deepseek-chat" />
-        </label>
-        <label>Context window (tokens, optional)
-          <input v-model.number="settings.context" type="number" min="1024" placeholder="128000" />
-        </label>
+        <div v-for="(p, i) in providers" :key="i" class="prov" :data-active="i === activeIdx">
+          <div class="prov-head">
+            <label class="radio"><input type="radio" :checked="i === activeIdx" @change="activeIdx = i" /> default</label>
+            <button class="ghost del" @click="removeProvider(i)">Remove</button>
+          </div>
+          <div class="grid2">
+            <label>Name<input v-model="p.name" placeholder="DeepSeek" /></label>
+            <label>Model ID<input v-model="p.model" placeholder="deepseek-chat" /></label>
+          </div>
+          <label>Base URL<input v-model="p.base_url" placeholder="https://api.deepseek.com/v1" /></label>
+          <div class="grid2">
+            <label>API key
+              <input v-model="p.api_key" type="password" :placeholder="p.key_set ? '(stored)' : 'sk-…'" />
+            </label>
+            <label>API type
+              <select v-model="p.api">
+                <option value="openai-completions">openai-completions</option>
+                <option value="openai-responses">openai-responses</option>
+                <option value="anthropic-messages">anthropic-messages</option>
+                <option value="google-generative-ai">google-generative-ai</option>
+              </select>
+            </label>
+          </div>
+          <label>Context window (tokens, optional)
+            <input v-model.number="p.context" type="number" min="1024" placeholder="128000" />
+          </label>
+        </div>
+        <button class="ghost add" @click="addProvider">＋ Add provider</button>
         <p v-if="settingsError" class="error">{{ settingsError }}</p>
         <div class="modal-actions">
           <button class="ghost" @click="showSettings = false">Cancel</button>
-          <button :disabled="savingSettings || !settings.base_url || !settings.model" @click="saveSettings">
+          <button class="primary" :disabled="savingSettings || providers.length === 0" @click="saveSettings">
             {{ savingSettings ? "Saving…" : "Save" }}
           </button>
         </div>
       </div>
     </div>
-  </main>
+  </div>
 </template>
+
+<script lang="ts">
+export default {
+  methods: {
+    autoGrow(e: Event) {
+      const el = e.target as HTMLTextAreaElement;
+      el.style.height = "auto";
+      el.style.height = Math.min(el.scrollHeight, 160) + "px";
+    },
+  },
+};
+</script>
 
 <style>
 :root {
   color-scheme: light dark;
-  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
-  line-height: 1.5;
+  --bg: #ffffff;
+  --bg-side: #f9f9f9;
+  --bg-hover: #ececec;
+  --bubble: #f4f4f4;
+  --text: #0d0d0d;
+  --text-dim: #8e8ea0;
+  --border: #e4e4e4;
+  --accent: #10a37f;
+  --danger: #b3261e;
+  --warn: #d97706;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #212121;
+    --bg-side: #171717;
+    --bg-hover: #2f2f2f;
+    --bubble: #2f2f2f;
+    --text: #ececec;
+    --text-dim: #9b9b9b;
+    --border: #363636;
+    --danger: #f87171;
+    --warn: #fbbf24;
+  }
 }
 * { box-sizing: border-box; }
-body { margin: 0; background: #f5f6f8; color: #1c222b; }
-@media (prefers-color-scheme: dark) {
-  body { background: #12161c; color: #e6e9ee; }
+html, body { height: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-size: 15px;
+  line-height: 1.6;
 }
-.shell { max-width: 46rem; margin: 0 auto; height: 100vh; display: flex; flex-direction: column; padding: 0.75rem; gap: 0.5rem; }
-.header { display: flex; align-items: center; gap: 0.75rem; }
-.header h1 { margin: 0; font-size: 1.3rem; }
-.conn { font-size: 0.75rem; opacity: 0.55; }
-.conn[data-on="true"] { color: #1a7f4b; opacity: 1; }
-.actions { margin-left: auto; display: flex; gap: 0.4rem; }
-button { border: 1px solid rgba(127,127,127,.4); background: #2b6cb0; color: #fff; border-radius: .5rem; padding: .35rem .9rem; cursor: pointer; font-size: .9rem; }
-button:disabled { opacity: .45; cursor: default; }
-button.ghost { background: transparent; color: inherit; }
-button.danger { background: #b3261e; }
-.list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: .6rem; padding: .5rem 0; }
-.empty { opacity: .55; text-align: center; margin-top: 4rem; }
-.msg { border: 1px solid rgba(127,127,127,.25); border-radius: .7rem; padding: .55rem .8rem; background: #fff; }
-@media (prefers-color-scheme: dark) { .msg { background: #1a2029; } }
-.msg[data-role="user"] { background: #2b6cb022; border-color: #2b6cb066; }
-.msg .role { font-size: .68rem; text-transform: uppercase; letter-spacing: .07em; opacity: .5; }
-.msg .text { white-space: pre-wrap; overflow-wrap: anywhere; }
-.msg .text p { margin: .35em 0; }
-.thinking { font-size: .8rem; opacity: .55; border-left: 2px solid rgba(127,127,127,.4); padding-left: .6rem; margin: .3rem 0; white-space: pre-wrap; }
-.tool { margin-top: .4rem; border: 1px dashed rgba(127,127,127,.4); border-radius: .5rem; padding: .35rem .6rem; font-size: .8rem; }
-.tool-name { font-family: ui-monospace, monospace; }
-.tool[data-status="running"] .tool-name::after { content: " …"; animation: pulse 1s infinite; }
-.tool[data-status="error"] { border-color: #b3261e88; }
-.tool-out { margin: .3rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere; opacity: .8; max-height: 10rem; overflow-y: auto; }
-@keyframes pulse { 50% { opacity: .4; } }
-.typing { opacity: .5; font-size: .85rem; padding: .2rem .4rem; }
-.banner { border: 1px solid #d97706aa; background: #d9770615; border-radius: .7rem; padding: .55rem .8rem; font-size: .88rem; display: flex; align-items: center; justify-content: space-between; gap: .6rem; }
-.error-banner { border-color: #b3261eaa; background: #b3261e15; }
-.confirm-card { border: 1px solid #d97706aa; background: #d9770615; border-radius: .7rem; padding: .6rem .8rem; }
+button { font: inherit; cursor: pointer; border: none; background: none; color: inherit; }
+button:disabled { opacity: .4; cursor: default; }
+.ghost { border-radius: .5rem; padding: .3rem .7rem; }
+.ghost:hover { background: var(--bg-hover); }
+.link { color: var(--accent); text-decoration: underline; padding: 0; }
+.primary { background: var(--accent); color: #fff; border-radius: .5rem; padding: .45rem 1rem; }
+
+.app { display: flex; height: 100vh; }
+
+.sidebar {
+  width: 16rem; flex-shrink: 0;
+  background: var(--bg-side);
+  border-right: 1px solid var(--border);
+  display: flex; flex-direction: column;
+  padding: .8rem .6rem;
+  gap: .5rem;
+}
+.side-head { padding: .2rem .4rem .6rem; }
+.logo { font-weight: 700; font-size: 1.1rem; letter-spacing: -.02em; }
+.logo-dot { color: var(--accent); }
+.new-chat {
+  width: 100%; text-align: left;
+  border: 1px solid var(--border); border-radius: .6rem;
+  padding: .5rem .7rem; margin-bottom: .3rem;
+}
+.new-chat:hover { background: var(--bg-hover); }
+.new-chat .plus { margin-right: .4rem; color: var(--accent); }
+.side-nav { display: flex; flex-direction: column; gap: .1rem; }
+.side-item { text-align: left; padding: .45rem .7rem; border-radius: .5rem; font-size: .92rem; }
+.side-item:hover { background: var(--bg-hover); }
+.side-item[data-active="true"] { background: var(--bg-hover); font-weight: 600; }
+.side-model { margin-top: auto; padding: .4rem .3rem; }
+.side-label { display: block; font-size: .72rem; color: var(--text-dim); margin-bottom: .2rem; }
+.side-model select {
+  width: 100%; font-size: .82rem;
+  background: var(--bg); color: var(--text);
+  border: 1px solid var(--border); border-radius: .45rem; padding: .3rem .4rem;
+}
+.side-foot { display: flex; flex-direction: column; gap: .2rem; padding-top: .5rem; border-top: 1px solid var(--border); }
+.conn { font-size: .75rem; color: var(--text-dim); padding: .2rem .7rem; }
+.conn[data-on="true"] { color: var(--accent); }
+.sidebar-scrim { display: none; }
+
+.main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+.topbar {
+  display: flex; align-items: center; gap: .6rem;
+  padding: .55rem 1rem; border-bottom: 1px solid var(--border);
+}
+.burger { display: none; font-size: 1.1rem; padding: .1rem .4rem; border-radius: .4rem; }
+.burger:hover { background: var(--bg-hover); }
+.crumb { font-weight: 600; }
+.model-chip {
+  font-size: .75rem; color: var(--text-dim);
+  border: 1px solid var(--border); border-radius: 999px; padding: .1rem .6rem;
+}
+.list {
+  flex: 1; overflow-y: auto;
+  width: 100%; max-width: 48rem; margin: 0 auto;
+  padding: 1.5rem 1rem 1rem;
+  display: flex; flex-direction: column; gap: 1.4rem;
+}
+.empty { text-align: center; margin-top: 22vh; }
+.empty-logo { font-size: 2rem; font-weight: 700; letter-spacing: -.02em; }
+.empty-logo span { color: var(--accent); }
+.empty-sub { font-size: .9rem; color: var(--text-dim); }
+.turn { display: flex; flex-direction: column; }
+.user-bubble {
+  align-self: flex-end;
+  background: var(--bubble);
+  border-radius: 1rem;
+  padding: .6rem 1rem;
+  max-width: 80%;
+  white-space: pre-wrap;
+}
+.assistant-row { display: flex; gap: .8rem; }
+.avatar {
+  flex-shrink: 0;
+  width: 1.7rem; height: 1.7rem; border-radius: 50%;
+  background: var(--accent); color: #fff;
+  display: grid; place-items: center;
+  font-size: .85rem; font-weight: 700;
+  margin-top: .15rem;
+}
+.assistant-body { min-width: 0; flex: 1; }
+.md { overflow-wrap: anywhere; }
+.md p { margin: .4em 0; }
+.md pre { background: var(--bubble); border-radius: .5rem; padding: .7rem .9rem; overflow-x: auto; font-size: .88rem; }
+.md code { background: var(--bubble); border-radius: .3rem; padding: .08em .35em; font-size: .88em; }
+.md pre code { background: none; padding: 0; }
+.md table { border-collapse: collapse; margin: .5em 0; }
+.md th, .md td { border: 1px solid var(--border); padding: .3em .7em; }
+.thinking {
+  font-size: .85rem; color: var(--text-dim);
+  border-left: 2px solid var(--border);
+  padding-left: .7rem; margin-bottom: .5rem;
+}
+.thinking summary { cursor: pointer; }
+.thinking div { white-space: pre-wrap; margin-top: .3rem; }
+.tool { margin: .45rem 0; font-size: .85rem; }
+.tool summary {
+  cursor: pointer; display: flex; align-items: center; gap: .45rem;
+  background: var(--bubble); border-radius: .5rem; padding: .3rem .7rem;
+  list-style: none;
+}
+.tool summary::-webkit-details-marker { display: none; }
+.tool-icon { color: var(--accent); }
+.tool-icon[data-status="error"] { color: var(--danger); }
+.tool-state { color: var(--text-dim); font-size: .78rem; }
+.tool-args, .tool-out {
+  margin: .3rem 0 0; padding: .5rem .8rem;
+  background: var(--bubble); border-radius: .5rem;
+  white-space: pre-wrap; overflow-wrap: anywhere; font-size: .82rem;
+  max-height: 12rem; overflow-y: auto;
+}
+.sys { text-align: center; font-size: .85rem; color: var(--text-dim); }
+.confirm-card {
+  border: 1px solid var(--warn); border-radius: .8rem;
+  padding: .7rem 1rem; background: color-mix(in srgb, var(--warn) 8%, transparent);
+}
 .confirm-title { font-weight: 600; }
-.confirm-msg { font-size: .85rem; opacity: .8; white-space: pre-wrap; margin: .25rem 0; }
-.confirm-actions { display: flex; gap: .4rem; margin-top: .4rem; }
-.composer { display: flex; gap: .5rem; align-items: flex-end; }
-.composer textarea { flex: 1; resize: none; border: 1px solid rgba(127,127,127,.4); border-radius: .6rem; padding: .5rem .7rem; background: inherit; color: inherit; font: inherit; }
-.composer-actions { display: flex; gap: .4rem; }
-.modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: grid; place-items: center; }
-.modal { background: #fff; color: #1c222b; border-radius: .8rem; padding: 1.2rem 1.4rem; width: min(26rem, 92vw); display: flex; flex-direction: column; gap: .6rem; }
-@media (prefers-color-scheme: dark) { .modal { background: #1a2029; color: #e6e9ee; } }
-.modal h2 { margin: 0; font-size: 1.05rem; }
-.modal .hint { font-size: .8rem; opacity: .65; margin: 0; }
-.modal label { display: flex; flex-direction: column; gap: .2rem; font-size: .85rem; }
-.modal input, .modal select { border: 1px solid rgba(127,127,127,.4); border-radius: .45rem; padding: .4rem .55rem; background: inherit; color: inherit; font: inherit; }
-.modal .error { color: #b3261e; font-size: .8rem; margin: 0; }
+.confirm-msg { font-size: .88rem; opacity: .85; white-space: pre-wrap; margin: .3rem 0; }
+.confirm-actions { display: flex; gap: .5rem; margin-top: .5rem; }
+.typing { display: flex; gap: .3rem; padding: .3rem .2rem; }
+.typing span {
+  width: .45rem; height: .45rem; border-radius: 50%;
+  background: var(--text-dim); animation: blink 1.2s infinite;
+}
+.typing span:nth-child(2) { animation-delay: .2s; }
+.typing span:nth-child(3) { animation-delay: .4s; }
+@keyframes blink { 0%, 70%, 100% { opacity: .3; } 35% { opacity: 1; } }
+
+.composer-wrap { width: 100%; max-width: 48rem; margin: 0 auto; padding: .5rem 1rem .9rem; }
+.err-line {
+  font-size: .84rem; color: var(--danger);
+  border: 1px solid var(--danger); border-radius: .6rem;
+  padding: .45rem .8rem; margin-bottom: .5rem;
+  display: flex; justify-content: space-between; gap: .6rem;
+  white-space: pre-wrap;
+}
+.composer {
+  display: flex; align-items: flex-end; gap: .3rem;
+  border: 1px solid var(--border); border-radius: 1.4rem;
+  background: var(--bubble);
+  padding: .45rem .45rem .45rem 1rem;
+  box-shadow: 0 2px 12px rgba(0,0,0,.06);
+}
+.composer:focus-within { border-color: var(--accent); }
+.composer textarea {
+  flex: 1; resize: none; border: none; outline: none;
+  background: transparent; color: inherit; font: inherit;
+  max-height: 160px; padding: .25rem 0;
+}
+.send {
+  flex-shrink: 0;
+  width: 2.1rem; height: 2.1rem; border-radius: 50%;
+  background: var(--accent); color: #fff; font-size: 1rem;
+  display: grid; place-items: center;
+}
+.send:disabled { background: var(--border); color: var(--text-dim); }
+.send.stop { background: var(--danger); }
+.foot-note { text-align: center; font-size: .72rem; color: var(--text-dim); margin: .45rem 0 0; }
+
+.modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,.5); display: grid; place-items: center; z-index: 20; }
+.modal {
+  background: var(--bg); border: 1px solid var(--border);
+  border-radius: 1rem; padding: 1.3rem 1.5rem;
+  width: min(34rem, 94vw); max-height: 88vh; overflow-y: auto;
+  display: flex; flex-direction: column; gap: .7rem;
+}
+.modal h2 { margin: 0; font-size: 1.1rem; }
+.modal .hint { font-size: .8rem; color: var(--text-dim); margin: 0; }
+.modal label { display: flex; flex-direction: column; gap: .2rem; font-size: .84rem; }
+.modal input, .modal select {
+  border: 1px solid var(--border); border-radius: .45rem;
+  padding: .4rem .55rem; background: var(--bg-side); color: inherit; font: inherit;
+}
+.modal .error { color: var(--danger); font-size: .82rem; margin: 0; }
 .modal-actions { display: flex; justify-content: flex-end; gap: .5rem; }
-.tabs { display: flex; gap: .2rem; margin-left: .5rem; }
-.tab[data-active="true"] { background: #2b6cb0; color: #fff; opacity: 1; }
+.prov { border: 1px solid var(--border); border-radius: .7rem; padding: .7rem .9rem; display: flex; flex-direction: column; gap: .5rem; }
+.prov[data-active="true"] { border-color: var(--accent); }
+.prov-head { display: flex; justify-content: space-between; align-items: center; }
+.prov-head .radio { flex-direction: row; align-items: center; gap: .4rem; font-size: .8rem; }
+.prov-head .del { color: var(--danger); }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: .5rem; }
+.add { border: 1px dashed var(--border); border-radius: .6rem; padding: .5rem; }
+
+@media (max-width: 48rem) {
+  .sidebar { position: fixed; inset: 0 auto 0 0; z-index: 30; transform: translateX(-100%); transition: transform .2s; }
+  .sidebar[data-open="true"] { transform: none; }
+  .sidebar-scrim { display: block; position: fixed; inset: 0; background: rgba(0,0,0,.4); z-index: 25; }
+  .burger { display: block; }
+  .user-bubble { max-width: 92%; }
+}
 </style>

@@ -15,6 +15,8 @@ import (
 func (s *Server) registerChatRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/models", s.handleGetModels)
 	mux.HandleFunc("PUT /api/models", s.handlePutModels)
+	mux.HandleFunc("GET /api/chat/models", s.handleChatModels)
+	mux.HandleFunc("POST /api/chat/model", s.handleChatSetModel)
 	mux.HandleFunc("GET /api/chat/events", s.handleChatEvents)
 	mux.HandleFunc("POST /api/chat/prompt", s.handleChatPrompt)
 	mux.HandleFunc("POST /api/chat/abort", s.handleChatAbort)
@@ -29,46 +31,106 @@ func (s *Server) handleGetModels(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	// never echo the API key back to the browser
+	// never echo API keys back to the browser
+	type safeProvider struct {
+		Index   int    `json:"index"`
+		Name    string `json:"name"`
+		BaseURL string `json:"base_url"`
+		API     string `json:"api"`
+		Model   string `json:"model"`
+		Context int    `json:"context"`
+		KeySet  bool   `json:"key_set"`
+	}
+	providers := make([]safeProvider, 0, len(cfg.Providers))
+	for i, p := range cfg.Providers {
+		providers = append(providers, safeProvider{
+			Index: i, Name: p.Name, BaseURL: p.BaseURL, API: p.API,
+			Model: p.Model, Context: p.Context, KeySet: p.APIKey != "",
+		})
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"configured": cfg.Valid(),
-		"base_url":   cfg.BaseURL,
-		"api":        cfg.API,
-		"model":      cfg.Model,
-		"context":    cfg.Context,
-		"key_set":    cfg.APIKey != "",
+		"providers":  providers,
+		"active":     cfg.Active,
 	})
 }
 
 func (s *Server) handlePutModels(w http.ResponseWriter, r *http.Request) {
 	var in modelcfg.Config
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&in); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&in); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
 		return
 	}
+	// empty api_key keeps the stored one per provider (settings form omits it)
+	old, _ := modelcfg.Load(s.modelPath)
+	for i := range in.Providers {
+		if in.Providers[i].APIKey == "" && i < len(old.Providers) && old.Providers[i].SameEndpoint(in.Providers[i]) {
+			in.Providers[i].APIKey = old.Providers[i].APIKey
+		}
+	}
 	if !in.Valid() {
 		writeJSON(w, http.StatusBadRequest, map[string]string{
-			"error": "base_url and model are required; api must be one of " +
-				"openai-completions/openai-responses/anthropic-messages/google-generative-ai"})
+			"error": "at least one complete provider is required (base_url + model); " +
+				"api must be openai-completions/openai-responses/anthropic-messages/google-generative-ai"})
 		return
-	}
-	// an empty api_key keeps the stored one (settings form omits the field)
-	if in.APIKey == "" {
-		if old, err := modelcfg.Load(s.modelPath); err == nil {
-			in.APIKey = old.APIKey
-		}
 	}
 	if err := modelcfg.Save(s.modelPath, in); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	// render pi models.json and bounce the session so the new model is live
-	if _, err := modelcfg.WritePiModels(s.cfg.AgentDir, s.cfg.ProviderID, in); err != nil {
+	// render pi models.json and bounce the session so the new models are live
+	if _, err := modelcfg.WritePiModels(s.cfg.AgentDir, in); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
 	s.manager.Restart()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "restarted": true})
+}
+
+// handleChatModels lists provider/model pairs the current pi session can
+// switch to (from pi itself, so it reflects what the session really offers).
+func (s *Server) handleChatModels(w http.ResponseWriter, r *http.Request) {
+	sess := s.requireSession(w, r)
+	if sess == nil {
+		return
+	}
+	raw, err := sess.Request(r.Context(), "get_available_models", nil)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	var resp struct {
+		Data json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil || len(resp.Data) == 0 {
+		writeJSON(w, http.StatusOK, []any{})
+		return
+	}
+	writeJSON(w, http.StatusOK, resp.Data)
+}
+
+// handleChatSetModel switches the live session's model.
+func (s *Server) handleChatSetModel(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Model string `json:"model"` // "provider/model" as pi reports it
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	if in.Model == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing model"})
+		return
+	}
+	sess := s.requireSession(w, r)
+	if sess == nil {
+		return
+	}
+	if _, err := sess.Request(r.Context(), "set_model", map[string]any{"model": in.Model}); err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 // requireSession resolves the chat session or answers 503 with a hint.

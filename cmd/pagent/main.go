@@ -79,7 +79,7 @@ func serve(args []string) error {
 	if err != nil {
 		logger.Warn("model config unreadable", "err", err)
 	}
-	if _, err := modelcfg.WritePiModels(cfg.AgentDir, cfg.ProviderID, model); err != nil {
+	if _, err := modelcfg.WritePiModels(cfg.AgentDir, model); err != nil {
 		logger.Warn("pi models.json not written", "err", err)
 	}
 	// point pi at the builtin skill layer (installed layer = agentDir/skills)

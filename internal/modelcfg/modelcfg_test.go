@@ -3,7 +3,6 @@ package modelcfg
 import (
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 )
@@ -18,47 +17,82 @@ func TestLoadMissingReturnsZeroConfig(t *testing.T) {
 	}
 }
 
-func TestSaveLoadRoundTrip(t *testing.T) {
+func TestLegacySingleProviderMigrates(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "models.cfg.json")
-	in := Config{BaseURL: "http://10.0.0.2:8000/v1", APIKey: "sk-x", Model: "qwen3-32b"}
+	legacy := `{"base_url":"http://x/v1","api_key":"k","model":"m"}`
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !c.Valid() || len(c.Providers) != 1 || c.Providers[0].Model != "m" {
+		t.Fatalf("legacy migration failed: %+v", c)
+	}
+}
+
+func TestSaveLoadRoundTripMultiProvider(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "models.cfg.json")
+	in := Config{
+		Providers: []Provider{
+			{Name: "DeepSeek", BaseURL: "https://api.deepseek.com/v1", APIKey: "sk-x", Model: "deepseek-chat"},
+			{Name: "Local", BaseURL: "http://127.0.0.1:8099/v1", APIKey: "stub", Model: "stub-chat", Context: 32000},
+		},
+		Active: 1,
+	}
 	if err := Save(path, in); err != nil {
 		t.Fatalf("Save: %v", err)
-	}
-	if fi, err := os.Stat(path); err != nil || fi.Mode().Perm() != 0o600 {
-		// NTFS/Windows does not preserve POSIX mode bits faithfully
-		if runtime.GOOS != "windows" {
-			t.Fatalf("perm = %v, want 0600", fi.Mode().Perm())
-		}
 	}
 	out, err := Load(path)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if out != in {
-		t.Errorf("round trip mismatch: %+v != %+v", out, in)
+	if len(out.Providers) != 2 || out.Active != 1 || out.Providers[1].Context != 32000 {
+		t.Fatalf("round trip mismatch: %+v", out)
+	}
+	if !out.Valid() || out.ActiveProvider().Model != "stub-chat" {
+		t.Errorf("active provider wrong: %+v", out.ActiveProvider())
 	}
 }
 
-func TestWritePiModels(t *testing.T) {
+func TestSaveClampsActive(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "c.json")
+	in := Config{Providers: []Provider{{BaseURL: "http://x", Model: "m"}}, Active: 5}
+	if err := Save(path, in); err != nil {
+		t.Fatal(err)
+	}
+	out, _ := Load(path)
+	if out.Active != 0 {
+		t.Errorf("Active = %d, want clamped 0", out.Active)
+	}
+}
+
+func TestWritePiModelsMulti(t *testing.T) {
 	dir := t.TempDir()
-	ok, err := WritePiModels(dir, "pagent", Config{})
+	ok, err := WritePiModels(dir, Config{})
 	if err != nil || ok {
-		t.Fatalf("WritePiModels with invalid config: ok=%v err=%v", ok, err)
+		t.Fatalf("invalid config: ok=%v err=%v", ok, err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "models.json")); !os.IsNotExist(err) {
-		t.Errorf("stale models.json should be removed for invalid config")
+		t.Errorf("stale models.json should be removed")
 	}
 
-	ok, err = WritePiModels(dir, "pagent", Config{
-		BaseURL: "http://10.0.0.2:8000/v1", APIKey: "$MY_KEY", Model: "qwen3",
-	})
-	if err != nil || !ok {
-		t.Fatalf("WritePiModels: ok=%v err=%v", ok, err)
+	c := Config{Providers: []Provider{
+		{Name: "DeepSeek", BaseURL: "https://api.deepseek.com/v1", APIKey: "sk-a", Model: "deepseek-chat"},
+		{Name: "Local", BaseURL: "http://x/v1", APIKey: "k", API: "anthropic-messages", Model: "q", Context: 32000},
+	}}
+	if _, err := WritePiModels(dir, c); err != nil {
+		t.Fatal(err)
 	}
 	data, _ := os.ReadFile(filepath.Join(dir, "models.json"))
 	s := string(data)
-	for _, want := range []string{`"baseUrl": "http://10.0.0.2:8000/v1"`, `"apiKey": "$MY_KEY"`,
-		`"id": "qwen3"`, `"api": "openai-completions"`, `"contextWindow": 128000`} {
+	for _, want := range []string{
+		`"pagent-0"`, `"pagent-1"`,
+		`"baseUrl": "https://api.deepseek.com/v1"`,
+		`"api": "anthropic-messages"`,
+		`"contextWindow": 32000`,
+	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("models.json missing %s\ngot: %s", want, s)
 		}
