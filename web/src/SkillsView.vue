@@ -12,7 +12,6 @@ const skills = ref<Skill[]>([]);
 const busy = ref(false);
 const error = ref("");
 const savedFlash = ref("");
-const fileEl = ref<HTMLInputElement | null>(null);
 const pickedName = ref("");
 
 async function load() {
@@ -20,26 +19,34 @@ async function load() {
   if (resp.ok) skills.value = await resp.json();
 }
 
-function pick(f: File) {
+const pickedFile = ref<File | null>(null);
+
+const pickedFileInput = ref<HTMLInputElement | null>(null);
+
+function pickFile(e: Event) {
+  const input = e.target as HTMLInputElement;
+  const f = input.files?.[0];
+  if (!f) return;
   pickedName.value = f.name;
-  fileEl.value = f;
+  pickedFile.value = f;
 }
 
 async function upload() {
-  if (!fileEl.value) return;
+  if (!pickedFile.value) return;
   busy.value = true;
   error.value = "";
   savedFlash.value = "";
   const form = new FormData();
-  form.append("file", fileEl.value);
+  form.append("file", pickedFile.value);
   const resp = await fetch("/api/skills", { method: "POST", body: form });
   if (!resp.ok) {
     const j = await resp.json().catch(() => ({}));
     error.value = j.error ?? `HTTP ${resp.status}`;
   } else {
     savedFlash.value = `已安装 ${pickedName.value}`;
-    fileEl.value = null;
+    pickedFile.value = null;
     pickedName.value = "";
+    if (pickedFileInput.value) pickedFileInput.value.value = "";
     await load();
   }
   busy.value = false;
@@ -81,9 +88,9 @@ onMounted(load);
           <div class="upload-cluster">
             <label class="primary upload-label">
               选择文件
-              <input ref="fileEl" type="file" accept=".zip" hidden @change="pick($event.target.files![0])" />
+              <input ref="pickedFileInput" type="file" accept=".zip" hidden @change="pickFile($event)" />
             </label>
-            <button class="primary" :disabled="busy || !fileEl" @click="upload">
+            <button class="primary" :disabled="busy || !pickedFile" @click="upload">
               {{ busy ? "安装中…" : "安装" }}
             </button>
           </div>
