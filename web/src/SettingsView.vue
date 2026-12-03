@@ -14,7 +14,6 @@ interface Provider {
   api_key?: string;
 }
 
-const props = defineProps<{ providers: Provider[]; notConfigured: boolean }>();
 const emit = defineEmits<{ changed: [] }>();
 
 const list = ref<Provider[]>([]);
@@ -110,6 +109,7 @@ async function saveModels() {
     }
     savedFlash.value = "chat model saved";
     emit("changed");
+    await loadModels(); // re-sync: clears edited key fields, reflects storage
   } finally {
     saving.value = false;
   }
@@ -142,10 +142,7 @@ async function saveTOS() {
 }
 
 function addProvider() {
-  list.value.push({
-    name: "", base_url: "", api: "openai-completions", model: "",
-    context: 0, key_set: false, api_key: "",
-  });
+  list.value.push(emptyProvider());
   activeIdx.value = list.value.length - 1;
 }
 
@@ -154,12 +151,30 @@ function removeProvider(i: number) {
   if (activeIdx.value >= list.value.length) activeIdx.value = 0;
 }
 
+const emptyProvider = (): Provider => ({
+  name: "", base_url: "", api: "openai-completions", model: "",
+  context: 0, key_set: false, api_key: "",
+});
+
+// Self-sufficient: fetch the stored config here instead of relying on the
+// parent's async load, otherwise a fast open after refresh shows an empty
+// form (and saving it would wipe the real config).
+async function loadModels() {
+  try {
+    const resp = await fetch("/api/models");
+    if (!resp.ok) return;
+    const cfg = await resp.json();
+    list.value = ((cfg.providers ?? []) as Provider[]).map((p) => ({ ...p, api_key: "" }));
+    activeIdx.value = cfg.active ?? 0;
+    if (list.value.length === 0) list.value = [emptyProvider()];
+  } catch {
+    /* host offline */
+  }
+}
+
 onMounted(async () => {
   loadUiPrefs();
-  list.value = props.providers.map((p) => ({ ...p, api_key: "" }));
-  if (list.value.length === 0) {
-    list.value = [{ name: "", base_url: "", api: "openai-completions", model: "", context: 0, key_set: false, api_key: "" }];
-  }
+  await loadModels();
   await loadTOS();
   await loadVersion();
 });
@@ -206,7 +221,7 @@ onMounted(async () => {
       <p class="s-desc">
         配置任意 OpenAI 兼容端点(DeepSeek、Qwen、GLM、Kimi、Ollama、vLLM、new-api…)。
         API 密钥保存在 NAS 本地,不会回传浏览器;密钥留空表示沿用已存值。
-        {{ notConfigured ? "当前尚未配置可用模型。" : "" }}
+        <template v-if="list.length === 1 && !list[0].base_url">当前尚未配置可用模型,请在下方填写。</template>
       </p>
       <div class="s-card" v-for="(p, i) in list" :key="i" :data-active="i === activeIdx">
         <div class="s-row">

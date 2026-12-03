@@ -235,7 +235,7 @@ onBeforeUnmount(() => es?.close());
 
       <SkillsView v-if="tab === 'skills'" />
 
-      <SettingsView v-else-if="tab === 'settings'" :providers="providers" :not-configured="notConfigured" @changed="refreshConfigured(); refreshAvailableModels()" />
+      <SettingsView v-else-if="tab === 'settings'" @changed="refreshConfigured(); refreshAvailableModels()" />
 
       <template v-else-if="tab === 'chat'">
         <div ref="listEl" class="list">
