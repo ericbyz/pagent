@@ -108,6 +108,37 @@ async function refreshAvailableModels() {
   }
 }
 
+const policyMode = ref<"read-only" | "balanced" | "full">("full");
+const POLICY_MODES: { mode: "read-only" | "balanced" | "full"; label: string }[] = [
+  { mode: "full", label: "⚡ 自动" },
+  { mode: "balanced", label: "🤔 确认" },
+  { mode: "read-only", label: "🔒 只读" },
+];
+const MODE_HINT: Record<string, string> = {
+  "full": "读取自动 · 写入/删除需确认",
+  "balanced": "写入和未知工具先询问",
+  "read-only": "仅允许读取类操作",
+};
+async function loadPolicy() {
+  try {
+    const resp = await fetch("/api/policy");
+    if (!resp.ok) return;
+    const p = await resp.json();
+    if (p.preset) policyMode.value = p.preset;
+  } catch { /* offline */ }
+}
+async function setPolicy(mode: "read-only" | "balanced" | "full") {
+  if (policyMode.value === mode) return;
+  const old = policyMode.value;
+  policyMode.value = mode;
+  const resp = await fetch("/api/policy", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ preset: mode }),
+  });
+  if (!resp.ok) policyMode.value = old;
+}
+
 async function switchModel() {
   if (!currentModel.value) return;
   await fetch("/api/chat/model", {
@@ -250,6 +281,7 @@ function toolLabel(status: string): string {
 onMounted(async () => {
   connect();
   await loadHistory();
+  await loadPolicy();
   await refreshConfigured();
   await loadSessions();
   await loadWorkdir();
@@ -344,17 +376,20 @@ onBeforeUnmount(() => es?.close());
                 <div class="avatar">p</div>
                 <div class="assistant-body">
                   <details v-if="m.thinking" class="thinking"><summary>Thinking</summary><div>{{ m.thinking }}</div></details>
-                  <div class="md" v-html="render(m.text, 'assistant')"></div>
-                  <div v-for="t in m.tools" :key="t.toolCallId" class="tool">
-                    <details>
+                  <div v-if="m.tools.length" class="tool-flow">
+                    <div class="flow-label">调用流程</div>
+                    <details v-for="t in m.tools" :key="t.toolCallId" class="tool" :data-status="t.status" :open="t.status === 'running' || undefined">
                       <summary>
                         <span class="tool-icon" :data-status="t.status">{{ t.status === "running" ? "⟳" : t.status === "error" ? "✕" : "✓" }}</span>
-                        {{ t.name }} <span class="tool-state">{{ toolLabel(t.status) }}</span>
+                        <span class="tool-name">{{ t.name }}</span>
+                        <span class="tool-state">{{ toolLabel(t.status) }}</span>
+                        <span v-if="t.ms" class="tool-ms">{{ t.ms >= 1000 ? (t.ms / 1000).toFixed(1) + "s" : t.ms + "ms" }}</span>
                       </summary>
                       <pre v-if="t.argsPreview" class="tool-args">{{ t.argsPreview }}</pre>
                       <pre v-if="t.output" class="tool-out">{{ t.output }}</pre>
                     </details>
                   </div>
+                  <div class="md" v-html="render(m.text, 'assistant')"></div>
                 </div>
               </div>
             </template>
@@ -398,7 +433,16 @@ onBeforeUnmount(() => es?.close());
             <button v-if="chat.streaming" class="send stop" @click="abort" title="Stop">■</button>
             <button v-else class="send" :disabled="!input.trim() || !chat.connected" @click="send()" title="Send">↑</button>
           </div>
-          <p class="foot-note">pagent can make mistakes. Write operations always ask for confirmation.</p>
+          <div class="mode-bar">
+            <button
+              v-for="pm in POLICY_MODES" :key="pm.mode"
+              class="mode-chip" :data-on="policyMode === pm.mode"
+              :title="MODE_HINT[pm.mode]"
+              @click="setPolicy(pm.mode)"
+            >{{ pm.label }}</button>
+            <span class="mode-hint">{{ MODE_HINT[policyMode] }}</span>
+          </div>
+          <p class="foot-note">pagent may make mistakes.</p>
         </div>
       </template>
     </main>
@@ -619,18 +663,43 @@ button:disabled { opacity: .4; cursor: default; }
 }
 .thinking summary { cursor: pointer; }
 .thinking div { white-space: pre-wrap; margin-top: .3rem; }
-.tool { margin: .5rem 0 .2rem; font-size: .84rem; max-width: 34rem; }
+.tool-flow { margin: .2rem 0 .55rem; max-width: 34rem; }
+.flow-label {
+  font-size: .72rem; color: var(--text-dim);
+  text-transform: uppercase; letter-spacing: .06em;
+  margin-bottom: .3rem;
+}
+.tool { margin: .25rem 0; font-size: .84rem; }
 .tool summary {
   cursor: pointer; display: flex; align-items: center; gap: .5rem;
   border: 1px solid var(--border); border-radius: .6rem; padding: .34rem .75rem;
   list-style: none; background: var(--bg);
-  transition: background .15s;
+  transition: background .15s, border-color .15s;
 }
 .tool summary:hover { background: var(--bg-hover); }
 .tool summary::-webkit-details-marker { display: none; }
-.tool-icon { color: var(--accent); }
-.tool-icon[data-status="error"] { color: var(--danger); }
+.tool[data-status="running"] summary { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
+.tool[data-status="error"] summary { border-color: color-mix(in srgb, var(--danger) 45%, var(--border)); }
+.tool-icon { color: var(--text-dim); }
+.tool[data-status="running"] .tool-icon { color: var(--accent); animation: spin 1.1s linear infinite; }
+.tool[data-status="error"] .tool-icon { color: var(--danger); }
+@keyframes spin { to { transform: rotate(360deg); } }
+.tool-name { font-weight: 600; font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: .82rem; }
 .tool-state { color: var(--text-dim); font-size: .78rem; }
+.tool[data-status="running"] .tool-state { color: var(--accent); }
+.tool-ms { margin-left: auto; color: var(--text-dim); font-size: .75rem; font-variant-numeric: tabular-nums; }
+.mode-bar { display: flex; align-items: center; gap: .45rem; margin-top: .5rem; }
+.mode-chip {
+  font-size: .78rem; padding: .22rem .6rem; border-radius: 999px;
+  border: 1px solid var(--border); color: var(--text-dim); background: var(--bg);
+  transition: all .15s;
+}
+.mode-chip:hover { border-color: var(--accent); color: var(--text); }
+.mode-chip[data-on="true"] {
+  border-color: var(--accent); color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 9%, transparent); font-weight: 600;
+}
+.mode-hint { font-size: .74rem; color: var(--text-dim); margin-left: .2rem; }
 .tool-args, .tool-out {
   margin: .3rem 0 0; padding: .5rem .8rem;
   background: var(--bubble); border-radius: .5rem;

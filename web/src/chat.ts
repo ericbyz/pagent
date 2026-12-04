@@ -10,6 +10,8 @@ export interface ToolRun {
   argsPreview: string;
   status: "running" | "ok" | "error";
   output?: string;
+  ms?: number; // wall time of the execution phase
+  startedAt?: number;
 }
 
 export interface ChatMessage {
@@ -134,6 +136,7 @@ export function handleEvent(raw: string) {
             name: a.toolName ?? "tool",
             argsPreview: "",
             status: "running",
+            startedAt: Date.now(),
           };
           d.tools.push(run);
           if (run.toolCallId) execByCallId.set(run.toolCallId, run);
@@ -163,6 +166,7 @@ export function handleEvent(raw: string) {
       if (run) {
         run.name = ev.toolName ?? run.name;
         run.status = "running";
+        run.startedAt = Date.now(); // call→exec gap is model thinking, not runtime
       }
       break;
     }
@@ -170,6 +174,7 @@ export function handleEvent(raw: string) {
       const run = execByCallId.get(ev.toolCallId);
       if (run) {
         run.status = ev.isError ? "error" : "ok";
+        if (run.startedAt) run.ms = Date.now() - run.startedAt;
         const parts = (ev.result?.content ?? []) as { type: string; text?: string }[];
         run.output = parts
           .filter((p) => p.type === "text")

@@ -155,7 +155,19 @@ func (e *Engine) Decide(tool string, input any) Verdict {
 			return Verdict{Decision: Allow}
 		}
 		return Verdict{Decision: Deny, Reason: "preset read-only allows only read-only tools"}
+	case Full:
+		// auto mode: reads and harmless shell exploration run without
+		// interruptions; writes and deletions still ask once
+		switch toolClass(tool) {
+		case "read":
+			return Verdict{Decision: Allow}
+		case "destructive":
+			return Verdict{Decision: Confirm, Reason: "auto mode confirms deletions"}
+		case "mutating", "unknown":
+			return Verdict{Decision: Confirm, Reason: "auto mode confirms writes and unknown tools"}
+		}
 	case Balanced:
+		// conservative: everything beyond plain reads asks first
 		switch toolClass(tool) {
 		case "read":
 			return Verdict{Decision: Allow}
@@ -164,8 +176,6 @@ func (e *Engine) Decide(tool string, input any) Verdict {
 		case "mutating", "unknown":
 			return Verdict{Decision: Confirm, Reason: "preset balanced confirms mutating tools"}
 		}
-	case Full:
-		return Verdict{Decision: Allow}
 	}
 	// Unreachable: New normalizes the preset.
 	return Verdict{Decision: Deny, Reason: "no active preset"}

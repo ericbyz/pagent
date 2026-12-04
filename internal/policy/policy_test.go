@@ -31,10 +31,17 @@ func TestReadOnlyPresetDeniesMutatingTools(t *testing.T) {
 	}
 }
 
-func TestFullPresetAllowsEverythingExceptDenyList(t *testing.T) {
+func TestFullPresetAutoConfirmsWrites(t *testing.T) {
+	// auto mode: reads run free, writes and deletions ask once
 	e := New(Full, nil, []string{"bash"})
-	if got := e.Decide("write", nil).Decision; got != Allow {
-		t.Errorf("Decide(write) = %v, want allow", got)
+	if got := e.Decide("write", nil).Decision; got != Confirm {
+		t.Errorf("Decide(write) = %v, want confirm", got)
+	}
+	if got := e.Decide("pagent_fs_remove", nil).Decision; got != Confirm {
+		t.Errorf("Decide(pagent_fs_remove) = %v, want confirm", got)
+	}
+	if got := e.Decide("pagent_fs_read", nil).Decision; got != Allow {
+		t.Errorf("Decide(pagent_fs_read) = %v, want allow", got)
 	}
 	if got := e.Decide("bash", nil).Decision; got != Deny {
 		t.Errorf("Decide(bash) = %v, want deny (deny list wins)", got)
