@@ -1,42 +1,80 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
-import { chat, clearChat, handleEvent, loadHistory, render, addUserMessage } from "./chat";
-import { i18n, initI18n, setLocale, t } from "./i18n";
+import { chat, clearChat, handleEvent, loadHistory, addUserMessage } from "./chat";
+import { initI18n, t } from "./i18n";
+import { jsonRequest, request } from "./api";
+import brand from "../../images/icons/pagent.svg";
 import SkillsView from "./SkillsView.vue";
 import SettingsView from "./SettingsView.vue";
 import FileBrowser from "./FileBrowser.vue";
 import AutomationsView from "./AutomationsView.vue";
+import ChatTurn from "./ChatTurn.vue";
 import PSelect from "./pSelect.vue";
+import UiIcon from "./UiIcon.vue";
 
 interface Provider {
   index?: number;
-  name: string;
+  name?: string;
   base_url: string;
-  api: string;
   model: string;
-  context: number;
-  key_set: boolean;
-  api_key?: string;
 }
 
 type Tab = "chat" | "files" | "skills" | "automations" | "settings";
+const pages = [
+  { id: "chat", label: "navChat" },
+  { id: "files", label: "navFiles" },
+  { id: "skills", label: "navSkills" },
+  { id: "automations", label: "navAuto" },
+  { id: "settings", label: "navSettings" },
+] as const;
+const suggestions = [
+  { icon: "disk", text: "s1" },
+  { icon: "files", text: "s2" },
+  { icon: "search", text: "s3" },
+  { icon: "automations", text: "s4" },
+] as const;
+
 const tab = ref<Tab>("chat");
 const input = ref("");
 const providers = ref<Provider[]>([]);
 const activeIdx = ref(0);
-const settingsError = ref("");
-const savingSettings = ref(false);
 const listEl = ref<HTMLElement | null>(null);
-const notConfigured = ref(false);
-const sidebarOpen = ref(false);
-const busySession = ref("");
+const composerEl = ref<HTMLTextAreaElement | null>(null);
+const notConfigured = ref<boolean | null>(null);
+const busySession = ref(false);
+const sessionError = ref("");
+const responsePending = ref("");
+const uiValues = ref<Record<string, string>>({});
+const stopping = ref(false);
 const availableModels = ref<string[]>([]);
 const currentModel = ref("");
+const modelOptions = computed(() => availableModels.value.map((id) => {
+  const provider = providers.value.find((item) => id === `pagent-${item.index ?? 0}/${item.model}`);
+  const label = provider?.name && provider.name !== provider.model
+    ? `${provider.name} · ${provider.model}`
+    : provider?.model ?? id;
+  return { value: id, label };
+}));
 const sessions = ref<{ id: string; path: string; title: string; current: boolean }[]>([]);
-const workdir = ref("");
+const workdir = ref<string | null>(null);
+const settingsSection = ref("appearance");
 let es: EventSource | null = null;
-const crumbLabel = computed(() => ({ chat: t("navChat"), skills: t("navSkills"), settings: t("navSettings"), files: t("navFiles"), automations: t("navAuto") }[tab.value] ?? t("navChat")));
+let reconnect: number | undefined;
+const pageTitle = computed(() => t(pages.find((page) => page.id === tab.value)!.label));
+const activeSession = computed(() => sessions.value.find((session) => session.current));
+const canSend = computed(() => chat.connected && notConfigured.value !== true && !chat.streaming && !busySession.value);
+const chatEmpty = computed(() => !chat.messages.length && !chat.liveMessage && !chat.uiRequests.length);
+
+function navigate(page: Tab, section = "appearance") {
+  tab.value = page;
+  if (page === "settings") settingsSection.value = section;
+  if (page === "files" && workdir.value === "") void loadWorkdir();
+}
+
+watch(tab, (page) => {
+  if (page === "chat") void scrollBottom();
+});
 
 // Restore persisted UI preferences on every page load. SettingsView edits
 // them; without this the theme would revert until its page was visited.
@@ -51,7 +89,7 @@ function restoreUiPrefs() {
   try {
     const saved = JSON.parse(localStorage.getItem("pagent-ui") ?? "");
     if (saved?.theme) theme = saved.theme;
-    if (saved?.fontSize) fontSize = saved.fontSize;
+    if (saved?.fontSize) fontSize = Math.min(20, Math.max(12, Number(saved.fontSize) || 15));
   } catch {
     /* defaults */
   }
@@ -75,15 +113,16 @@ async function loadWorkdir() {
   try {
     const resp = await fetch("/api/version");
     const v = await resp.json();
-    if (v.workdir) workdir.value = v.workdir;
+    if (resp.ok) workdir.value = v.workdir ?? "";
   } catch {
-    /* ignore */
+    /* preserve the last known workspace */
+  } finally {
+    workdir.value ??= "";
   }
 }
 
 async function refreshAvailableModels() {
   // primary source: the host's provider list (keys mirror pi models.json ids)
-  await refreshConfigured();
   const fromConfig = providers.value
     .filter((p: Provider) => p.base_url && p.model)
     .map((p) => `pagent-${p.index ?? 0}/${p.model}`);
@@ -100,22 +139,22 @@ async function refreshAvailableModels() {
     }
   } catch { /* ignore */ }
   const merged = [...new Set([...fromPi, ...fromConfig])];
-  if (merged.length > 0) availableModels.value = merged;
-  if (availableModels.value.length > 0 && !currentModel.value) {
+  availableModels.value = merged;
+  if (!merged.includes(currentModel.value)) {
     // reflect the configured default (Settings → active provider)
     const act = providers.value.find((x) => (x.index ?? 0) === activeIdx.value);
     const def = act ? `pagent-${act.index ?? 0}/${act.model}` : "";
-    currentModel.value = merged.includes(def) ? def : merged[0];
+    currentModel.value = merged.includes(def) ? def : merged[0] ?? "";
   }
 }
 
 const policyMode = ref<"read-only" | "balanced" | "full">("full");
-const POLICY_MODES: { mode: "read-only" | "balanced" | "full"; label: string }[] = [
-  { mode: "full", label: "⚡ 自动" },
-  { mode: "balanced", label: "🤔 确认" },
-  { mode: "read-only", label: "🔒 只读" },
-];
-const MODE_HINT = computed<Record<string, string>>(() => ({
+const POLICY_MODES = [
+  { mode: "full", label: "modeAuto" },
+  { mode: "balanced", label: "modeConfirm" },
+  { mode: "read-only", label: "modeRO" },
+] as const;
+const MODE_HINT = computed(() => ({
   "full": t("hintFull"),
   "balanced": t("hintBalanced"),
   "read-only": t("hintRO"),
@@ -129,24 +168,31 @@ async function loadPolicy() {
   } catch { /* offline */ }
 }
 async function setPolicy(mode: "read-only" | "balanced" | "full") {
-  if (policyMode.value === mode) return;
-  const old = policyMode.value;
-  policyMode.value = mode;
-  const resp = await fetch("/api/policy", {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ preset: mode }),
-  });
-  if (!resp.ok) policyMode.value = old;
+  if (policyMode.value === mode || savingPolicy.value) return;
+  savingPolicy.value = true;
+  try {
+    await jsonRequest("/api/policy", "PUT", { preset: mode });
+    policyMode.value = mode;
+  } catch (e) {
+    chat.providerError = (e as Error).message;
+  } finally {
+    savingPolicy.value = false;
+  }
 }
 
-async function switchModel() {
-  if (!currentModel.value) return;
-  await fetch("/api/chat/model", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ model: currentModel.value }),
-  });
+const savingPolicy = ref(false);
+const switchingModel = ref(false);
+async function switchModel(model: string) {
+  if (!model || switchingModel.value) return;
+  switchingModel.value = true;
+  try {
+    await jsonRequest("/api/chat/model", "POST", { model });
+    currentModel.value = model;
+  } catch (e) {
+    chat.providerError = (e as Error).message;
+  } finally {
+    switchingModel.value = false;
+  }
 }
 
 async function scrollBottom() {
@@ -155,61 +201,94 @@ async function scrollBottom() {
 }
 
 function connect() {
+  window.clearTimeout(reconnect);
   es?.close();
+  chat.connected = false;
   es = new EventSource("/api/chat/events");
   es.onopen = () => {
     chat.connected = true;
-    refreshAvailableModels();
+    void refreshAvailableModels();
+    void loadSessions();
   };
   es.onerror = () => {
     chat.connected = false;
+    if (es?.readyState === EventSource.CLOSED && notConfigured.value !== true) {
+      reconnect = window.setTimeout(connect, 4000);
+    }
   };
   es.onmessage = (m) => {
+    const list = listEl.value;
+    const nearEnd = !list || list.scrollHeight - list.scrollTop - list.clientHeight < 80;
+    const wasStreaming = chat.streaming;
     handleEvent(m.data);
-    scrollBottom();
+    if (nearEnd) void scrollBottom();
+    if (wasStreaming && !chat.streaming) void loadSessions();
   };
 }
 
-async function send(preset?: unknown) {
-  const text = (typeof preset === "string" ? preset : input.value).trim();
-  if (!text || chat.streaming) return;
-  input.value = "";
+async function send(preset?: string) {
+  const text = (preset ?? input.value).trim();
+  if (!text || !canSend.value) return;
+  if (preset === undefined) input.value = "";
+  chat.providerError = "";
   addUserMessage(text);
+  const message = chat.messages.at(-1);
   chat.streaming = true;
-  scrollBottom();
-  const resp = await fetch("/api/chat/prompt", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ message: text }),
-  });
-  if (!resp.ok) {
-    const body = await resp.json().catch(() => ({ error: resp.statusText }));
-    chat.providerError = body.error ?? resp.statusText;
+  void scrollBottom();
+  try {
+    await jsonRequest("/api/chat/prompt", "POST", { message: text });
+  } catch (e) {
+    chat.providerError = (e as Error).message;
     chat.streaming = false;
-    if (String(body.error ?? "").includes("no chat model")) {
-      await refreshConfigured();
-    }
+    const index = message ? chat.messages.indexOf(message) : -1;
+    if (index >= 0) chat.messages.splice(index, 1);
+    if (!input.value) input.value = text;
+    if (chat.providerError.includes("no chat model")) await refreshConfigured();
   }
 }
 
+function composerKeydown(event: KeyboardEvent) {
+  if (event.shiftKey || event.altKey || event.ctrlKey || event.metaKey || event.isComposing || event.keyCode === 229) return;
+  event.preventDefault();
+  void send();
+}
+
+function autoGrow() {
+  const el = composerEl.value;
+  if (!el) return;
+  el.style.height = "auto";
+  if (el.value) el.style.height = Math.min(el.scrollHeight, 160) + "px";
+}
+
+watch([input, composerEl], autoGrow, { flush: "post" });
+
 async function abort() {
-  // restore the composer immediately; pi finishes aborting in the
-  // background (agent_settled still arrives and reconciles the view)
-  chat.streaming = false;
+  if (stopping.value) return;
+  stopping.value = true;
   const ctrl = new AbortController();
-  setTimeout(() => ctrl.abort(), 3000);
+  const timeout = window.setTimeout(() => ctrl.abort(), 4000);
   try {
-    await fetch("/api/chat/abort", { method: "POST", signal: ctrl.signal });
-  } catch {
-    /* the host may already be busy failing the turn; the next event settles */
+    await request("/api/chat/abort", { method: "POST", signal: ctrl.signal });
+    chat.streaming = false;
+  } catch (e) {
+    chat.providerError = (e as Error).message;
+  } finally {
+    window.clearTimeout(timeout);
+    stopping.value = false;
   }
 }
 
 async function newChat() {
-  await fetch("/api/chat/new", { method: "POST" });
-  clearChat();
-  await loadSessions();
-  sidebarOpen.value = false;
+  if (notConfigured.value && !chat.messages.length) {
+    navigate("chat");
+    return;
+  }
+  await changeSession(async () => {
+    await request("/api/chat/new", { method: "POST" });
+    clearChat();
+    input.value = "";
+    navigate("chat");
+  });
 }
 
 async function loadSessions() {
@@ -220,231 +299,229 @@ async function loadSessions() {
 }
 
 async function renameSession(s: { path: string; title: string }) {
-  const name = window.prompt("Rename conversation", s.title);
+  const name = window.prompt(t("renameTitle"), s.title);
   if (!name || !name.trim()) return;
-  busySession.value = s.path;
-  try {
-    const resp = await fetch("/api/chat/session/rename", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path: s.path, name: name.trim() }),
-    });
-    if (!resp.ok) {
-      const e = await resp.json().catch(() => ({ error: resp.statusText }));
-      alert(e.error || "rename failed");
-    }
-  } finally {
-    busySession.value = "";
-    await loadSessions();
-  }
+  await changeSession(async () => {
+    await jsonRequest("/api/chat/session/rename", "POST", { path: s.path, name: name.trim() });
+    if (activeSession.value?.path !== s.path) await showSession();
+  });
 }
 
-async function deleteSession(path: string) {
-  busySession.value = path;
-  await fetch("/api/chat/sessions?path=" + encodeURIComponent(path), { method: "DELETE" });
-  const stillThere = sessions.value.find((s) => s.path === path);
-  if (stillThere?.current) await fetch("/api/chat/new", { method: "POST" });
-  clearChat();
-  await loadSessions();
-  busySession.value = "";
+async function deleteSession(s: { path: string; title: string; current: boolean }) {
+  if (!window.confirm(`${t("deleteTitle")} · ${s.title}?`)) return;
+  await changeSession(async () => {
+    await request("/api/chat/sessions?path=" + encodeURIComponent(s.path), { method: "DELETE" });
+    if (s.current) {
+      clearChat();
+      input.value = "";
+      await request("/api/chat/new", { method: "POST" });
+    }
+  });
 }
 
 async function switchSession(path: string) {
-  busySession.value = path;
-  const resp = await fetch("/api/chat/session/switch", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ path }),
-  });
-  if (resp.ok) {
-    clearChat();
-    await loadHistory();
-    await loadSessions();
-    sidebarOpen.value = false;
-    scrollBottom();
+  if (activeSession.value?.path === path) {
+    navigate("chat");
+    return;
   }
-  busySession.value = "";
+  await changeSession(async () => {
+    await jsonRequest("/api/chat/session/switch", "POST", { path });
+    await showSession();
+  });
+}
+
+async function showSession() {
+  clearChat();
+  input.value = "";
+  await loadHistory();
+  navigate("chat");
+  void scrollBottom();
+}
+
+async function changeSession(action: () => Promise<void>) {
+  if (busySession.value || chat.streaming) return;
+  sessionError.value = "";
+  busySession.value = true;
+  try {
+    await action();
+  } catch (e) {
+    sessionError.value = (e as Error).message;
+  } finally {
+    await loadSessions();
+    busySession.value = false;
+  }
 }
 
 async function answerUI(id: string, value: unknown, cancelled = false) {
-  chat.uiRequests = chat.uiRequests.filter((r) => r.id !== id);
-  await fetch("/api/chat/ui-response", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ id, value, cancelled }),
-  });
+  if (responsePending.value) return;
+  responsePending.value = id;
+  try {
+    await jsonRequest("/api/chat/ui-response", "POST", { id, value, cancelled });
+    chat.uiRequests = chat.uiRequests.filter((r) => r.id !== id);
+    delete uiValues.value[id];
+  } catch (e) {
+    chat.providerError = (e as Error).message;
+  } finally {
+    responsePending.value = "";
+  }
 }
 
-function toolLabel(status: string): string {
-  return { running: t("toolRunning"), ok: t("toolDone"), error: t("toolFailed") }[status] ?? status;
+async function settingsChanged(section: string) {
+  if (section === "policy") await loadPolicy();
+  if (section !== "models") return;
+  await refreshConfigured();
+  currentModel.value = "";
+  connect();
 }
 
 onMounted(async () => {
-  await initI18n();
-  connect();
-  await loadHistory();
-  await loadPolicy();
+  void initI18n();
+  void loadWorkdir();
+  void loadPolicy();
   await refreshConfigured();
-  await loadSessions();
-  await loadWorkdir();
-  scrollBottom();
+  if (!notConfigured.value) await loadHistory();
+  connect();
+  void loadSessions();
+  void scrollBottom();
 });
-onBeforeUnmount(() => es?.close());
+onBeforeUnmount(() => {
+  es?.close();
+  window.clearTimeout(reconnect);
+});
 </script>
 
 <template>
   <div class="app">
-    <aside class="sidebar" :data-open="sidebarOpen">
-      <div class="side-head"><span class="logo">p<span class="logo-dot">a</span>gent</span></div>
-      <button class="new-chat" @click="newChat">{{ t("newChat") }}</button>
-      <nav class="side-nav">
-        <button class="side-item" :data-active="tab === 'chat'" @click="tab = 'chat'; sidebarOpen = false">{{ t("navChat") }}</button>
-        <button class="side-item" :data-active="tab === 'files'" @click="tab = 'files'; sidebarOpen = false">{{ t("navFiles") }}</button>
-        <button class="side-item" :data-active="tab === 'skills'" @click="tab = 'skills'; sidebarOpen = false">{{ t("navSkills") }}</button>
-        <button class="side-item" :data-active="tab === 'automations'" @click="tab = 'automations'; sidebarOpen = false">{{ t("navAuto") }}</button>
+    <aside class="sidebar">
+      <div class="side-head">
+        <span class="brand-mark"><img :src="brand" width="24" height="24" alt="" /></span>
+        <span class="logo">pagent</span>
+      </div>
+      <button class="new-chat" :disabled="busySession || chat.streaming" @click="newChat"><UiIcon name="plus" />{{ t("newChat") }}</button>
+      <nav class="side-nav" :aria-label="t('workspaceNav')">
+        <button v-for="page in pages.slice(0, -1)" :key="page.id" class="side-item" :aria-current="tab === page.id ? 'page' : undefined" @click="navigate(page.id)">
+          <UiIcon :name="page.id" />{{ t(page.label) }}
+        </button>
       </nav>
-      <div class="side-sessions" v-if="sessions.length">
-        <div class="side-label">{{ t("conversations") }}</div>
+      <section class="side-sessions" :aria-label="t('conversations')">
+        <h2 class="side-label">{{ t("conversations") }}</h2>
+        <p v-if="!sessions.length" class="no-sessions">{{ t("noSessions") }}</p>
         <div v-for="s in sessions" :key="s.path" class="session-row">
           <button
-            class="side-item session" :data-active="s.current" :disabled="busySession === s.path"
+            class="session" :aria-current="s.current && tab === 'chat' ? 'true' : undefined" :disabled="busySession || chat.streaming"
             @click="switchSession(s.path)" :title="s.title"
-          >{{ s.title }}</button>
-          <button class="session-del" :title="'Rename conversation'" :disabled="busySession === s.path"
-            @click.stop="renameSession(s)">✎</button>
-          <button class="session-del" :title="'Delete conversation'" :disabled="busySession === s.path"
-            @click.stop="deleteSession(s.path)">✕</button>
+          ><UiIcon name="chat" /><span>{{ s.title }}</span></button>
+          <button class="session-action" :title="t('renameTitle')" :aria-label="t('renameTitle') + ' · ' + s.title" :disabled="busySession || chat.streaming"
+            @click="renameSession(s)"><UiIcon name="edit" /></button>
+          <button class="session-action" :title="t('deleteTitle')" :aria-label="t('deleteTitle') + ' · ' + s.title" :disabled="busySession || chat.streaming"
+            @click="deleteSession(s)"><UiIcon name="trash" /></button>
         </div>
-      </div>
-      <div class="side-model" v-if="availableModels.length">
-        <label class="side-label">{{ t("model") }}</label>
-        <p-select
-          :model-value="currentModel"
-          :options="availableModels.map((m) => ({ value: m, label: m }))"
-          placeholder="Select model"
-          @update:model-value="currentModel = $event; switchModel()"
-        />
-      </div>
+      </section>
       <div class="side-foot">
-        <span class="conn" :data-on="chat.connected">{{ chat.connected ? t("online") : t("offline") }}</span>
-        <button class="side-item" :data-active="tab === 'settings'" @click="tab = 'settings'; sidebarOpen = false">{{ t("navSettings") }}</button>
+        <button class="side-item" :aria-current="tab === 'settings' ? 'page' : undefined" @click="navigate('settings')">
+          <UiIcon name="settings" />{{ t("navSettings") }}
+        </button>
       </div>
     </aside>
-    <div class="sidebar-scrim" v-if="sidebarOpen" @click="sidebarOpen = false"></div>
 
     <main class="main">
       <header class="topbar">
-        <button class="burger" @click="sidebarOpen = true">☰</button>
-        <span class="crumb">{{ tab === "chat" ? "Chat" : crumbLabel }}</span>
-        <span v-if="currentModel" class="model-chip">{{ currentModel }}</span>
+        <UiIcon :name="tab" class="page-icon" />
+        <h1>{{ pageTitle }}</h1>
+        <span v-if="tab === 'chat' && activeSession" class="active-session" :title="activeSession.title">{{ activeSession.title }}</span>
+        <div class="top-actions" v-if="tab === 'chat'">
+          <PSelect v-if="availableModels.length" class="model-picker"
+            :model-value="currentModel" :options="modelOptions"
+            :aria-label="t('model')" :disabled="switchingModel || !chat.connected || chat.streaming || busySession"
+            @update:model-value="switchModel"
+          />
+          <span class="conn" :data-on="chat.connected" role="status">{{ chat.connected ? t("online") : notConfigured === null ? t("connecting") : t("offline") }}</span>
+        </div>
       </header>
+
+      <div v-if="sessionError" class="notice session-error" data-error="true" role="alert">
+        {{ sessionError }}
+        <button class="icon-button" :aria-label="t('dismiss')" @click="sessionError = ''"><UiIcon name="close" /></button>
+      </div>
 
       <SkillsView v-if="tab === 'skills'" />
       <AutomationsView v-else-if="tab === 'automations'" />
-      <FileBrowser v-else-if="tab === 'files'" :workdir="workdir" />
+      <FileBrowser v-else-if="tab === 'files'" :workdir="workdir" @retry-workspace="loadWorkdir" />
 
-      <SettingsView v-else-if="tab === 'settings'" @changed="refreshConfigured(); refreshAvailableModels()" @goto-skills="tab = 'skills'" />
+      <SettingsView v-else-if="tab === 'settings'" :initial-section="settingsSection" @changed="settingsChanged" @goto-skills="navigate('skills')" />
 
       <template v-else-if="tab === 'chat'">
-        <div ref="listEl" class="list">
-          <div v-if="chat.messages.length === 0 && chat.uiRequests.length === 0" class="empty">
-            <div class="empty-logo">p<span>a</span>gent</div>
+        <div ref="listEl" class="list" :data-empty="chatEmpty">
+          <div v-if="chatEmpty" class="empty">
+            <div class="hero-mark"><img :src="brand" width="40" height="40" alt="" /></div>
+            <h2>{{ t("emptyTitle") }}</h2>
             <p class="empty-tag">{{ t("emptyTag") }}</p>
-            <div class="suggest-grid" v-if="!notConfigured">
-              <button class="suggest" @click="send(t('s1'))">
-                <span class="s-ico">💾</span>{{ t("s1") }}
-              </button>
-              <button class="suggest" @click="send(t('s2'))">
-                <span class="s-ico">📂</span>{{ t("s2") }}
-              </button>
-              <button class="suggest" @click="send(t('s3'))">
-                <span class="s-ico">🔎</span>{{ t("s3") }}
-              </button>
-              <button class="suggest" @click="send(t('s4'))">
-                <span class="s-ico">⏰</span>{{ t("s4") }}
+            <div v-if="notConfigured === false" class="suggest-grid">
+              <button v-for="item in suggestions" :key="item.text" class="suggest" :disabled="!canSend" @click="send(t(item.text))">
+                <span class="suggest-icon"><UiIcon :name="item.icon" /></span>
+                <span>{{ t(item.text) }}</span>
+                <UiIcon class="suggest-arrow" name="forward" />
               </button>
             </div>
-            <p v-if="notConfigured" class="empty-sub">
-              {{ t("firstTime") }}<button class="link" @click="tab = 'settings'">{{ t("configureModel") }}</button>
-            </p>
+            <button v-else-if="notConfigured" class="primary" @click="navigate('settings', 'models')">
+              <UiIcon name="model" />{{ t("configureModel") }}<UiIcon name="forward" />
+            </button>
           </div>
 
-          <div v-for="(m, i) in chat.messages" :key="i" class="turn" :data-role="m.role">
-            <template v-if="m.role === 'user'">
-              <div class="user-bubble">{{ m.text }}</div>
-            </template>
-            <template v-else-if="m.role === 'assistant'">
-              <div class="assistant-row">
-                <div class="avatar">p</div>
-                <div class="assistant-body">
-                  <details v-if="m.thinking" class="thinking"><summary>{{ t("thinking") }}</summary><div>{{ m.thinking }}</div></details>
-                  <div v-if="m.tools.length" class="tool-flow">
-                    <div class="flow-label">{{ t("toolFlow") }}</div>
-                    <details v-for="t in m.tools" :key="t.toolCallId" class="tool" :data-status="t.status" :open="t.status === 'running' || undefined">
-                      <summary>
-                        <span class="tool-icon" :data-status="t.status">{{ t.status === "running" ? "⟳" : t.status === "error" ? "✕" : "✓" }}</span>
-                        <span class="tool-name">{{ t.name }}</span>
-                        <span class="tool-state">{{ toolLabel(t.status) }}</span>
-                        <span v-if="t.ms" class="tool-ms">{{ t.ms >= 1000 ? (t.ms / 1000).toFixed(1) + "s" : t.ms + "ms" }}</span>
-                      </summary>
-                      <pre v-if="t.argsPreview" class="tool-args">{{ t.argsPreview }}</pre>
-                      <pre v-if="t.output" class="tool-out">{{ t.output }}</pre>
-                    </details>
-                  </div>
-                  <div class="md" v-html="render(m.text, 'assistant')"></div>
-                </div>
-              </div>
-            </template>
-            <template v-else-if="tab === 'chat'">
-              <div class="sys">{{ m.text }}</div>
-            </template>
-          </div>
+          <ChatTurn v-for="(message, index) in chat.messages" :key="index" :message="message" />
+          <ChatTurn v-if="chat.liveMessage" :message="chat.liveMessage" data-streaming="true" />
 
           <div v-for="r in chat.uiRequests" :key="r.id" class="confirm-card">
             <div class="confirm-title">{{ r.title }}</div>
             <div class="confirm-msg">{{ r.message }}</div>
+            <form v-if="r.method === 'input'" class="confirm-input" :id="'confirm-' + r.id" @submit.prevent="answerUI(r.id, uiValues[r.id] ?? '')">
+              <input v-model="uiValues[r.id]" class="field" :aria-label="r.title" :placeholder="r.placeholder" />
+            </form>
             <div class="confirm-actions">
               <template v-if="r.method === 'confirm'">
-                <button class="primary" @click="answerUI(r.id, true)">{{ t("allow") }}</button>
-                <button class="ghost" @click="answerUI(r.id, false)">{{ t("deny") }}</button>
+                <button class="primary" :disabled="!!responsePending" @click="answerUI(r.id, true)">{{ t("allow") }}</button>
+                <button class="ghost" :disabled="!!responsePending" @click="answerUI(r.id, false)">{{ t("deny") }}</button>
               </template>
               <template v-else-if="r.method === 'select'">
-                <button v-for="opt in r.options ?? []" :key="opt" class="ghost" @click="answerUI(r.id, opt)">{{ opt }}</button>
+                <button v-for="opt in r.options ?? []" :key="opt" class="ghost outline" :disabled="!!responsePending" @click="answerUI(r.id, opt)">{{ opt }}</button>
               </template>
-              <button class="ghost" @click="answerUI(r.id, undefined, true)">{{ t("cancel") }}</button>
+              <button v-else-if="r.method === 'input'" type="submit" :form="'confirm-' + r.id" class="primary" :disabled="!!responsePending">{{ t("send") }}</button>
+              <button class="ghost" :disabled="!!responsePending" @click="answerUI(r.id, undefined, true)">{{ t("cancel") }}</button>
             </div>
           </div>
 
-          <div v-if="chat.streaming" class="typing"><span></span><span></span><span></span></div>
+          <div v-if="chat.streaming" class="typing" role="status"><span></span><span></span><span></span><strong class="sr-only">{{ t("generating") }}</strong></div>
         </div>
 
         <div class="composer-wrap">
-          <div v-if="chat.providerError" class="err-line">
+          <div v-if="chat.providerError" class="notice err-line" data-error="true" role="alert">
             <span>{{ chat.providerError }}</span>
-            <button class="link" @click="chat.providerError = ''">dismiss</button>
+            <button class="icon-button" :aria-label="t('dismiss')" @click="chat.providerError = ''"><UiIcon name="close" /></button>
           </div>
           <div class="composer">
             <textarea
-              v-model="input"
-              :disabled="!chat.connected"
+              ref="composerEl" v-model="input"
+              :disabled="!chat.connected || notConfigured === true"
               rows="1"
-              :placeholder="t('composerHint')"
-              @keydown.enter.exact.prevent="send()"
-              @input="autoGrow($event)"
+              :aria-label="t('composerHint')"
+              :placeholder="t(notConfigured ? 'configureModel' : chat.connected ? 'composerHint' : 'waitingConnection')"
+              @keydown.enter="composerKeydown"
             ></textarea>
-            <button v-if="chat.streaming" class="send stop" @click="abort" title="Stop">■</button>
-            <button v-else class="send" :disabled="!input.trim() || !chat.connected" @click="send()" title="Send">↑</button>
+            <button v-if="chat.streaming" class="primary send stop" :disabled="stopping" :aria-label="t('stop')" :title="t('stop')" @click="abort"><UiIcon name="stop" /></button>
+            <button v-else class="primary send" :disabled="!input.trim() || !canSend" :aria-label="t('send')" :title="t('send')" @click="send()"><UiIcon name="send" /></button>
           </div>
-          <div class="mode-bar">
-            <button
-              v-for="pm in POLICY_MODES" :key="pm.mode"
-              class="mode-chip" :data-on="policyMode === pm.mode"
-              :title="MODE_HINT[pm.mode]"
-              @click="setPolicy(pm.mode)"
-            >{{ pm.mode === "full" ? t("modeAuto") : pm.mode === "balanced" ? t("modeConfirm") : t("modeRO") }}</button>
+          <div class="composer-footer">
+            <div class="mode-bar" role="group" :aria-label="t('toolPolicy')">
+              <UiIcon name="shield" />
+              <button
+                v-for="pm in POLICY_MODES" :key="pm.mode"
+                class="mode-chip" :aria-pressed="policyMode === pm.mode"
+                :title="MODE_HINT[pm.mode]" :disabled="savingPolicy"
+                @click="setPolicy(pm.mode)"
+              >{{ t(pm.label) }}</button>
+            </div>
             <span class="mode-hint">{{ MODE_HINT[policyMode] }}</span>
           </div>
-          <p class="foot-note">{{ t("footnote") }}</p>
         </div>
       </template>
     </main>
@@ -452,194 +529,91 @@ onBeforeUnmount(() => es?.close());
   </div>
 </template>
 
-<script lang="ts">
-export default {
-  methods: {
-    autoGrow(e: Event) {
-      const el = e.target as HTMLTextAreaElement;
-      el.style.height = "auto";
-      el.style.height = Math.min(el.scrollHeight, 160) + "px";
-    },
-  },
-};
-</script>
-
 <style>
-:root, [data-theme="light"] {
-  color-scheme: light;
-  --bg: #ffffff;
-  --bg-side: #f9f9f9;
-  --bg-hover: #ececec;
-  --bubble: #f4f4f4;
-  --bubble-strong: #e9e9ef;
-  --text: #0d0d0d;
-  --text-dim: #8e8ea0;
-  --border: #e4e4e4;
-  --accent: #10a37f;
-  --danger: #b3261e;
-  --warn: #d97706;
-}
-[data-theme="dark"] {
-  color-scheme: dark;
-  --bg: #212121;
-  --bg-side: #171717;
-  --bg-hover: #2f2f2f;
-  --bubble: #2f2f2f;
-  --bubble-strong: #3a3a3a;
-  --text: #ececec;
-  --text-dim: #9b9b9b;
-  --border: #363636;
-  --danger: #f87171;
-  --warn: #fbbf24;
-}
-@media (prefers-color-scheme: dark) {
-  [data-theme="system"] {
-    color-scheme: dark;
-    --bg: #212121;
-    --bg-side: #171717;
-    --bg-hover: #2f2f2f;
-    --bubble: #2f2f2f;
-    --bubble-strong: #3a3a3a;
-    --text: #ececec;
-    --text-dim: #9b9b9b;
-    --border: #363636;
-    --danger: #f87171;
-    --warn: #fbbf24;
-  }
-}
-* { box-sizing: border-box; }
-html, body { height: 100%; }
-* {
-  scrollbar-width: thin;
-  scrollbar-color: color-mix(in srgb, var(--text-dim) 30%, transparent) transparent;
-}
-::-webkit-scrollbar { width: 8px; height: 8px; }
-::-webkit-scrollbar-track { background: transparent; }
-::-webkit-scrollbar-thumb {
-  background: color-mix(in srgb, var(--text-dim) 30%, transparent);
-  border-radius: 4px;
-}
-::-webkit-scrollbar-thumb:hover { background: color-mix(in srgb, var(--text-dim) 55%, transparent); }
-body {
-  margin: 0;
-  background: var(--bg);
-  color: var(--text);
-  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
-  font-size: 0.9375rem; /* follows the html size Settings writes (rem chain) */
-  line-height: 1.6;
-}
-button { font: inherit; cursor: pointer; border: none; background: none; color: inherit; }
-button:disabled { opacity: .4; cursor: default; }
-.ghost { border-radius: .5rem; padding: .3rem .7rem; }
-.ghost:hover { background: var(--bg-hover); }
-.link { color: var(--accent); text-decoration: underline; padding: 0; }
-.primary { background: var(--accent); color: #fff; border-radius: .5rem; padding: .45rem 1rem; }
-
-.app { display: flex; height: 100vh; }
-
+.app { display: flex; height: 100%; }
 .sidebar {
-  width: 16rem; flex-shrink: 0;
-  background: var(--bg-side);
-  border-right: 1px solid var(--border);
-  display: flex; flex-direction: column;
-  padding: .8rem .6rem;
-  gap: .5rem;
+  width: 16rem; flex: none; min-height: 0; padding: 1.15rem .8rem .8rem;
+  display: flex; flex-direction: column; gap: .95rem;
+  background: var(--nav-bg); color: var(--nav-text);
 }
-.side-head { padding: .2rem .4rem .6rem; }
-.logo { font-weight: 700; font-size: 1.1rem; letter-spacing: -.02em; }
-.logo-dot { color: var(--accent); }
+.sidebar :focus-visible { outline-color: var(--nav-accent); outline-offset: -2px; }
+.side-head { display: flex; align-items: center; gap: .65rem; padding: .15rem .4rem .25rem; }
+.brand-mark, .hero-mark, .avatar { display: grid; place-items: center; flex: none; }
+.brand-mark { width: 2.25rem; height: 2.25rem; border-radius: .65rem; background: #d9ebff; }
+.logo { font-size: 1.35rem; font-weight: 750; letter-spacing: -.045em; }
 .new-chat {
-  width: 100%; text-align: left;
-  border: 1px solid var(--border); border-radius: .6rem;
-  padding: .5rem .7rem; margin-bottom: .3rem;
+  display: flex; align-items: center; gap: .65rem; width: 100%; min-height: 2.75rem;
+  padding: .5rem .8rem; border-radius: .6rem; text-align: left;
+  background: var(--nav-accent); color: #142820; font-weight: 700;
 }
-.new-chat:hover { background: var(--bg-hover); }
-.new-chat .plus { margin-right: .4rem; color: var(--accent); }
-.side-nav { display: flex; flex-direction: column; gap: .1rem; }
-.side-item { text-align: left; padding: .45rem .7rem; border-radius: .5rem; font-size: .92rem; }
-.side-item:hover { background: var(--bg-hover); }
-.side-item[data-active="true"] { background: var(--bg-hover); font-weight: 600; }
-.side-model { flex-shrink: 0; padding: .4rem .3rem; }
-.side-label { display: block; font-size: .72rem; color: var(--text-dim); margin-bottom: .2rem; }
-.side-model select {
-  width: 100%; font-size: .82rem;
-  background: var(--bg); color: var(--text);
-  border: 1px solid var(--border); border-radius: .45rem; padding: .3rem .4rem;
+.new-chat:hover:not(:disabled) { background: #b6efd2; }
+.side-nav { display: grid; gap: .15rem; }
+.side-item {
+  position: relative; display: flex; align-items: center; gap: .7rem; width: 100%; min-height: 2.65rem;
+  padding: .45rem .75rem; border-radius: .55rem; text-align: left; color: var(--nav-dim); font-weight: 600;
 }
-.side-sessions { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: .05rem; overflow-y: auto; }
-.session-row { display: flex; align-items: center; gap: .15rem; }
-.session { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: .86rem; opacity: .8; text-align: left; }
-.session-row { position: relative; border-radius: .5rem; }
-.session-row:hover { background: var(--bg-hover); }
-.session-del { opacity: 0; color: var(--text-dim); padding: .15rem .3rem; border-radius: .35rem; font-size: .78rem; flex-shrink: 0; }
-.session-row:hover .session-del { opacity: .75; }
-.session-del:hover { color: var(--danger); background: var(--bg-hover); }
-.session[data-active="true"] { opacity: 1; }
-.side-foot { display: flex; flex-direction: column; gap: .2rem; padding-top: .5rem; border-top: 1px solid var(--border); }
-.conn { font-size: .75rem; color: var(--text-dim); padding: .2rem .7rem; }
-.conn[data-on="true"] { color: var(--accent); }
-.sidebar-scrim { display: none; }
+.side-item:hover, .session-row:hover, .session-row:focus-within { background: var(--nav-hover); color: var(--nav-text); }
+.side-item[aria-current="page"], .session-row:has(.session[aria-current]) { background: var(--nav-active); color: var(--nav-text); }
+.side-item[aria-current="page"] > .ui-icon { color: var(--nav-accent); }
+.side-sessions { flex: 1; min-height: 0; overflow: auto; border-top: 1px solid var(--nav-border); padding-top: .9rem; }
+.side-label { margin: 0 0 .45rem .75rem; color: var(--nav-dim); font-size: .75rem; font-weight: 650; }
+.no-sessions { margin: .4rem .75rem; color: var(--nav-dim); font-size: .8rem; }
+.session-row { display: flex; align-items: center; border-radius: .55rem; color: var(--nav-dim); }
+.session { display: flex; align-items: center; gap: .55rem; flex: 1; min-width: 0; min-height: 2.3rem; padding: .3rem .5rem; text-align: left; }
+.session > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session-action { flex: none; width: 1.9rem; min-height: 1.9rem; padding: 0; color: var(--nav-dim); border-radius: .4rem; }
+.session-action:hover { color: var(--nav-text); background: var(--nav-active); }
+.side-foot { padding-top: .55rem; border-top: 1px solid var(--nav-border); }
 
-.main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+.main { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .topbar {
-  display: flex; align-items: center; gap: .6rem;
-  padding: .6rem 1.1rem; border-bottom: 1px solid var(--border);
-  position: sticky; top: 0; z-index: 5;
-  background: color-mix(in srgb, var(--bg) 82%, transparent);
-  backdrop-filter: blur(8px);
+  display: flex; align-items: center; gap: .7rem; flex: none; min-height: 4.25rem;
+  padding: .55rem var(--page-gutter); border-bottom: 1px solid var(--border); background: var(--bg);
 }
-.burger { display: none; font-size: 1.1rem; padding: .1rem .4rem; border-radius: .4rem; }
-.burger:hover { background: var(--bg-hover); }
-.crumb { font-weight: 600; }
-.model-chip {
-  font-size: .75rem; color: var(--text-dim);
-  border: 1px solid var(--border); border-radius: 999px; padding: .1rem .6rem;
+.topbar h1 { margin: 0; font-size: 1.1rem; letter-spacing: -.02em; line-height: 1.25; }
+.page-icon { color: var(--accent); font-size: 1.05rem; }
+.active-session {
+  min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  padding-left: .7rem; border-left: 1px solid var(--border); color: var(--text-dim); font-size: .84rem;
 }
-.list {
-  flex: 1; overflow-y: auto;
-  width: 100%; max-width: 48rem; margin: 0 auto;
-  padding: 1.5rem 1rem 1rem;
-  display: flex; flex-direction: column; gap: 1.4rem;
+.top-actions { display: flex; align-items: center; gap: .6rem; margin-left: auto; min-width: 0; }
+.model-picker { min-width: 0; width: min(16rem, 32vw); font-size: .85rem; }
+.conn {
+  display: inline-flex; align-items: center; gap: .4rem; white-space: nowrap; flex: none;
+  color: var(--text-dim); background: var(--bubble); border-radius: 999px; padding: .25rem .65rem; font-size: .76rem;
 }
-.empty { text-align: center; margin-top: 16vh; }
-.empty-logo { font-size: 2.6rem; font-weight: 700; letter-spacing: -.03em; }
-.empty-logo span { color: var(--accent); }
-.empty-tag { color: var(--text-dim); font-size: .95rem; margin: .4rem 0 1.6rem; }
-.suggest-grid {
-  display: grid; grid-template-columns: repeat(2, minmax(0, 17rem));
-  gap: .7rem; justify-content: center;
+.conn::before { content: ""; width: .45rem; height: .45rem; border-radius: 50%; background: currentColor; }
+.conn[data-on="true"] { color: var(--accent); background: var(--accent-soft); }
+.session-error { margin: .65rem var(--page-gutter) 0; }
+.list { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 1.35rem; padding: 1.5rem var(--page-gutter); }
+.list > * { width: 100%; max-width: 50rem; margin-inline: auto; }
+.list[data-empty="true"] { justify-content: safe center; }
+.empty { padding-block: 1rem; }
+.hero-mark {
+  width: 4rem; height: 4rem; margin-bottom: 1.2rem; border-radius: 1.1rem;
+  background: #d9ebff; border: 1px solid #b6d3f4;
 }
+.empty h2 { margin: 0; font-size: clamp(1.85rem, 4.6vw, 3.2rem); line-height: 1.15; letter-spacing: -.045em; }
+.empty-tag { color: var(--text-dim); margin: .65rem 0 1.65rem; font-size: 1rem; }
+.suggest-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .7rem; }
 .suggest {
-  display: flex; align-items: center; gap: .55rem;
-  border: 1px solid var(--border); border-radius: .8rem;
-  padding: .7rem .9rem; text-align: left; font-size: .9rem;
-  background: var(--bg); color: var(--text);
-  transition: border-color .15s, background .15s, transform .15s;
+  display: flex; align-items: center; gap: .65rem; min-width: 0; min-height: 4rem;
+  padding: .65rem .8rem; border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--bg); text-align: left; font-weight: 600;
+  transition: background .15s, border-color .15s;
 }
-.suggest:hover { border-color: var(--accent); background: var(--bg-hover); transform: translateY(-1px); }
-.s-ico { font-size: 1rem; }
-.empty-sub { font-size: .9rem; color: var(--text-dim); }
+.suggest:hover:not(:disabled) { border-color: var(--accent); background: var(--accent-soft); }
+.suggest > span:nth-child(2) { overflow-wrap: anywhere; }
+.suggest-icon { display: grid; place-items: center; flex: none; width: 2.15rem; height: 2.15rem; border-radius: .55rem; background: var(--accent-soft); color: var(--accent); }
+.suggest-arrow { margin-left: auto; color: var(--text-dim); }
 .turn { display: flex; flex-direction: column; }
 .user-bubble {
-  align-self: flex-end;
-  background: var(--bubble-strong);
-  border-radius: 1.2rem;
-  padding: .6rem 1.05rem;
-  max-width: 78%;
-  white-space: pre-wrap;
-  line-height: 1.55;
+  align-self: flex-end; max-width: 84%; padding: .65rem .95rem;
+  background: var(--bubble-strong); border-radius: .85rem .85rem .25rem .85rem;
+  white-space: pre-wrap; overflow-wrap: anywhere;
 }
-.assistant-row { display: flex; gap: .8rem; }
-.avatar {
-  flex-shrink: 0;
-  width: 1.8rem; height: 1.8rem; border-radius: .55rem;
-  background: linear-gradient(135deg, #10a37f, #0b7c62);
-  color: #fff;
-  display: grid; place-items: center;
-  font-size: .9rem; font-weight: 700;
-  margin-top: .1rem;
-  box-shadow: 0 1px 4px rgba(16, 163, 127, .35);
-}
+.assistant-row { display: flex; gap: .75rem; }
+.avatar { width: 2rem; height: 2rem; border-radius: .6rem; background: #d9ebff; }
 .assistant-body { min-width: 0; flex: 1; }
 .md { overflow-wrap: anywhere; font-size: .95rem; }
 .md p { margin: .45em 0; }
@@ -690,18 +664,6 @@ button:disabled { opacity: .4; cursor: default; }
 .tool-state { color: var(--text-dim); font-size: .78rem; }
 .tool[data-status="running"] .tool-state { color: var(--accent); }
 .tool-ms { margin-left: auto; color: var(--text-dim); font-size: .75rem; font-variant-numeric: tabular-nums; }
-.mode-bar { display: flex; align-items: center; gap: .45rem; margin-top: .5rem; }
-.mode-chip {
-  font-size: .78rem; padding: .22rem .6rem; border-radius: 999px;
-  border: 1px solid var(--border); color: var(--text-dim); background: var(--bg);
-  transition: all .15s;
-}
-.mode-chip:hover { border-color: var(--accent); color: var(--text); }
-.mode-chip[data-on="true"] {
-  border-color: var(--accent); color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 9%, transparent); font-weight: 600;
-}
-.mode-hint { font-size: .74rem; color: var(--text-dim); margin-left: .2rem; }
 .tool-args, .tool-out {
   margin: .3rem 0 0; padding: .5rem .8rem;
   background: var(--bubble); border-radius: .5rem;
@@ -725,71 +687,38 @@ button:disabled { opacity: .4; cursor: default; }
 .typing span:nth-child(3) { animation-delay: .4s; }
 @keyframes blink { 0%, 70%, 100% { opacity: .3; } 35% { opacity: 1; } }
 
-.composer-wrap { width: 100%; max-width: 48rem; margin: 0 auto; padding: .5rem 1rem .9rem; }
-.err-line {
-  font-size: .84rem; color: var(--danger);
-  border: 1px solid var(--danger); border-radius: .6rem;
-  padding: .45rem .8rem; margin-bottom: .5rem;
-  display: flex; justify-content: space-between; gap: .6rem;
-  white-space: pre-wrap;
-}
+
+.md > :first-child { margin-top: .2rem; }
+.md img { max-width: 100%; height: auto; }
+.md table { display: block; width: max-content; max-width: 100%; overflow: auto; }
+.thinking { overflow-wrap: anywhere; }
+.tool summary { flex-wrap: wrap; }
+.tool summary::after { content: '›'; color: var(--text-dim); font-size: 1rem; line-height: 1; }
+.tool[open] summary::after { transform: rotate(90deg); }
+.tool-name { overflow-wrap: anywhere; min-width: 0; }
+.confirm-msg { overflow-wrap: anywhere; }
+.confirm-input .field { width: 100%; }
+.confirm-actions { flex-wrap: wrap; }
+.composer-wrap { flex: none; width: 100%; max-width: calc(50rem + var(--page-gutter) * 2); margin-inline: auto; padding: .55rem var(--page-gutter) .9rem; }
+.err-line { margin-bottom: .55rem; max-height: 7rem; overflow: auto; }
 .composer {
-  display: flex; align-items: flex-end; gap: .3rem;
-  border: 1px solid var(--border); border-radius: 1.5rem;
-  background: var(--bubble);
-  padding: .55rem .55rem .55rem 1.1rem;
-  box-shadow: 0 4px 20px rgba(0,0,0,.08);
-  transition: border-color .15s, box-shadow .15s;
+  display: flex; align-items: flex-end; gap: .6rem; padding: .55rem;
+  border: 1px solid var(--border); border-radius: 1rem; background: var(--bg); box-shadow: var(--shadow);
 }
-.composer:focus-within {
-  border-color: var(--accent);
-  box-shadow: 0 4px 22px color-mix(in srgb, var(--accent) 18%, transparent);
-}
+.composer:focus-within { border-color: var(--accent); }
 .composer textarea {
-  flex: 1; resize: none; border: none; outline: none;
-  background: transparent; color: inherit; font: inherit;
-  max-height: 160px; padding: .25rem 0;
+  flex: 1; min-width: 0; min-height: 2.55rem; max-height: 160px; padding: .55rem .45rem;
+  border: 0; outline: none; resize: none; background: transparent; overflow-y: auto;
 }
-.send {
-  flex-shrink: 0;
-  width: 2.1rem; height: 2.1rem; border-radius: 50%;
-  background: var(--accent); color: #fff; font-size: 1rem;
-  display: grid; place-items: center;
-}
-.send:disabled { background: var(--border); color: var(--text-dim); }
-.send.stop { background: var(--danger); }
-.foot-note { text-align: center; font-size: .72rem; color: var(--text-dim); margin: .45rem 0 0; }
+.composer textarea::placeholder { color: var(--text-dim); }
+.send { width: 2.55rem; height: 2.55rem; flex: none; padding: 0; }
+.send.stop { background: light-dark(#a83039, #a23a45); }
+.composer-footer { display: flex; align-items: center; flex-wrap: wrap; gap: .4rem .7rem; margin-top: .55rem; }
+.mode-bar { display: flex; align-items: center; gap: .1rem; background: var(--bg); color: var(--text-dim); border: 1px solid var(--border); border-radius: .6rem; padding: .18rem; }
+.mode-bar > .ui-icon { margin: 0 .35rem; }
+.mode-chip { font-size: .8rem; min-height: 1.85rem; padding: .15rem .48rem; border-radius: .4rem; white-space: nowrap; }
+.mode-chip:hover { background: var(--bg-hover); }
+.mode-chip[aria-pressed="true"] { color: var(--accent); background: var(--accent-soft); font-weight: 650; }
+.mode-hint { color: var(--text-dim); font-size: .78rem; }
 
-.modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,.5); display: grid; place-items: center; z-index: 20; }
-.modal {
-  background: var(--bg); border: 1px solid var(--border);
-  border-radius: 1rem; padding: 1.3rem 1.5rem;
-  width: min(34rem, 94vw); max-height: 88vh; overflow-y: auto;
-  display: flex; flex-direction: column; gap: .7rem;
-}
-.modal h2 { margin: 0; font-size: 1.1rem; }
-.modal .hint { font-size: .8rem; color: var(--text-dim); margin: 0; }
-.modal label { display: flex; flex-direction: column; gap: .2rem; font-size: .84rem; }
-.modal input, .modal select {
-  border: 1px solid var(--border); border-radius: .45rem;
-  padding: .4rem .55rem; background: var(--bg-side); color: inherit; font: inherit;
-}
-.modal .error { color: var(--danger); font-size: .82rem; margin: 0; }
-.modal-actions { display: flex; justify-content: flex-end; gap: .5rem; }
-.prov { border: 1px solid var(--border); border-radius: .7rem; padding: .7rem .9rem; display: flex; flex-direction: column; gap: .5rem; }
-.prov[data-active="true"] { border-color: var(--accent); }
-.prov-head { display: flex; justify-content: space-between; align-items: center; }
-.prov-head .radio { flex-direction: row; align-items: center; gap: .4rem; font-size: .8rem; }
-.prov-head .del { color: var(--danger); }
-.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: .5rem; }
-.add { border: 1px dashed var(--border); border-radius: .6rem; padding: .5rem; }
-.badge-exp { font-size: .68rem; color: var(--warn); border: 1px solid var(--warn); border-radius: 999px; padding: .05rem .5rem; vertical-align: middle; margin-left: .4rem; font-weight: 400; }
-
-@media (max-width: 48rem) {
-  .sidebar { position: fixed; inset: 0 auto 0 0; z-index: 30; transform: translateX(-100%); transition: transform .2s; }
-  .sidebar[data-open="true"] { transform: none; }
-  .sidebar-scrim { display: block; position: fixed; inset: 0; background: rgba(0,0,0,.4); z-index: 25; }
-  .burger { display: block; }
-  .user-bubble { max-width: 92%; }
-}
 </style>

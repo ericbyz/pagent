@@ -1,5 +1,8 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { computed, onMounted, ref } from "vue";
+
+import { request } from "./api";
+import UiIcon from "./UiIcon.vue";
 
 interface Skill {
   name: string;
@@ -9,161 +12,135 @@ interface Skill {
 }
 
 const skills = ref<Skill[]>([]);
+const loading = ref(true);
 const busy = ref(false);
 const error = ref("");
 const savedFlash = ref("");
-const pickedName = ref("");
+const pickedFile = ref<File | null>(null);
+const fileInput = ref<HTMLInputElement | null>(null);
+const filter = ref("");
+const filteredSkills = computed(() => {
+  const query = filter.value.trim().toLowerCase();
+  return skills.value.filter((skill) => (skill.name + " " + skill.description).toLowerCase().includes(query));
+});
 
 async function load() {
-  const resp = await fetch("/api/skills");
-  if (resp.ok) skills.value = await resp.json();
+  loading.value = true;
+  error.value = "";
+  try {
+    const response = await request("/api/skills");
+    skills.value = (await response.json()) ?? [];
+  } catch (e) {
+    error.value = (e as Error).message;
+  } finally {
+    loading.value = false;
+  }
 }
 
-const pickedFile = ref<File | null>(null);
+function pickFile(event: Event) {
+  const field = event.target as HTMLInputElement;
+  if (field.files?.[0]) pickedFile.value = field.files[0];
+  field.value = "";
+}
 
-const pickedFileInput = ref<HTMLInputElement | null>(null);
-
-function pickFile(e: Event) {
-  const input = e.target as HTMLInputElement;
-  const f = input.files?.[0];
-  if (!f) return;
-  pickedName.value = f.name;
-  pickedFile.value = f;
+async function update(action: () => Promise<unknown>, message: string) {
+  if (busy.value) return false;
+  busy.value = true;
+  error.value = "";
+  savedFlash.value = "";
+  try {
+    await action();
+    savedFlash.value = message;
+    await load();
+    return true;
+  } catch (e) {
+    error.value = (e as Error).message;
+    return false;
+  } finally {
+    busy.value = false;
+  }
 }
 
 async function upload() {
-  if (!pickedFile.value) return;
-  busy.value = true;
-  error.value = "";
-  savedFlash.value = "";
+  const file = pickedFile.value;
+  if (!file) return;
   const form = new FormData();
-  form.append("file", pickedFile.value);
-  const resp = await fetch("/api/skills", { method: "POST", body: form });
-  if (!resp.ok) {
-    const j = await resp.json().catch(() => ({}));
-    error.value = j.error ?? `HTTP ${resp.status}`;
-  } else {
-    savedFlash.value = `已安装 ${pickedName.value}`;
+  form.append("file", file);
+  if (await update(() => request("/api/skills", { method: "POST", body: form }), `已安装 ${file.name}`)) {
     pickedFile.value = null;
-    pickedName.value = "";
-    if (pickedFileInput.value) pickedFileInput.value.value = "";
-    await load();
   }
-  busy.value = false;
 }
 
-async function remove(name: string) {
-  if (!confirm(`卸载技能 ${name}？`)) return;
-  busy.value = true;
-  error.value = "";
-  savedFlash.value = "";
-  const resp = await fetch(`/api/skills/${encodeURIComponent(name)}`, { method: "DELETE" });
-  if (!resp.ok) {
-    const j = await resp.json().catch(() => ({}));
-    error.value = j.error ?? `HTTP ${resp.status}`;
-  } else {
-    savedFlash.value = `已卸载 ${name}`;
-  }
-  await load();
-  busy.value = false;
+function remove(name: string) {
+  if (!confirm(`卸载技能「${name}」？`)) return;
+  void update(() => request("/api/skills/" + encodeURIComponent(name), { method: "DELETE" }), `已卸载 ${name}`);
 }
 
 onMounted(load);
 </script>
 
 <template>
-  <div class="skills-page">
-    <section class="s-section">
-      <h2>安装技能</h2>
-      <p class="s-desc">
-        技能是 Agent Skills 格式（含 SKILL.md 的目录打包为 zip）——与 Claude Code、
-        Codex、OpenClaw 生态通用。安装后 agent 立即可用，同名覆盖内置技能。
-      </p>
-      <div class="s-card">
-        <div class="s-row">
-          <div class="s-info">
-            <div class="s-title">{{ pickedName || "选择技能包（.zip）" }}</div>
-            <div class="s-sub">上传前会校验包结构与路径安全，SKILL.md 必须位于压缩包根目录。</div>
-          </div>
-          <div class="upload-cluster">
-            <label class="primary upload-label">
-              选择文件
-              <input ref="pickedFileInput" type="file" accept=".zip" hidden @change="pickFile($event)" />
-            </label>
-            <button class="primary" :disabled="busy || !pickedFile" @click="upload">
-              {{ busy ? "安装中…" : "安装" }}
-            </button>
-          </div>
-        </div>
-      </div>
-    </section>
+  <div class="page-scroll">
+    <div class="page-content skills-page">
+      <div v-if="error" class="notice" data-error="true" role="alert">{{ error }}<button class="ghost" :disabled="busy || loading" @click="load">刷新列表</button></div>
+      <p v-if="savedFlash" class="notice" role="status">{{ savedFlash }}</p>
 
-    <section class="s-section">
-      <h2>已装技能</h2>
-      <p class="s-desc">内置技能随应用发布（只读）；已装技能可卸载，同名时优先于内置技能生效。</p>
-      <div class="s-card" v-for="s in skills" :key="s.dir">
-        <div class="s-row">
-          <div class="s-info">
-            <div class="s-title">
-              {{ s.name }}
-              <span class="badge" :data-builtin="s.builtin">{{ s.builtin ? "内置" : "已安装" }}</span>
+      <section aria-labelledby="install-label" class="surface install-card">
+        <span class="install-icon"><UiIcon name="upload" /></span>
+        <div class="install-text">
+          <h2 id="install-label" class="section-title">安装技能</h2>
+          <p>上传 Agent Skills 格式的 ZIP 文件，压缩包根目录需包含 SKILL.md。</p>
+          <p v-if="pickedFile" class="selected-file"><UiIcon name="file" />{{ pickedFile.name }}</p>
+        </div>
+        <div class="install-actions">
+          <input ref="fileInput" type="file" accept=".zip" hidden @change="pickFile" />
+          <button class="ghost outline" :disabled="busy" @click="fileInput?.click()">{{ pickedFile ? "更换文件" : "选择文件" }}</button>
+          <button class="primary" :disabled="busy || !pickedFile" @click="upload">{{ busy && pickedFile ? "处理中…" : "安装" }}</button>
+        </div>
+      </section>
+
+      <section aria-labelledby="skills-label">
+        <div class="skills-header">
+          <div>
+            <h2 id="skills-label" class="section-title">技能库 <span v-if="!loading" class="status-tag">{{ skills.length }}</span></h2>
+            <p class="section-desc">用户安装的技能优先于同名内置技能。</p>
+          </div>
+          <input v-if="skills.length" v-model="filter" class="field" type="search" aria-label="筛选技能" placeholder="按名称或描述筛选" />
+        </div>
+        <p v-if="loading" class="surface empty-state" role="status">正在读取技能…</p>
+        <div v-else-if="filteredSkills.length" class="skills-grid">
+          <article v-for="skill in filteredSkills" :key="skill.dir" class="surface skill-card">
+            <div class="skill-top">
+              <span class="skill-icon"><UiIcon name="skills" /></span>
+              <h3>{{ skill.name }}</h3>
+              <span class="status-tag" :data-on="!skill.builtin">{{ skill.builtin ? "内置" : "已安装" }}</span>
             </div>
-            <div class="s-sub">{{ s.description || "（无描述）" }}</div>
-          </div>
-          <button v-if="!s.builtin" class="ghost danger-text" :disabled="busy" @click="remove(s.name)">卸载</button>
+            <p>{{ skill.description || "暂无描述" }}</p>
+            <button v-if="!skill.builtin" class="ghost danger-text" :disabled="busy" :aria-label="'卸载 ' + skill.name" @click="remove(skill.name)">卸载</button>
+          </article>
         </div>
-      </div>
-      <p v-if="skills.length === 0" class="s-desc">尚未发现任何技能。</p>
-    </section>
-
-    <div class="flash-row">
-      <span v-if="savedFlash" class="saved">{{ savedFlash }}</span>
-      <span v-if="error" class="err">{{ error }}</span>
+        <p v-else-if="!error" class="surface empty-state"><UiIcon name="skills" />{{ skills.length ? "没有匹配的技能" : "暂无技能" }}</p>
+      </section>
     </div>
   </div>
 </template>
 
 <style scoped>
-.skills-page {
-  flex: 1; overflow-y: auto;
-  width: 100%; max-width: 52rem; margin: 0 auto;
-  padding: 1.4rem 2rem 3rem;
-  display: flex; flex-direction: column; gap: 1.4rem;
-}
-.s-section h2 { margin: 0 0 .2rem; font-size: 1.05rem; }
-.s-desc { margin: 0 0 .7rem; font-size: .84rem; color: var(--text-dim); }
-.s-card {
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: .9rem;
-  padding: 0 .2rem;
-  margin-bottom: .7rem;
-}
-.s-row {
-  display: flex; align-items: center; justify-content: space-between;
-  gap: 1rem; padding: .75rem .9rem;
-}
-.s-row + .s-row { border-top: 1px solid var(--border); }
-.s-info { min-width: 0; }
-.s-title { font-weight: 600; font-size: .92rem; display: flex; align-items: center; gap: .5rem; }
-.s-sub { font-size: .78rem; color: var(--text-dim); margin-top: .1rem; }
-.badge {
-  font-size: .68rem; font-weight: 400;
-  border-radius: 999px; padding: .05rem .5rem;
-  border: 1px solid var(--border); color: var(--text-dim);
-}
-.badge[data-builtin="false"] { color: var(--accent); border-color: var(--accent); }
-.upload-cluster { display: flex; align-items: center; gap: .5rem; }
-.upload-label {
-  background: var(--bg-side); border: 1px solid var(--border);
-  border-radius: .5rem; padding: .42rem .8rem;
-  cursor: pointer; font-size: .88rem;
-}
-.upload-label:hover { border-color: var(--accent); }
-.primary { background: var(--accent); color: #fff; border-radius: .5rem; padding: .42rem 1rem; }
-.primary:disabled { opacity: .5; cursor: default; }
-.danger-text { color: var(--danger); }
-.flash-row { display: flex; flex-direction: column; gap: .3rem; }
-.saved { color: var(--accent); font-size: .85rem; }
-.err { color: var(--danger); font-size: .85rem; }
+.skills-page { display: grid; gap: 1.3rem; }
+.install-card { display: flex; align-items: center; gap: .85rem; flex-wrap: wrap; padding: 1.15rem; }
+.install-icon, .skill-icon { display: grid; place-items: center; flex: none; border-radius: .55rem; background: var(--accent-soft); color: var(--accent); }
+.install-icon { width: 2.75rem; height: 2.75rem; font-size: 1.2rem; }
+.install-text { flex: 1 1 14rem; min-width: 0; }
+.install-text p, .skill-card p { margin: .35rem 0 0; color: var(--text-dim); overflow-wrap: anywhere; }
+.install-text .selected-file { display: flex; align-items: center; gap: .35rem; color: var(--accent); }
+.install-actions { display: flex; flex-wrap: wrap; gap: .45rem; }
+.skills-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .55rem; margin-bottom: .7rem; }
+.skills-header .section-desc { margin-bottom: 0; }
+.skills-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 17rem), 1fr)); gap: .7rem; }
+.skill-card { display: flex; flex-direction: column; align-items: stretch; gap: .4rem; padding: .9rem; }
+.skill-top { display: flex; align-items: center; gap: .55rem; }
+.skill-top h3 { flex: 1; min-width: 0; margin: 0; font: 650 .95rem/1.4 var(--mono); overflow-wrap: anywhere; }
+.skill-icon { width: 2rem; height: 2rem; }
+.skill-card .ghost { align-self: end; margin-top: auto; }
+.skill-card p { font-size: .87rem; }
 </style>

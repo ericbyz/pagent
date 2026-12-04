@@ -1,7 +1,10 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
+import { jsonRequest, request } from "./api";
+import { i18n, setLocale } from "./i18n";
 import PSelect from "./pSelect.vue";
 import PToggle from "./pToggle.vue";
+import UiIcon from "./UiIcon.vue";
 
 interface Provider {
   index?: number;
@@ -14,73 +17,70 @@ interface Provider {
   api_key?: string;
 }
 
-const emit = defineEmits<{ changed: []; gotoSkills: [] }>();
+const props = defineProps<{ initialSection: string }>();
+const emit = defineEmits<{ changed: [section: string]; gotoSkills: [] }>();
 
 // ---- navigation ----
 const search = ref("");
-const active = ref("appearance");
+const active = ref(props.initialSection);
+const canSave = computed(() => ["models", "tos", "policy"].includes(active.value));
+const ready = ref({ models: false, tos: false, policy: false });
 
-const navGroups = computed(() => {
-  const q = search.value.trim().toLowerCase();
-  const groups = [
+const groups = [
     {
       label: "基础设置",
       items: [
-        { key: "general", label: "常规", icon: "⚙️" },
-        { key: "appearance", label: "外观", icon: "🎨" },
-        { key: "models", label: "模型设置", icon: "📦" },
-        { key: "tos", label: "TOS 系统", icon: "🖥️" },
+        { key: "appearance", label: "外观", icon: "sun" },
+        { key: "models", label: "模型设置", icon: "model" },
+        { key: "tos", label: "TOS 系统", icon: "display" },
       ],
     },
     {
       label: "Agent 能力",
       items: [
-        { key: "policy", label: "安全与策略", icon: "🛡️" },
-        { key: "search", label: "语义搜索", icon: "🔎" },
-        { key: "skills-link", label: "技能", icon: "🧩", link: true },
+        { key: "policy", label: "安全与策略", icon: "shield" },
+        { key: "search", label: "语义搜索", icon: "search" },
+        { key: "skills-link", label: "技能", icon: "skills" },
       ],
     },
     {
       label: "其他",
-      items: [{ key: "about", label: "关于", icon: "ℹ️" }],
+      items: [{ key: "about", label: "关于", icon: "info" }],
     },
-  ];
+  ] as const;
+
+const navGroups = computed(() => {
+  const q = search.value.trim().toLowerCase();
   if (!q) return groups;
   return groups
     .map((g) => ({ ...g, items: g.items.filter((i) => i.label.toLowerCase().includes(q)) }))
     .filter((g) => g.items.length > 0);
 });
 
-function navTo(item: { key: string; link?: boolean }) {
-  if (item.link) {
+function navTo(item: { key: string }) {
+  if (item.key === "skills-link") {
     emit("gotoSkills");
     return;
   }
   active.value = item.key;
+  savedFlash.value = "";
+  error.value = "";
+  if (panelEl.value) panelEl.value.scrollTop = 0;
 }
 
 // ---- appearance ----
 const theme = ref("system");
 const fontSize = ref(15);
 function applyTheme() {
+  fontSize.value = Math.min(20, Math.max(12, Number(fontSize.value) || 15));
   const root = document.documentElement;
   root.dataset.theme = theme.value;
   root.style.fontSize = fontSize.value + "px";
 }
-const uiLocale = ref("auto");
-async function applyLocale() {
-  const { setLocale } = await import("./i18n");
-  await setLocale(uiLocale.value);
-}
-async function loadLocale() {
-  const { i18n } = await import("./i18n");
-  const { initI18n } = await import("./i18n");
-  await initI18n();
-  uiLocale.value = i18n.pref;
-}
-void loadLocale;
 function persistUiPrefs() {
-  localStorage.setItem("pagent-ui", JSON.stringify({ theme: theme.value, fontSize: fontSize.value }));
+  try {
+    localStorage.setItem("pagent-ui", JSON.stringify({ theme: theme.value, fontSize: fontSize.value }));
+  } catch { /* storage unavailable */ }
 }
 function loadUiPrefs() {
   try {
@@ -98,10 +98,6 @@ const list = ref<Provider[]>([]);
 const activeIdx = ref(0);
 const expandedIdx = ref(-1);
 const showPresets = ref(false);
-const emptyProvider = (): Provider => ({
-  name: "", base_url: "", api: "openai-completions", model: "",
-  context: 0, key_set: false, api_key: "",
-});
 
 // mainstream one-click presets: color mark, display label, prefilled endpoint
 const PRESETS = [
@@ -138,7 +134,7 @@ function addFromPreset(key: string) {
     api_key: "",
   });
   const idx = list.value.length - 1;
-  activeIdx.value = idx;
+  if (idx === 0) activeIdx.value = idx;
   expandedIdx.value = idx;
   showPresets.value = false;
 }
@@ -154,20 +150,18 @@ async function loadModels() {
     const cfg = await resp.json();
     list.value = ((cfg.providers ?? []) as Provider[]).map((p) => ({ ...p, api_key: "" }));
     activeIdx.value = cfg.active ?? 0;
-    if (list.value.length === 0) list.value = [emptyProvider()];
+    ready.value.models = true;
   } catch {
     /* host offline */
   }
 }
 
-function addProvider() {
-  list.value.push(emptyProvider());
-  activeIdx.value = list.value.length - 1;
-}
-
 function removeProvider(i: number) {
   list.value.splice(i, 1);
-  if (activeIdx.value >= list.value.length) activeIdx.value = 0;
+  if (activeIdx.value === i) activeIdx.value = 0;
+  else if (activeIdx.value > i) activeIdx.value--;
+  if (expandedIdx.value === i) expandedIdx.value = -1;
+  else if (expandedIdx.value > i) expandedIdx.value--;
 }
 
 // ---- TOS ----
@@ -178,6 +172,7 @@ async function loadTOS() {
     if (resp.ok) {
       const t = await resp.json();
       tos.value = { ...t, password: "" };
+      ready.value.tos = true;
     }
   } catch {
     /* ignore */
@@ -194,6 +189,7 @@ async function loadPolicy() {
     policyForm.value.preset = p.preset ?? "balanced";
     policyForm.value.allow = (p.allow ?? []).join(", ");
     policyForm.value.deny = (p.deny ?? []).join(", ");
+    ready.value.policy = true;
   } catch {
     /* ignore */
   }
@@ -214,68 +210,42 @@ async function loadVersion() {
 const error = ref("");
 const savedFlash = ref("");
 const saving = ref(false);
+const panelEl = ref<HTMLElement | null>(null);
+const sectionReady = computed(() => ready.value[active.value as keyof typeof ready.value]);
+const loading = ref(true);
 
 async function save() {
+  const section = active.value;
+  if (!sectionReady.value || saving.value) return;
   saving.value = true;
   error.value = "";
   savedFlash.value = "";
   try {
-    persistUiPrefs();
-    applyTheme();
-
-    const clean = list.value.map((p) => {
-      const out: Record<string, unknown> = {
-        name: p.name, base_url: p.base_url, api: p.api, model: p.model,
-        context: p.context || 0,
-      };
-      if (p.api_key) out.api_key = p.api_key;
-      return out;
-    });
-    let resp = await fetch("/api/models", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ providers: clean, active: activeIdx.value }),
-    });
-    if (!resp.ok) {
-      const j = await resp.json().catch(() => ({}));
-      error.value = j.error ?? `HTTP ${resp.status}`;
-      return;
-    }
-
-    resp = await fetch("/api/policy", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
+    if (section === "models") {
+      const providers = list.value.map(({ name, base_url, api, model, context, api_key }) => ({
+        name, base_url, api, model, context: context || 0, api_key: api_key || undefined,
+      }));
+      await jsonRequest("/api/models", "PUT", { providers, active: activeIdx.value });
+      await loadModels();
+    } else if (section === "policy") {
+      await jsonRequest("/api/policy", "PUT", {
         preset: policyForm.value.preset,
         allow: policyForm.value.allow.split(",").map((s) => s.trim()).filter(Boolean),
         deny: policyForm.value.deny.split(",").map((s) => s.trim()).filter(Boolean),
-      }),
-    });
-    if (!resp.ok) {
-      const j = await resp.json().catch(() => ({}));
-      error.value = j.error ?? `HTTP ${resp.status}`;
-      return;
-    }
-
-    resp = await fetch("/api/tos/config", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
+      });
+    } else if (section === "tos") {
+      await jsonRequest("/api/tos/config", "PUT", {
         enabled: tos.value.enabled,
         base_url: tos.value.base_url,
         username: tos.value.username,
         password: tos.value.password,
-      }),
-    });
-    if (!resp.ok) {
-      const j = await resp.json().catch(() => ({}));
-      error.value = j.error ?? `HTTP ${resp.status}`;
-      return;
+      });
+      await loadTOS();
     }
-
     savedFlash.value = "已保存";
-    emit("changed");
-    await loadModels(); // re-sync key fields
+    emit("changed", section);
+  } catch (e) {
+    error.value = (e as Error).message;
   } finally {
     saving.value = false;
   }
@@ -315,21 +285,13 @@ async function saveEmbed() {
   embedError.value = "";
   embedFlash.value = "";
   try {
-    const resp = await fetch("/api/embed", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(embed.value),
-    });
-    if (!resp.ok) {
-      const j = await resp.json().catch(() => ({}));
-      embedError.value = j.error ?? ("HTTP " + resp.status);
-      return;
-    }
+    await jsonRequest("/api/embed", "PUT", embed.value);
     embedFlash.value = "已保存，正在后台重建索引";
     await loadEmbed();
+  } catch (e) {
+    embedError.value = (e as Error).message;
   } finally {
     embedSaving.value = false;
-    window.setTimeout(() => { embedFlash.value = ""; }, 4000);
   }
 }
 
@@ -347,69 +309,62 @@ async function refreshSearchStatus() {
 
 async function reindex() {
   reindexing.value = true;
+  embedError.value = "";
+  embedFlash.value = "";
   try {
-    await fetch("/api/search/reindex", { method: "POST" });
-    window.setTimeout(refreshSearchStatus, 1500);
+    await request("/api/search/reindex", { method: "POST" });
+    embedFlash.value = "已触发索引重建";
+    await refreshSearchStatus();
+  } catch (e) {
+    embedError.value = (e as Error).message;
   } finally {
-    window.setTimeout(() => { reindexing.value = false; }, 800);
+    reindexing.value = false;
   }
 }
 
-onMounted(async () => {
-  loadUiPrefs();
+async function loadSettings() {
+  loading.value = true;
   await Promise.all([loadModels(), loadTOS(), loadPolicy(), loadVersion(), loadEmbed()]);
+  loading.value = false;
+}
+
+onMounted(() => {
+  loadUiPrefs();
+  void loadSettings();
 });
 </script>
 
 <template>
   <div class="settings-page">
-    <aside class="set-nav">
+    <nav class="set-nav" aria-label="设置分类">
       <div class="search-wrap">
-        <span class="search-icon">🔍</span>
-        <input v-model="search" class="search" placeholder="搜索设置" />
+        <UiIcon name="search" class="search-icon" />
+        <input v-model="search" class="field" type="search" aria-label="搜索设置" placeholder="搜索设置" />
       </div>
       <div v-for="g in navGroups" :key="g.label" class="nav-group">
         <div class="nav-group-label">{{ g.label }}</div>
         <button
           v-for="item in g.items" :key="item.key"
-          class="nav-item" :data-active="active === item.key"
+          class="nav-item" :aria-current="active === item.key ? 'page' : undefined" :disabled="saving"
           @click="navTo(item)"
         >
-          <span class="nav-icon">{{ item.icon }}</span>
+          <UiIcon :name="item.icon" />
           {{ item.label }}
-          <span v-if="item.link" class="nav-ext">↗</span>
+          <span v-if="item.key === 'skills-link'" class="nav-ext" aria-hidden="true">↗</span>
         </button>
       </div>
-    </aside>
+      <p v-if="!navGroups.length" class="empty-state">没有匹配的设置。</p>
+    </nav>
 
-    <div class="set-panel">
-      <span v-if="savedFlash" class="saved">{{ savedFlash }}</span>
-      <span v-if="error" class="err">{{ error }}</span>
-
-      <!-- 常规 -->
-      <template v-if="active === 'general'">
-        <section class="s-section">
-          <h2>常规</h2>
-          <p class="s-desc">关于 pagent 与内嵌运行时的基本信息。</p>
-          <div class="s-card">
-            <div class="s-row">
-              <div class="s-info"><div class="s-title">pagent 版本</div><div class="s-sub">宿主程序版本。</div></div>
-              <span class="s-value">{{ versionInfo?.version ?? "—" }}</span>
-            </div>
-            <div class="s-row">
-              <div class="s-info"><div class="s-title">pi 运行时</div><div class="s-sub">内嵌的 agent 内核版本。</div></div>
-              <span class="s-value">{{ versionInfo?.pi ?? "—" }}</span>
-            </div>
-            <div class="s-row">
-              <div class="s-info"><div class="s-title">项目主页</div><div class="s-sub">问题反馈与文档。</div></div>
-              <a class="s-value link" href="https://github.com/ericbyz/pagent" target="_blank">ericbyz/pagent</a>
-            </div>
-          </div>
-        </section>
-      </template>
-
+    <div ref="panelEl" class="set-panel page-scroll">
+      <div class="page-content set-content">
+      <div v-if="canSave && !sectionReady" class="notice" :role="loading ? 'status' : 'alert'" :data-error="!loading">
+        {{ loading ? "正在读取配置…" : "无法读取配置" }}
+        <button v-if="!loading" class="ghost" @click="loadSettings">重试</button>
+      </div>
+      <fieldset class="set-fields" :disabled="saving || canSave && !sectionReady">
       <!-- 外观 -->
-      <template v-else-if="active === 'appearance'">
+      <template v-if="active === 'appearance'">
         <section class="s-section">
           <h2>外观</h2>
           <p class="s-desc">设置应用主题和界面文字大小。</p>
@@ -421,10 +376,11 @@ onMounted(async () => {
               </div>
               <p-select
                 :model-value="theme"
+                aria-label="界面主题"
                 :options="[
-                  { value: 'system', label: '🌐 跟随系统' },
-                  { value: 'light', label: '☀️ 浅色' },
-                  { value: 'dark', label: '🌙 深色' },
+                  { value: 'system', label: '跟随系统' },
+                  { value: 'light', label: '浅色' },
+                  { value: 'dark', label: '深色' },
                 ]"
                 @update:model-value="theme = $event; applyTheme(); persistUiPrefs()"
               />
@@ -435,22 +391,23 @@ onMounted(async () => {
                 <div class="s-sub">跟随系统时按浏览器语言自动选择；也会决定 agent 的回复语言。Follows the browser on auto; also sets the agent's reply language.</div>
               </div>
               <p-select
-                :model-value="uiLocale"
+                :model-value="i18n.pref"
+                aria-label="界面语言 / Language"
                 :options="[
-                  { value: 'auto', label: '🌐 跟随系统 / Auto' },
+                  { value: 'auto', label: '跟随系统 / Auto' },
                   { value: 'zh-CN', label: '简体中文' },
                   { value: 'en', label: 'English' },
                 ]"
-                @update:model-value="uiLocale = $event; applyLocale()"
+                @update:model-value="setLocale"
               />
             </div>
             <div class="s-row">
               <div class="s-info">
                 <div class="s-title">界面字号</div>
-                <div class="s-sub">调整应用界面的文字大小，图标和布局尺寸不受影响。</div>
+                <div class="s-sub">即时调整界面字号，范围为 12–20 px。</div>
               </div>
               <div class="s-input-unit">
-                <input class="s-input num" v-model.number="fontSize" type="number" min="12" max="20" @change="applyTheme(); persistUiPrefs()" />
+                <input class="field num" aria-label="界面字号" v-model.number="fontSize" type="number" min="12" max="20" @change="applyTheme(); persistUiPrefs()" />
                 <span class="unit">px</span>
               </div>
             </div>
@@ -463,21 +420,21 @@ onMounted(async () => {
         <section class="s-section">
           <h2>模型设置</h2>
           <p class="s-desc">
-            支持任意 OpenAI 兼容端点。密钥保存在 NAS 本地；留空表示沿用已存值。
-            勾选"默认"的端点用于新对话。
+            配置聊天端点。新对话使用默认模型，API 密钥保存在 NAS 本地。
           </p>
 
           <div class="s-card">
             <div v-for="(p, i) in list" :key="i" class="prov-line" :data-active="i === activeIdx">
               <span class="prov-logo" :style="{ background: markColor(p) }">{{ markText(p) }}</span>
-              <span class="prov-name">
+              <div class="prov-name">
                 {{ p.name || p.model || "(未命名)" }}
-                <span v-if="i === activeIdx" class="def-badge">默认</span>
-                <span v-if="!p.key_set" class="nokey">未设密钥</span>
-              </span>
-              <span class="prov-model">{{ p.model }}</span>
+                <span v-if="i === activeIdx" class="status-tag" data-on="true">默认</span>
+                <span v-if="!p.key_set && !p.api_key" class="status-tag">未设密钥</span>
+                <span v-if="p.model && p.name !== p.model" class="prov-model">{{ p.model }}</span>
+              </div>
               <span class="prov-ops">
-                <button class="ghost" @click="toggleEdit(i); activeIdx = i">
+                <button v-if="i !== activeIdx" class="ghost" @click="activeIdx = i">设为默认</button>
+                <button class="ghost" :aria-expanded="expandedIdx === i" @click="toggleEdit(i)">
                   {{ expandedIdx === i ? "收起" : "编辑" }}
                 </button>
                 <button class="ghost danger-text" @click="removeProvider(i)">删除</button>
@@ -491,24 +448,24 @@ onMounted(async () => {
             <div v-if="expandedIdx === i" class="s-card edit-card" :data-active="i === activeIdx">
               <div class="s-row">
                 <div class="s-info"><div class="s-title">显示名称</div><div class="s-sub">界面上展示的名字。</div></div>
-                <input class="s-input" v-model="p.name" placeholder="DeepSeek" />
+                <input class="field" aria-label="显示名称" v-model="p.name" placeholder="DeepSeek" />
               </div>
               <div class="s-row">
                 <div class="s-info"><div class="s-title">模型 ID</div><div class="s-sub">发送给 API 的模型标识。</div></div>
-                <input class="s-input" v-model="p.model" placeholder="deepseek-chat" />
+                <input class="field" aria-label="模型 ID" v-model="p.model" placeholder="deepseek-chat" />
               </div>
               <div class="s-row">
                 <div class="s-info"><div class="s-title">Base URL</div><div class="s-sub">OpenAI 兼容端点地址。</div></div>
-                <input class="s-input" v-model="p.base_url" placeholder="https://api.deepseek.com/v1" />
+                <input class="field" aria-label="Base URL" v-model="p.base_url" placeholder="https://api.deepseek.com/v1" />
               </div>
               <div class="s-row">
                 <div class="s-info"><div class="s-title">API 密钥</div><div class="s-sub">{{ p.key_set ? "已保存，留空沿用。" : "保存在 NAS 本地。" }}</div></div>
-                <input class="s-input" v-model="p.api_key" type="password" :placeholder="p.key_set ? '(已存储)' : 'sk-…'" />
+                <input class="field" aria-label="API 密钥" v-model="p.api_key" type="password" :placeholder="p.key_set ? '(已存储)' : 'sk-…'" />
               </div>
               <div class="s-row">
                 <div class="s-info"><div class="s-title">接口协议</div><div class="s-sub">端点使用的 API 类型。</div></div>
                 <p-select
-                  :model-value="p.api"
+                  :model-value="p.api" aria-label="接口协议"
                   :options="[
                     { value: 'openai-completions', label: 'openai-completions' },
                     { value: 'openai-responses', label: 'openai-responses' },
@@ -521,7 +478,7 @@ onMounted(async () => {
               <div class="s-row">
                 <div class="s-info"><div class="s-title">上下文窗口</div><div class="s-sub">令牌数，留空用默认 128000。</div></div>
                 <div class="s-input-unit">
-                  <input class="s-input num" v-model.number="p.context" type="number" min="1024" placeholder="128000" />
+                  <input class="field num" aria-label="上下文窗口" :value="p.context || ''" type="number" min="1024" placeholder="128000" @input="p.context = Number(($event.target as HTMLInputElement).value)" />
                   <span class="unit">tok</span>
                 </div>
               </div>
@@ -530,12 +487,12 @@ onMounted(async () => {
 
           <!-- one-click presets -->
           <div class="s-card add-card">
-            <div class="s-row" style="border-top:none">
+            <div class="s-row">
               <div class="s-info">
                 <div class="s-title">添加模型</div>
                 <div class="s-sub">选择服务商一键填入地址与模型，只需补充 API 密钥。</div>
               </div>
-              <button class="ghost" @click="showPresets = !showPresets">{{ showPresets ? "收起" : "＋ 添加" }}</button>
+              <button class="ghost outline" :aria-expanded="showPresets" @click="showPresets = !showPresets"><UiIcon v-if="!showPresets" name="plus" />{{ showPresets ? "收起" : "添加模型" }}</button>
             </div>
             <div v-if="showPresets" class="preset-grid">
               <button v-for="x in PRESETS" :key="x.key" class="preset-item" @click="addFromPreset(x.key)">
@@ -558,20 +515,20 @@ onMounted(async () => {
                 <div class="s-title">启用 TOS 工具</div>
                 <div class="s-sub">开启后 agent 可查询已装应用与存储卷（只读）。</div>
               </div>
-              <p-toggle v-model="tos.enabled" />
+              <p-toggle v-model="tos.enabled" aria-label="启用 TOS 工具" />
             </div>
             <template v-if="tos.enabled">
               <div class="s-row">
                 <div class="s-info"><div class="s-title">TOS 用户名</div><div class="s-sub">用于登录本机 TOS 接口。</div></div>
-                <input class="s-input" v-model="tos.username" placeholder="admin" />
+                <input class="field" aria-label="TOS 用户名" v-model="tos.username" placeholder="admin" />
               </div>
               <div class="s-row">
                 <div class="s-info"><div class="s-title">TOS 密码</div><div class="s-sub">{{ tos.password_set ? "已保存，留空沿用。" : "保存在 NAS 本地。" }}</div></div>
-                <input class="s-input" v-model="tos.password" type="password" :placeholder="tos.password_set ? '(已存储)' : '…'" />
+                <input class="field" aria-label="TOS 密码" v-model="tos.password" type="password" :placeholder="tos.password_set ? '(已存储)' : '…'" />
               </div>
               <div class="s-row">
                 <div class="s-info"><div class="s-title">TOS 地址</div><div class="s-sub">通常保持默认本机地址。</div></div>
-                <input class="s-input" v-model="tos.base_url" placeholder="http://127.0.0.1:8181" />
+                <input class="field" aria-label="TOS 地址" v-model="tos.base_url" placeholder="http://127.0.0.1:8181" />
               </div>
             </template>
           </div>
@@ -587,25 +544,26 @@ onMounted(async () => {
             <div class="s-row">
               <div class="s-info">
                 <div class="s-title">策略级别</div>
-                <div class="s-sub">自动：工具直接执行，不打断对话（推荐）；确认：写入和未知工具先询问；只读：仅允许读取。</div>
+                <div class="s-sub">自动：读取直接执行，写入和删除先确认。确认：写入和未知工具先询问。只读：仅允许读取。</div>
               </div>
               <p-select
                 :model-value="policyForm.preset"
+                aria-label="策略级别"
                 :options="[
-                  { value: 'full', label: '⚡ 自动（推荐）' },
-                  { value: 'balanced', label: '🤔 确认模式' },
-                  { value: 'read-only', label: '🔒 只读' },
+                  { value: 'full', label: '自动' },
+                  { value: 'balanced', label: '确认模式' },
+                  { value: 'read-only', label: '只读' },
                 ]"
                 @update:model-value="policyForm.preset = $event"
               />
             </div>
             <div class="s-row">
               <div class="s-info"><div class="s-title">允许清单</div><div class="s-sub">逗号分隔的工具名，始终放行。</div></div>
-              <input class="s-input" v-model="policyForm.allow" placeholder="pagent_host_info" />
+              <input class="field" aria-label="允许清单" v-model="policyForm.allow" placeholder="pagent_host_info" />
             </div>
             <div class="s-row">
               <div class="s-info"><div class="s-title">拒绝清单</div><div class="s-sub">逗号分隔的工具名，始终拒绝（优先级最高）。</div></div>
-              <input class="s-input" v-model="policyForm.deny" placeholder="bash" />
+              <input class="field" aria-label="拒绝清单" v-model="policyForm.deny" placeholder="bash" />
             </div>
           </div>
         </section>
@@ -632,22 +590,22 @@ onMounted(async () => {
             </div>
             <div class="s-row">
               <div class="s-info"><div class="s-title">API 地址</div><div class="s-sub">OpenAI 兼容 embeddings 端点的基础地址。</div></div>
-              <input class="s-input" v-model="embed.base_url" placeholder="https://api.siliconflow.cn/v1" />
+              <input class="field" aria-label="API 地址" v-model="embed.base_url" placeholder="https://api.siliconflow.cn/v1" />
             </div>
             <div class="s-row">
               <div class="s-info">
                 <div class="s-title">API Key</div>
                 <div class="s-sub">{{ embedKeySet ? "已保存密钥，留空沿用。" : "本地 Ollama 可留空。" }}</div>
               </div>
-              <input class="s-input" v-model="embed.api_key" type="password" placeholder="留空沿用已存值" />
+              <input class="field" aria-label="API Key" v-model="embed.api_key" type="password" placeholder="留空沿用已存值" />
             </div>
             <div class="s-row">
               <div class="s-info"><div class="s-title">模型</div><div class="s-sub">如 BAAI/bge-m3、embedding-3、nomic-embed-text。</div></div>
-              <input class="s-input" v-model="embed.model" placeholder="BAAI/bge-m3" />
+              <input class="field" aria-label="嵌入模型" v-model="embed.model" placeholder="BAAI/bge-m3" />
             </div>
             <div class="s-actions">
-              <span v-if="embedFlash" class="flash">{{ embedFlash }}</span>
-              <span v-if="embedError" class="err">{{ embedError }}</span>
+              <span v-if="embedFlash" class="flash" role="status">{{ embedFlash }}</span>
+              <span v-if="embedError" class="err" role="alert">{{ embedError }}</span>
               <button class="primary" :disabled="embedSaving" @click="saveEmbed">
                 {{ embedSaving ? "保存中…" : "保存并重建索引" }}
               </button>
@@ -666,14 +624,15 @@ onMounted(async () => {
                   {{ searchStatus ? (searchStatus.chunks + " 个文本块 / " + searchStatus.files + " 个文件") : "—" }}
                 </div>
               </div>
-              <span class="s-badge" :data-on="searchStatus?.running">{{ searchStatus?.running ? "索引中…" : "空闲" }}</span>
+              <span class="status-tag" :data-on="searchStatus?.running">{{ !searchStatus ? "状态未知" : searchStatus.running ? "索引中…" : "空闲" }}</span>
             </div>
             <div class="s-row" v-if="searchStatus?.last_error">
               <div class="s-info"><div class="s-title">上次错误</div><div class="s-sub">{{ searchStatus.last_error }}</div></div>
             </div>
             <div class="s-actions">
-              <button class="ghost" :disabled="reindexing || !searchStatus?.running && !searchStatus" @click="reindex">
-                {{ reindexing ? "已触发…" : "手动重建索引" }}
+              <button class="ghost outline" @click="refreshSearchStatus"><UiIcon name="refresh" />刷新状态</button>
+              <button class="ghost outline" :disabled="reindexing || !searchStatus || searchStatus.running" @click="reindex">
+                {{ reindexing ? "请求中…" : "手动重建索引" }}
               </button>
             </div>
           </div>
@@ -702,133 +661,69 @@ onMounted(async () => {
         </section>
       </template>
 
-      <div class="save-row" v-if="active !== 'general' && active !== 'about'">
-        <button class="primary" :disabled="saving" @click="save">
+      </fieldset>
+      <div class="save-row" v-if="canSave">
+        <p v-if="savedFlash || error" class="notice" :data-error="!!error" :role="error ? 'alert' : 'status'">{{ error || savedFlash }}</p>
+        <button class="primary" :disabled="saving || !sectionReady" @click="save">
           {{ saving ? "保存中…" : "保存设置" }}
         </button>
+      </div>
       </div>
     </div>
   </div>
 </template>
 
 <style scoped>
-.settings-page { flex: 1; display: flex; min-height: 0; }
-.set-nav {
-  width: 13rem; flex-shrink: 0;
-  border-right: 1px solid var(--border);
-  padding: 1rem .6rem;
-  display: flex; flex-direction: column; gap: .8rem;
-  overflow-y: auto;
-}
+.settings-page { flex: 1; display: grid; grid-template-columns: 13rem minmax(0, 1fr); min-height: 0; }
+.set-nav { min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: .85rem; border-right: 1px solid var(--border); background: var(--bg); padding: 1rem .75rem; }
 .search-wrap { position: relative; }
-.search-icon { position: absolute; left: .5rem; top: 50%; transform: translateY(-50%); font-size: .75rem; opacity: .6; }
-.search {
-  width: 100%; border: 1px solid var(--border); border-radius: .6rem;
-  background: var(--bg-side); color: inherit; font: inherit;
-  padding: .4rem .6rem .4rem 1.6rem; font-size: .85rem;
-}
-.search:focus { outline: none; border-color: var(--accent); }
-.nav-group { display: flex; flex-direction: column; gap: .05rem; }
-.nav-group-label { font-size: .72rem; color: var(--text-dim); padding: .3rem .5rem; }
-.nav-item {
-  display: flex; align-items: center; gap: .5rem;
-  text-align: left; padding: .45rem .6rem;
-  border-radius: .5rem; font-size: .9rem;
-}
+.search-icon { position: absolute; left: .6rem; top: 50%; transform: translateY(-50%); color: var(--text-dim); pointer-events: none; }
+.search-wrap .field { width: 100%; padding-left: 2rem; }
+.nav-group { display: grid; gap: .12rem; }
+.nav-group-label { font-size: .75rem; font-weight: 600; color: var(--text-dim); padding: .3rem .55rem; }
+.nav-item { display: flex; align-items: center; gap: .5rem; width: 100%; padding: .5rem .55rem; min-height: 2.4rem; border-radius: .45rem; text-align: left; white-space: nowrap; }
 .nav-item:hover { background: var(--bg-hover); }
-.nav-item[data-active="true"] { background: var(--bg-hover); font-weight: 600; }
-.nav-icon { width: 1.2rem; text-align: center; }
-.nav-ext { margin-left: auto; color: var(--text-dim); font-size: .75rem; }
-.set-panel {
-  flex: 1; overflow-y: auto;
-  padding: 1.4rem 2rem 3rem;
-  display: flex; flex-direction: column; gap: 1.4rem;
-  min-width: 0;
-}
-.s-section h2 { margin: 0 0 .2rem; font-size: 1.05rem; }
-.s-desc { margin: 0 0 .7rem; font-size: .84rem; color: var(--text-dim); }
-.s-card {
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: .9rem;
-  padding: 0 .2rem;
-  margin-bottom: .7rem;
-}
+.nav-item[aria-current] { background: var(--accent-soft); color: var(--accent); font-weight: 650; }
+.nav-ext { margin-left: auto; color: var(--text-dim); }
+.set-content { max-width: 60rem; }
+.set-fields { margin: 0; border: 0; min-inline-size: 0; padding: 0; }
+.set-content > .notice { margin-bottom: .75rem; }
+.s-section + .s-section { margin-top: 1.4rem; }
+.s-section h2 { margin: 0; font-size: 1.32rem; line-height: 1.3; }
+.s-desc { margin: .4rem 0 1rem; color: var(--text-dim); max-width: 60ch; }
+.s-card { background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius); margin-bottom: .75rem; }
 .s-card[data-active="true"] { border-color: var(--accent); }
-.s-row {
-  display: flex; align-items: center; justify-content: space-between;
-  gap: 1rem; padding: .75rem .9rem;
-}
-.s-row + .s-row { border-top: 1px solid var(--border); }
+.s-row { display: flex; align-items: center; justify-content: space-between; gap: .65rem 1rem; padding: .8rem 1rem; }
+.s-row + .s-row, .preset-grid + .s-row { border-top: 1px solid var(--border); }
 .s-info { min-width: 0; }
-.s-title { font-weight: 600; font-size: .92rem; }
-.s-sub { font-size: .78rem; color: var(--text-dim); margin-top: .1rem; }
-.s-select, .s-input {
-  border: 1px solid var(--border); border-radius: .5rem;
-  background: var(--bg-side); color: inherit; font: inherit;
-  padding: .4rem .6rem; width: 15rem; max-width: 45vw;
-}
-.s-input.num { width: 5.5rem; text-align: right; }
-.s-input-unit { display: flex; align-items: center; gap: .35rem; }
-.unit { font-size: .8rem; color: var(--text-dim); }
-.s-value { font-size: .92rem; color: var(--text-dim); }
-.radio { display: flex; align-items: center; gap: .35rem; font-size: .85rem; }
-.add-btn { border: 1px dashed var(--border); border-radius: .7rem; padding: .55rem; width: 100%; }
-.danger-text { color: var(--danger); }
-.save-row {
-  position: sticky; bottom: 0;
-  display: flex; justify-content: flex-end; align-items: center; gap: .8rem;
-  padding: .7rem .2rem;
-  background: linear-gradient(to top, var(--bg) 75%, transparent);
-}
-.saved { color: var(--accent); font-size: .85rem; }
-.primary { background: var(--accent); color: #fff; border-radius: .5rem; padding: .45rem 1.2rem; }
-.primary:disabled { opacity: .5; }
-.saved { color: var(--accent); font-size: .85rem; }
-.err { color: var(--danger); font-size: .85rem; }
-@media (max-width: 48rem) {
-  .set-nav { width: 9rem; }
-  .s-select, .s-input { width: 9rem; }
-}
-    .prov-line {
-      display: flex; align-items: center; gap: .7rem;
-      padding: .6rem .9rem;
-    }
-    .prov-line + .prov-line { border-top: 1px solid var(--border); }
-    .prov-line[data-active="true"] { background: color-mix(in srgb, var(--accent) 6%, transparent); }
-    .prov-logo {
-      flex-shrink: 0;
-      width: 1.7rem; height: 1.7rem; border-radius: 50%;
-      color: #fff; font-size: .62rem; font-weight: 700;
-      display: grid; place-items: center;
-    }
-    .prov-name { font-weight: 600; font-size: .92rem; display: flex; align-items: center; gap: .45rem; min-width: 0; }
-    .def-badge { font-size: .66rem; color: var(--accent); border: 1px solid var(--accent); border-radius: 999px; padding: 0 .45rem; font-weight: 400; }
-    .s-badge { font-size: .75rem; color: var(--muted); border: 1px solid var(--border, #d0d0d0); border-radius: 999px; padding: .1rem .6rem; }
-    .s-badge[data-on="true"] { color: var(--accent); border-color: var(--accent); }
-    .nokey { font-size: .66rem; color: var(--warn); border: 1px solid var(--warn); border-radius: 999px; padding: 0 .45rem; font-weight: 400; }
-    .prov-model { flex: 1; font-size: .8rem; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; }
-    .prov-ops { display: flex; gap: .3rem; }
-    .empty-line { padding: .8rem .9rem; font-size: .85rem; color: var(--text-dim); margin: 0; }
-    .edit-card { margin: -.3rem .6rem .6rem; }
-    .add-card .s-row { border-top: none; }
-    .preset-grid {
-      display: grid; grid-template-columns: repeat(auto-fill, minmax(9.5rem, 1fr));
-      gap: .5rem; padding: .6rem .9rem .9rem;
-    }
-    .preset-item {
-      display: flex; align-items: center; gap: .5rem;
-      border: 1px solid var(--border); border-radius: .6rem;
-      padding: .5rem .6rem; font-size: .86rem;
-      background: var(--bg-side); color: inherit;
-    }
-    .preset-item:hover { border-color: var(--accent); }
-    .preset-logo {
-      flex-shrink: 0;
-      width: 1.5rem; height: 1.5rem; border-radius: 50%;
-      color: #fff; font-size: .6rem; font-weight: 700;
-      display: grid; place-items: center;
-    }
-    .preset-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-
+.s-title { font-weight: 650; }
+.s-sub { color: var(--text-dim); font-size: .84rem; overflow-wrap: anywhere; }
+.s-row > .field { width: min(17rem, 48%); flex: none; }
+.s-input-unit { display: flex; align-items: center; gap: .5rem; }
+.field.num { width: 5.5rem; }
+.unit, .s-value { font-size: .86rem; color: var(--text-dim); overflow-wrap: anywhere; }
+.s-value.link { color: var(--accent); }
+.save-row, .s-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: .55rem; }
+.save-row { position: sticky; bottom: 0; padding-block: .7rem; background: var(--canvas); border-top: 1px solid var(--border); }
+.save-row > .notice { flex: 1 1 15rem; }
+.s-actions { padding: .75rem 1rem; border-top: 1px solid var(--border); }
+.s-actions > span { flex: 1 1 12rem; overflow-wrap: anywhere; }
+.err { color: var(--danger); }
+.flash { color: var(--accent); }
+.prov-line { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; padding: .7rem 1rem; }
+.prov-line + .prov-line { border-top: 1px solid var(--border); }
+.prov-logo, .preset-logo { display: grid; place-items: center; flex: none; width: 2.1rem; height: 2.1rem; border-radius: .5rem; color: #fff; font-weight: 700; font-size: .72rem; }
+.prov-name { flex: 1 1 8rem; display: flex; align-items: center; flex-wrap: wrap; gap: .35rem; min-width: 0; font-weight: 650; overflow-wrap: anywhere; }
+.prov-model { flex-basis: 100%; color: var(--text-dim); font: .8rem/1.45 var(--mono); }
+.prov-ops { display: flex; flex-wrap: wrap; gap: .1rem; margin-left: auto; }
+.empty-line { margin: 0; padding: 1rem; color: var(--text-dim); }
+.edit-card { background: var(--bg); }
+.preset-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 9.5rem), 1fr)); gap: .5rem; padding: .75rem 1rem; }
+.preset-item, .preset-card { border: 1px solid var(--border); border-radius: .55rem; padding: .55rem; text-align: left; background: var(--canvas); font-size: .85rem; min-width: 0; overflow-wrap: anywhere; }
+.preset-item { display: flex; align-items: center; gap: .5rem; }
+.preset-card { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .2rem .55rem; align-items: center; }
+.preset-card .preset-logo { grid-row: span 2; }
+.preset-name { font-weight: 650; }
+.preset-model { color: var(--text-dim); font-size: .75rem; }
+.preset-item:hover, .preset-card:hover { border-color: var(--accent); background: var(--accent-soft); }
 </style>

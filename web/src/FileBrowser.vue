@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, nextTick, ref, watch } from "vue";
 
+import { jsonRequest, request } from "./api";
 import { t } from "./i18n";
+import UiIcon from "./UiIcon.vue";
 
 interface Entry {
   name: string;
@@ -10,71 +12,40 @@ interface Entry {
   mtime: number;
 }
 
-const props = defineProps<{ workdir: string }>();
-
-const path = ref(props.workdir);
-const entries = ref<Entry[]>([]);
-const loading = ref(false);
-const error = ref("");
-const preview = ref<{ name: string; path: string; content: string; writable: boolean; saving: boolean } | null>(null);
-const previewError = ref("");
-const creating = ref(false);
-const newName = ref("");
-const uploading = ref(false);
-const uploadTarget = ref("");
-const fileInput = ref<HTMLInputElement | null>(null);
-
 interface SearchHit {
   path: string;
   score: number;
   text: string;
-  mtime: number;
 }
 
+interface Preview {
+  name: string;
+  path: string;
+  content: string;
+  writable: boolean;
+  loading: boolean;
+  saving: boolean;
+  error: string;
+  saved: boolean;
+}
+
+const props = defineProps<{ workdir: string | null }>();
+const emit = defineEmits<{ retryWorkspace: [] }>();
+const listPath = ref("");
+const entries = ref<Entry[]>([]);
+const loading = ref(true);
+const error = ref("");
+const preview = ref<Preview | null>(null);
+const creating = ref(false);
+const newName = ref("");
+const newNameEl = ref<HTMLInputElement | null>(null);
+const fileInput = ref<HTMLInputElement | null>(null);
+const mutation = ref<"" | "upload" | "create" | "remove">("");
 const searchQ = ref("");
 const searching = ref(false);
 const searchHits = ref<SearchHit[] | null>(null);
 const searchError = ref("");
-
-async function runSearch() {
-  const q = searchQ.value.trim();
-  if (!q) { searchHits.value = null; return; }
-  searching.value = true;
-  searchError.value = "";
-  try {
-    const resp = await fetch("/api/search?q=" + encodeURIComponent(q) + "&limit=20");
-    const body = await resp.json().catch(() => ({}));
-    if (!resp.ok) {
-      searchError.value = body.error ?? ("HTTP " + resp.status);
-      searchHits.value = null;
-    } else {
-      searchHits.value = body;
-    }
-  } catch (e) {
-    searchError.value = String(e);
-  } finally {
-    searching.value = false;
-  }
-}
-
-function openHit(h: SearchHit) {
-  const name = h.path.split("/").pop() ?? h.path;
-  preview.value = { name, path: h.path, content: "", writable: false, saving: false };
-  previewError.value = "";
-  fetch("/api/fs/read?path=" + encodeURIComponent(h.path))
-    .then(async (resp) => {
-      const body = await resp.json().catch(() => ({}));
-      if (!resp.ok) { previewError.value = body.error ?? ("HTTP " + resp.status); return; }
-      if (preview.value && preview.value.path === h.path) preview.value.content = body.content ?? "";
-    });
-}
-
-function onUploadChange(e: Event) {
-  const input = e.target as HTMLInputElement;
-  const f = input.files?.[0];
-  input.value = "";
-  if (f) uploadFile(f);
-}
+let listingRequest = 0;
 
 const TEXT_EXT = new Set([
   "txt", "md", "csv", "json", "log", "py", "go", "js", "ts", "yaml", "yml",
@@ -82,321 +53,318 @@ const TEXT_EXT = new Set([
 ]);
 
 const crumbs = computed(() => {
-  const parts = path.value.split("/").filter(Boolean);
-  const out: { name: string; path: string }[] = [{ name: t("navFiles").includes("文件") ? "🖥️ NAS" : "🖥️ NAS", path: "/" }];
-  let acc = "";
-  for (const p of parts) {
-    acc += "/" + p;
-    out.push({ name: p, path: acc });
+  const path = listPath.value.replaceAll("\\", "/");
+  const parts = path.split("/").filter(Boolean);
+  const drive = /^[A-Za-z]:/.test(path);
+  let current = drive ? parts.shift() + "/" : "/";
+  const result = [{ name: drive ? current : "NAS", path: current }];
+  for (const part of parts) {
+    current = join(current, part);
+    result.push({ name: part, path: current });
   }
-  return out;
+  return result;
 });
 
-function fmtSize(n: number): string {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 ** 2) return `${(n / 1024).toFixed(1)} KB`;
-  if (n < 1024 ** 3) return `${(n / 1024 ** 2).toFixed(1)} MB`;
-  return `${(n / 1024 ** 3).toFixed(1)} GB`;
+function join(dir: string, name: string) {
+  return dir.replace(/[\\/]$/, "") + "/" + name;
 }
 
-function fmtTime(ms: number): string {
-  if (!ms) return "—";
-  return new Date(ms).toLocaleString();
+function isText(name: string) {
+  return TEXT_EXT.has(name.split(".").pop()?.toLowerCase() ?? "");
 }
 
-function isText(name: string): boolean {
-  const ext = name.split(".").pop()?.toLowerCase() ?? "";
-  return TEXT_EXT.has(ext);
+function inWorkspace(path: string) {
+  const dir = props.workdir?.replaceAll("\\", "/").replace(/\/$/, "");
+  const normalized = path.replaceAll("\\", "/");
+  return Boolean(props.workdir) && (normalized === dir || normalized.startsWith(dir + "/"));
 }
 
-function join(dir: string, name: string): string {
-  return dir.replace(/\/$/, "") + "/" + name;
+function fmtSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+  return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
 }
 
-async function load() {
+function fmtTime(ms: number) {
+  return ms ? new Date(ms).toLocaleString() : "—";
+}
+
+async function load(target = listPath.value, clearPreview = false) {
+  const id = ++listingRequest;
   loading.value = true;
   error.value = "";
   try {
-    const resp = await fetch("/api/fs/list", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path: path.value }),
-    });
-    if (!resp.ok) {
-      const j = await resp.json().catch(() => ({}));
-      error.value = j.error ?? `HTTP ${resp.status}`;
-      entries.value = [];
-      return;
+    const response = await jsonRequest("/api/fs/list", "POST", { path: target });
+    const nextEntries = await response.json();
+    if (id !== listingRequest) return;
+    listPath.value = target;
+    entries.value = nextEntries ?? [];
+    if (clearPreview) {
+      preview.value = null;
+      searchHits.value = null;
+      searchError.value = "";
+      creating.value = false;
     }
-    entries.value = await resp.json();
   } catch (e) {
-    error.value = String(e);
+    if (id === listingRequest) error.value = (e as Error).message;
   } finally {
-    loading.value = false;
+    if (id === listingRequest) loading.value = false;
   }
 }
 
-function enter(e: Entry) {
-  if (e.is_dir) {
-    preview.value = null;
-    path.value = join(path.value, e.name);
-    load();
-  } else {
-    openPreview(e);
+watch(() => props.workdir, (dir) => {
+  if (dir && !listPath.value) void load(dir, true);
+  else loading.value = dir === null;
+}, { immediate: true });
+
+async function runSearch() {
+  const query = searchQ.value.trim();
+  if (!query || searching.value) return;
+  searching.value = true;
+  searchError.value = "";
+  preview.value = null;
+  searchHits.value = null;
+  try {
+    const response = await request("/api/search?q=" + encodeURIComponent(query) + "&limit=20");
+    searchHits.value = (await response.json()) ?? [];
+  } catch (e) {
+    searchError.value = (e as Error).message;
+  } finally {
+    searching.value = false;
   }
 }
 
-async function openPreview(e: Entry) {
-  const p = join(path.value, e.name);
-  previewError.value = "";
-  if (!isText(e.name)) {
-    preview.value = { name: e.name, path: p, content: "", writable: false, saving: false };
-    previewError.value = "该类型不支持文本预览，可直接下载。";
-    return;
+function enter(entry: Entry) {
+  const path = join(listPath.value, entry.name);
+  if (entry.is_dir) void load(path, true);
+  else void openPreview(entry.name, path);
+}
+
+async function openPreview(name: string, path: string, fromSearch = false) {
+  const text = fromSearch || isText(name);
+  preview.value = { name, path, content: "", writable: false, loading: text, saving: false, error: "", saved: false };
+  const item = preview.value;
+  if (!text) return;
+  try {
+    const response = await request("/api/fs/read?path=" + encodeURIComponent(path));
+    item.content = (await response.json()).content ?? "";
+    item.writable = !fromSearch && inWorkspace(path);
+  } catch (e) {
+    item.error = (e as Error).message;
+  } finally {
+    item.loading = false;
   }
-  const resp = await fetch("/api/fs/read?path=" + encodeURIComponent(p));
-  const body = await resp.json().catch(() => ({}));
-  if (!resp.ok) {
-    preview.value = { name: e.name, path: p, content: "", writable: false, saving: false };
-    previewError.value = body.error ?? `HTTP ${resp.status}`;
-    return;
-  }
-  preview.value = {
-    name: e.name,
-    path: p,
-    content: body.content ?? "",
-    writable: p.startsWith(props.workdir),
-    saving: false,
-  };
 }
 
 async function savePreview() {
-  if (!preview.value) return;
-  preview.value.saving = true;
-  const resp = await fetch("/api/fs/write", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ path: preview.value.path, content: preview.value.content, overwrite: true }),
-  });
-  if (!resp.ok) {
-    const j = await resp.json().catch(() => ({}));
-    previewError.value = j.error ?? `HTTP ${resp.status}`;
-  } else {
-    previewError.value = "";
+  const item = preview.value;
+  if (!item?.writable || item.saving) return;
+  item.saving = true;
+  item.saved = false;
+  item.error = "";
+  try {
+    await jsonRequest("/api/fs/write", "POST", { path: item.path, content: item.content, overwrite: true });
+    item.saved = true;
+    await load();
+  } catch (e) {
+    item.error = (e as Error).message;
+  } finally {
+    item.saving = false;
   }
-  preview.value.saving = false;
-  load();
 }
 
-function download(e: Entry) {
-  const p = join(path.value, e.name);
-  window.open("/api/fs/download?path=" + encodeURIComponent(p), "_blank");
+function downloadUrl(path: string) {
+  return "/api/fs/download?path=" + encodeURIComponent(path);
 }
 
-async function removeEntry(e: Entry) {
-  if (!confirm(`删除 ${e.name}？`)) return;
-  const p = join(path.value, e.name);
-  const resp = await fetch("/api/fs/remove", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ path: p }),
-  });
-  if (!resp.ok) {
-    const j = await resp.json().catch(() => ({}));
-    error.value = j.error ?? `HTTP ${resp.status}`;
-    return;
+async function updateDirectory(kind: Exclude<typeof mutation.value, "">, action: () => Promise<unknown>) {
+  if (mutation.value) return false;
+  mutation.value = kind;
+  error.value = "";
+  try {
+    await action();
+    await load();
+    return true;
+  } catch (e) {
+    error.value = (e as Error).message;
+    return false;
+  } finally {
+    mutation.value = "";
   }
-  load();
 }
 
-function startCreate() {
+function removeEntry(entry: Entry) {
+  if (!confirm(`删除 ${entry.name}？`)) return;
+  const path = join(listPath.value, entry.name);
+  void updateDirectory("remove", () => jsonRequest("/api/fs/remove", "POST", { path }));
+}
+
+async function startCreate() {
   newName.value = "";
   creating.value = true;
+  await nextTick();
+  newNameEl.value?.focus();
 }
 
 async function createFile() {
   const name = newName.value.trim();
   if (!name) return;
-  creating.value = false;
-  const p = join(path.value, name);
-  const resp = await fetch("/api/fs/write", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ path: p, content: "", overwrite: false }),
-  });
-  if (!resp.ok) {
-    const j = await resp.json().catch(() => ({}));
-    error.value = j.error ?? `HTTP ${resp.status}`;
+  if (name === "." || name === ".." || /[\\/]/.test(name)) {
+    error.value = "请输入单个文件名，文件名中不能包含路径分隔符。";
     return;
   }
-  await load();
-  openPreview({ name, is_dir: false, size: 0, mtime: Date.now() });
-}
-
-async function uploadFile(f: File) {
-  uploading.value = true;
-  error.value = "";
-  const form = new FormData();
-  form.append("path", join(path.value, f.name));
-  form.append("file", f);
-  const resp = await fetch("/api/fs/upload", { method: "POST", body: form });
-  if (!resp.ok) {
-    const j = await resp.json().catch(() => ({}));
-    error.value = j.error ?? `HTTP ${resp.status}`;
-  } else {
-    load();
+  const path = join(listPath.value, name);
+  const ok = await updateDirectory("create", () => jsonRequest("/api/fs/write", "POST", { path, content: "", overwrite: false }));
+  if (ok) {
+    creating.value = false;
+    void openPreview(name, path);
   }
-  uploading.value = false;
 }
 
-onMounted(load);
+function onUploadChange(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = "";
+  if (!file) return;
+  const form = new FormData();
+  form.append("path", join(listPath.value, file.name));
+  form.append("file", file);
+  void updateDirectory("upload", () => request("/api/fs/upload", { method: "POST", body: form }));
+}
 </script>
 
 <template>
-  <div class="fb">
-    <div class="fb-toolbar">
-      <nav class="crumbs">
-        <template v-for="(c, i) in crumbs" :key="c.path">
-          <span v-if="i > 0" class="crumb-sep">/</span>
-          <button class="crumb" :data-last="i === crumbs.length - 1" @click="path = c.path; load()">{{ c.name }}</button>
-        </template>
-      </nav>
-      <div class="fb-actions">
-        <button class="ghost" @click="startCreate">{{ t("newFile") }}</button>
-        <label class="ghost upload-btn">
-          {{ uploading ? t("uploading") : t("upload") }}
-          <input ref="fileInput" type="file" hidden @change="onUploadChange" />
-        </label>
-        <button class="ghost" @click="load">⟳</button>
-      </div>
-    </div>
+  <div class="page-scroll">
+    <div class="page-content file-page">
+      <section class="search-panel surface" aria-labelledby="search-label">
+        <h2 id="search-label" class="section-title">{{ t("semanticSearch") }}</h2>
+        <form class="fb-search" @submit.prevent="runSearch">
+          <div class="search-field">
+            <UiIcon name="search" />
+            <input v-model="searchQ" class="field" :aria-label="t('semanticSearch')" :placeholder="t('searchPlaceholder')" />
+          </div>
+          <button class="primary" :disabled="searching || !searchQ.trim()">{{ searching ? t("searching") : t("searchBtn") }}</button>
+        </form>
+      </section>
+      <p v-if="searchError" class="notice" data-error="true" role="alert">{{ searchError }}</p>
+      <p v-if="error" class="notice" data-error="true" role="alert">{{ error }}</p>
 
-    <div class="fb-search">
-      <input
-        v-model="searchQ" class="s-input" :placeholder="t('searchPlaceholder')"
-        @keydown.enter="runSearch"
-      />
-      <button class="primary" :disabled="searching || !searchQ.trim()" @click="runSearch">
-        {{ searching ? t("searching") : t("searchBtn") }}
-      </button>
-      <button v-if="searchHits" class="ghost" @click="searchHits = null">{{ t("clear") }}</button>
-    </div>
-    <p v-if="searchError" class="fb-error">{{ searchError }}</p>
-
-    <div v-if="searchHits" class="fb-list">
-      <p v-if="!searchHits.length" class="fb-error">{{ t("noMatch") }}</p>
-      <div v-for="h in searchHits" :key="h.path + h.score" class="fb-row search-hit" @click="openHit(h)">
-        <div class="hit-main">
-          <div class="hit-path">{{ h.path }}</div>
-          <div class="hit-snip">{{ h.text.slice(0, 160).replace(/\s+/g, " ") }}</div>
+      <section v-if="preview" class="surface preview" :aria-label="preview.name">
+        <div class="file-toolbar">
+          <button class="ghost" @click="preview = null">← 返回</button>
+          <h2 class="preview-name" :title="preview.path">{{ preview.name }}</h2>
+          <a class="ghost" :href="downloadUrl(preview.path)" :aria-label="'下载 ' + preview.name" title="下载"><UiIcon name="download" /></a>
+          <button v-if="preview.writable" class="primary" :disabled="preview.saving" @click="savePreview">{{ preview.saving ? "保存中…" : "保存" }}</button>
         </div>
-        <span class="hit-score">{{ (h.score * 100).toFixed(0) }}%</span>
-      </div>
-    </div>
+        <p v-if="preview.error" class="notice" data-error="true" role="alert">{{ preview.error }}</p>
+        <p v-else-if="preview.loading" class="empty-state" role="status">正在读取文件…</p>
+        <textarea v-else-if="isText(preview.name) || searchHits" v-model="preview.content" class="field preview-text" :readonly="!preview.writable || preview.saving" :aria-label="preview.name" spellcheck="false" @input="preview.saved = false"></textarea>
+        <p v-else class="empty-state">此格式仅支持下载。</p>
+        <p v-if="preview.saved" class="notice" role="status">已保存</p>
+      </section>
 
-    <div v-if="creating" class="create-row">
-      <input v-model="newName" class="s-input" placeholder="新文件名，如 notes.md" @keydown.enter="createFile" />
-      <button class="primary" @click="createFile">创建</button>
-      <button class="ghost" @click="creating = false">取消</button>
-    </div>
-
-    <p v-if="error" class="fb-error">{{ error }}</p>
-
-    <div class="fb-list" v-if="!preview && !searchHits">
-      <div class="fb-head">
-        <span>{{ t("colName") }}</span><span>{{ t("colSize") }}</span><span>{{ t("colMtime") }}</span><span></span>
-      </div>
-      <div v-for="e in entries" :key="e.name" class="fb-row" @dblclick="enter(e)">
-        <button class="fb-name" @click="enter(e)">
-          <span class="fb-icon">{{ e.is_dir ? "📁" : isText(e.name) ? "📄" : "🗜️" }}</span>
-          {{ e.name }}
+      <section v-else-if="searchHits" class="surface file-list" aria-labelledby="results-label">
+        <div class="file-toolbar">
+          <h2 id="results-label" class="section-title">{{ t("searchResults") }} <span class="status-tag">{{ searchHits.length }}</span></h2>
+          <button class="ghost" @click="searchHits = null">{{ t("clear") }}</button>
+        </div>
+        <p v-if="!searchHits.length" class="empty-state"><UiIcon name="search" />{{ t("noMatch") }}</p>
+        <button v-for="(hit, index) in searchHits" :key="index" class="hit" @click="openPreview(hit.path.split(/[\\/]/).pop() || hit.path, hit.path, true)">
+          <UiIcon name="file" />
+          <span class="hit-main"><strong>{{ hit.path }}</strong><span>{{ hit.text }}</span></span>
+          <span class="status-tag" :title="t('relevance')">{{ (hit.score * 100).toFixed(0) }}%</span>
         </button>
-        <span class="fb-size">{{ e.is_dir ? "—" : fmtSize(e.size) }}</span>
-        <span class="fb-time">{{ fmtTime(e.mtime) }}</span>
-        <span class="fb-ops">
-          <button v-if="!e.is_dir" class="ghost" @click.stop="download(e)">下载</button>
-          <button class="ghost danger-text" @click.stop="removeEntry(e)">删除</button>
-        </span>
-      </div>
-      <p v-if="entries.length === 0 && !loading" class="fb-empty">空目录</p>
-    </div>
+      </section>
 
-    <div v-if="preview" class="preview">
-      <div class="preview-head">
-        <button class="ghost" @click="preview = null">← 返回</button>
-        <span class="preview-name">{{ preview.name }}</span>
-        <button v-if="preview.writable && isText(preview.name)" class="primary" :disabled="preview.saving" @click="savePreview">
-          {{ preview.saving ? "保存中…" : "保存" }}
-        </button>
-      </div>
-      <p v-if="previewError" class="fb-error">{{ previewError }}</p>
-      <textarea
-        v-if="isText(preview.name)"
-        v-model="preview.content"
-        class="preview-text"
-        :readonly="!preview.writable"
-        spellcheck="false"
-      ></textarea>
+      <section v-else class="surface file-list" :aria-label="t('navFiles')" :aria-busy="loading">
+        <div class="file-toolbar">
+          <nav class="crumbs" :aria-label="t('folderPath')">
+            <UiIcon name="files" />
+            <template v-for="(crumb, index) in crumbs" :key="crumb.path">
+              <span v-if="index" aria-hidden="true">/</span>
+              <button class="crumb" :aria-current="index === crumbs.length - 1 ? 'location' : undefined" :disabled="!!mutation" @click="load(crumb.path, true)">{{ crumb.name }}</button>
+            </template>
+          </nav>
+          <div class="file-actions">
+            <button class="icon-button outline" :aria-label="t('refresh')" :title="t('refresh')" :disabled="loading || !!mutation" @click="listPath ? load() : props.workdir ? load(props.workdir) : emit('retryWorkspace')"><UiIcon name="refresh" /></button>
+            <input ref="fileInput" type="file" hidden @change="onUploadChange" />
+            <button class="ghost outline" :disabled="loading || !!mutation || !listPath" @click="fileInput?.click()"><UiIcon name="upload" />{{ mutation === "upload" ? t("uploading") : t("upload") }}</button>
+            <button class="primary" :disabled="loading || !!mutation || !listPath" @click="startCreate"><UiIcon name="plus" />{{ t("newFile") }}</button>
+          </div>
+        </div>
+
+        <form v-if="creating" class="create-row" @submit.prevent="createFile">
+          <input ref="newNameEl" v-model="newName" class="field" aria-label="新文件名" placeholder="文件名，如 notes.md" @keydown.esc="creating = false" />
+          <button class="primary" :disabled="!newName.trim() || !!mutation">{{ mutation === "create" ? "创建中…" : "创建" }}</button>
+          <button type="button" class="ghost" :disabled="!!mutation" @click="creating = false">{{ t("cancel") }}</button>
+        </form>
+        <p v-if="loading" class="empty-state" role="status">正在读取目录…</p>
+        <p v-else-if="!props.workdir" class="empty-state">工作目录暂不可用，请刷新重试。</p>
+        <p v-else-if="!entries.length && !error" class="empty-state"><UiIcon name="files" />此目录为空</p>
+        <table v-else-if="entries.length" class="files-table">
+          <thead><tr><th scope="col">{{ t("colName") }}</th><th scope="col">{{ t("colSize") }}</th><th scope="col">{{ t("colMtime") }}</th><th scope="col"><span class="sr-only">文件操作</span></th></tr></thead>
+          <tbody>
+            <tr v-for="entry in entries" :key="entry.name">
+              <td>
+                <button class="file-name" :disabled="!!mutation" @click="enter(entry)">
+                  <UiIcon :name="entry.is_dir ? 'files' : 'file'" />
+                  <span>{{ entry.name }}</span>
+                </button>
+              </td>
+              <td>{{ entry.is_dir ? "—" : fmtSize(entry.size) }}</td>
+              <td>{{ fmtTime(entry.mtime) }}</td>
+              <td><div class="file-actions">
+                <a v-if="!entry.is_dir" class="icon-button" :href="downloadUrl(join(listPath, entry.name))" :aria-label="'下载 ' + entry.name" title="下载"><UiIcon name="download" /></a>
+                <button class="icon-button danger-text" :disabled="!!mutation" :aria-label="'删除 ' + entry.name" title="删除" @click="removeEntry(entry)"><UiIcon name="trash" /></button>
+              </div></td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
     </div>
   </div>
 </template>
 
 <style scoped>
-.fb { flex: 1; display: flex; flex-direction: column; min-height: 0; gap: .6rem; }
-.fb-search { display: flex; gap: .5rem; margin: .6rem 0; }
-.fb-search .s-input { flex: 1; }
-.hit-main { flex: 1; min-width: 0; text-align: left; }
-.hit-path { font-weight: 600; font-size: .9rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.hit-snip { color: var(--muted); font-size: .82rem; margin-top: .15rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.hit-score { color: var(--accent); font-size: .8rem; font-weight: 600; }
-.fb-toolbar { display: flex; align-items: center; justify-content: space-between; gap: .8rem; flex-wrap: wrap; }
-.crumbs { display: flex; align-items: center; gap: .2rem; flex-wrap: wrap; font-size: .9rem; }
-.crumb { padding: .15rem .4rem; border-radius: .4rem; color: var(--accent); }
+.file-page { display: grid; align-content: start; gap: 1rem; }
+.search-panel { padding: 1rem 1.1rem; }
+.fb-search { display: flex; gap: .55rem; margin-top: .65rem; }
+.search-field { flex: 1; min-width: 0; position: relative; }
+.search-field .ui-icon { position: absolute; top: 50%; left: .65rem; transform: translateY(-50%); color: var(--text-dim); pointer-events: none; }
+.search-field .field { width: 100%; padding-left: 2.25rem; }
+.file-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .65rem; padding: .8rem 1rem; }
+.crumbs, .file-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .3rem; }
+.crumbs { min-width: 0; color: var(--text-dim); }
+.crumbs > .ui-icon { color: var(--accent); margin-right: .15rem; }
+.crumb { padding: .35rem; border-radius: .35rem; color: var(--accent); text-align: left; overflow-wrap: anywhere; }
 .crumb:hover { background: var(--bg-hover); }
-.crumb[data-last="true"] { color: var(--text); font-weight: 600; }
-.crumb-sep { color: var(--text-dim); }
-.fb-actions { display: flex; gap: .4rem; align-items: center; }
-.upload-btn { cursor: pointer; }
-.upload-btn:hover { background: var(--bg-hover); }
-.create-row { display: flex; gap: .5rem; align-items: center; }
-.s-input { border: 1px solid var(--border); border-radius: .5rem; background: var(--bg-side); color: inherit; font: inherit; padding: .35rem .6rem; }
-.primary { background: var(--accent); color: #fff; border-radius: .5rem; padding: .35rem .9rem; }
-.fb-error { color: var(--danger); font-size: .85rem; margin: 0; padding: .3rem 0; }
-.fb-list { flex: 1; overflow-y: auto; border: 1px solid var(--border); border-radius: .7rem; }
-.fb-head, .fb-row {
-  display: grid;
-  grid-template-columns: 1fr 6rem 11rem 8.5rem;
-  gap: .6rem; align-items: center;
-  padding: .45rem .8rem;
-}
-.fb-head {
-  font-size: .75rem; color: var(--text-dim);
-  border-bottom: 1px solid var(--border);
-  text-transform: uppercase; letter-spacing: .05em;
-}
-.fb-row { border-bottom: 1px solid color-mix(in srgb, var(--border) 50%, transparent); }
-.fb-row:hover { background: var(--bg-hover); }
-.fb-name {
-  text-align: left; display: flex; align-items: center; gap: .45rem;
-  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  font-size: .92rem;
-}
-.fb-icon { flex-shrink: 0; }
-.fb-size, .fb-time { font-size: .8rem; color: var(--text-dim); }
-.fb-ops { display: flex; gap: .3rem; justify-content: flex-end; opacity: 0; transition: opacity .12s; }
-.fb-row:hover .fb-ops { opacity: 1; }
-.danger-text { color: var(--danger); }
-.fb-empty { text-align: center; padding: 2.5rem; opacity: .5; }
-.preview { flex: 1; display: flex; flex-direction: column; min-height: 0; gap: .5rem; }
-.preview-head { display: flex; align-items: center; gap: .7rem; }
-.preview-name { font-weight: 600; flex: 1; overflow: hidden; text-overflow: ellipsis; }
-.preview-text {
-  flex: 1; min-height: 0;
-  border: 1px solid var(--border); border-radius: .7rem;
-  background: var(--bubble); color: inherit;
-  font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
-  font-size: .85rem; line-height: 1.5;
-  padding: .8rem 1rem; resize: none; outline: none;
-}
-.preview-text:focus { border-color: var(--accent); }
+.crumb[aria-current="location"] { color: var(--text); font-weight: 650; }
+.file-list { min-width: 0; overflow: hidden; }
+.files-table { table-layout: fixed; width: 100%; border-collapse: collapse; }
+.files-table th, .files-table td { padding: .45rem .7rem; border-top: 1px solid var(--border); text-align: left; }
+.files-table th { background: var(--bg-side); color: var(--text-dim); font-size: .78rem; }
+.files-table th:nth-child(2) { width: 6rem; }
+.files-table th:nth-child(3) { width: 11rem; }
+.files-table th:last-child { width: 6.6rem; }
+.files-table td:nth-child(2), .files-table td:nth-child(3) { color: var(--text-dim); font-size: .84rem; font-variant-numeric: tabular-nums; }
+.files-table .file-actions { flex-wrap: nowrap; justify-content: flex-end; }
+.files-table tbody tr:hover { background: var(--canvas); }
+.file-name { display: flex; align-items: center; min-height: 2.4rem; width: 100%; gap: .55rem; text-align: left; border-radius: .45rem; padding: .4rem .3rem; }
+.file-name .ui-icon { color: var(--accent); }
+.file-name span { min-width: 0; overflow-wrap: anywhere; }
+.ghost[href], .icon-button[href] { text-decoration: none; }
+.create-row { display: flex; flex-wrap: wrap; gap: .45rem; padding: .8rem 1rem; background: var(--bg-side); }
+.create-row .field { flex: 1; }
+.hit { display: flex; align-items: center; width: 100%; gap: .7rem; padding: .7rem 1rem; text-align: left; border-top: 1px solid var(--border); }
+.hit:hover { background: var(--canvas); }
+.hit > .ui-icon { color: var(--accent); }
+.hit-main { flex: 1; min-width: 0; display: grid; gap: .15rem; }
+.hit-main > * { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.hit-main > span { color: var(--text-dim); font-size: .85rem; }
+.preview { padding: 0 .9rem .9rem; min-width: 0; }
+.preview .file-toolbar { padding-inline: 0; }
+.preview-name { flex: 1; min-width: 4rem; margin: 0; font-size: 1rem; overflow-wrap: anywhere; }
+.preview-text { display: block; width: 100%; min-height: 16rem; height: clamp(16rem, 42vh, 36rem); resize: vertical; font: .9rem/1.55 var(--mono); background: var(--canvas); }
+.preview .notice { margin-top: .65rem; }
 </style>

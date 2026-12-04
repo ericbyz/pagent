@@ -1,5 +1,4 @@
 <script setup lang="ts">
-// iOS-style toggle switch with an accessible checkbox underneath.
 const props = defineProps<{ modelValue: boolean; disabled?: boolean }>();
 const emit = defineEmits<{ "update:modelValue": [boolean] }>();
 
@@ -10,6 +9,7 @@ function flip() {
 
 <template>
   <button
+    type="button"
     class="ptoggle"
     :data-on="modelValue"
     :disabled="disabled"

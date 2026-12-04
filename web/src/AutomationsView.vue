@@ -1,6 +1,9 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { computed, nextTick, onMounted, ref } from "vue";
+
+import { jsonRequest, request } from "./api";
 import PToggle from "./pToggle.vue";
+import UiIcon from "./UiIcon.vue";
 
 interface Task {
   id: string;
@@ -13,206 +16,170 @@ interface Task {
 }
 
 const tasks = ref<Task[]>([]);
+const loading = ref(true);
+const loaded = ref(false);
 const busy = ref(false);
 const error = ref("");
 const savedFlash = ref("");
-const expanded = ref<{ name: string; text: string; at: string } | null>(null);
-const runningName = ref("");
-
+const result = ref<{ name: string; text: string; at: string } | null>(null);
+const resultDialog = ref<HTMLDialogElement | null>(null);
+const runningId = ref("");
 const draft = ref({ name: "", interval_m: 60, prompt: "" });
+const validDraft = computed(() => draft.value.name.trim() && draft.value.prompt.trim() &&
+  Number.isInteger(draft.value.interval_m) && draft.value.interval_m > 0);
 
 async function load() {
-  const resp = await fetch("/api/automations");
-  if (resp.ok) tasks.value = await resp.json();
+  loading.value = true;
+  error.value = "";
+  try {
+    const response = await request("/api/automations");
+    tasks.value = (await response.json()) ?? [];
+    loaded.value = true;
+  } catch (e) {
+    error.value = (e as Error).message;
+  } finally {
+    loading.value = false;
+  }
 }
 
-function genId(): string {
-  return "t-" + Math.random().toString(36).slice(2, 10);
-}
-
-async function persist() {
+async function persist(next: Task[], feedback: string) {
+  if (!loaded.value || busy.value) return false;
   busy.value = true;
   error.value = "";
   savedFlash.value = "";
-  const resp = await fetch("/api/automations", {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ tasks: tasks.value }),
-  });
-  if (!resp.ok) {
-    const j = await resp.json().catch(() => ({}));
-    error.value = j.error ?? `HTTP ${resp.status}`;
-  } else {
-    savedFlash.value = "已保存";
+  try {
+    const response = await jsonRequest("/api/automations", "PUT", { tasks: next });
+    tasks.value = (await response.json()) ?? [];
+    savedFlash.value = feedback;
+    return true;
+  } catch (e) {
+    error.value = (e as Error).message;
+    return false;
+  } finally {
+    busy.value = false;
   }
-  busy.value = false;
 }
 
 async function addTask() {
-  tasks.value.push({
-    id: genId(),
-    name: draft.value.name || `任务 ${tasks.value.length + 1}`,
+  if (!validDraft.value) return;
+  const next = {
+    id: "t-" + Math.random().toString(36).slice(2, 10),
+    name: draft.value.name.trim(),
     interval_m: draft.value.interval_m,
-    prompt: draft.value.prompt,
+    prompt: draft.value.prompt.trim(),
     enabled: true,
-  });
-  draft.value = { name: "", interval_m: 60, prompt: "" };
-  await persist();
-}
-
-async function runNow(t: Task) {
-  runningName.value = t.name;
-  error.value = "";
-  try {
-    const resp = await fetch("/api/automations/run", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ prompt: t.prompt }),
-    });
-    const j = await resp.json().catch(() => ({}));
-    expanded.value = { name: t.name, text: j.text ?? j.error ?? "(无返回)", at: new Date().toLocaleString() };
-  } finally {
-    runningName.value = "";
+  };
+  if (await persist([...tasks.value, next], "任务已添加")) {
+    draft.value = { name: "", interval_m: 60, prompt: "" };
   }
 }
 
-function fmtTime(s?: string): string {
-  if (!s) return "从未运行";
-  return new Date(s).toLocaleString();
+function setEnabled(task: Task, enabled: boolean) {
+  void persist(tasks.value.map((item) => item.id === task.id ? { ...item, enabled } : item), enabled ? "任务已启用" : "任务已停用");
+}
+
+function remove(task: Task) {
+  if (confirm(`删除任务「${task.name}」？`)) {
+    void persist(tasks.value.filter((item) => item.id !== task.id), "任务已删除");
+  }
+}
+
+async function runNow(task: Task) {
+  if (runningId.value) return;
+  runningId.value = task.id;
+  error.value = "";
+  savedFlash.value = "";
+  try {
+    const response = await jsonRequest("/api/automations/run", "POST", { prompt: task.prompt });
+    const body = await response.json();
+    result.value = { name: task.name, text: body.text || "本次运行没有返回内容。", at: new Date().toLocaleString() };
+    await nextTick();
+    resultDialog.value?.showModal();
+  } catch (e) {
+    error.value = (e as Error).message;
+  } finally {
+    runningId.value = "";
+  }
 }
 
 onMounted(load);
 </script>
 
 <template>
-  <div class="auto-page">
-    <section class="s-section">
-      <h2>新建定时任务</h2>
-      <p class="s-desc">按设定间隔自动执行一条 agent 提示词，结果记录在此页可查看。任务使用独立的 agent 会话执行。</p>
-      <div class="s-card">
-        <div class="s-row">
-          <div class="s-info"><div class="s-title">任务名称</div><div class="s-sub">展示用途。</div></div>
-          <input class="s-input" v-model="draft.name" placeholder="每日报盘" />
-        </div>
-        <div class="s-row">
-          <div class="s-info"><div class="s-title">间隔（分钟）</div><div class="s-sub">两次执行之间的最小间隔。</div></div>
-          <div class="s-input-unit">
-            <input class="s-input num" v-model.number="draft.interval_m" type="number" min="1" />
-            <span class="unit">min</span>
-          </div>
-        </div>
-        <div class="s-row">
-          <div class="s-info"><div class="s-title">提示词</div><div class="s-sub">到点后发给 agent 的完整指令。</div></div>
-          <input class="s-input" v-model="draft.prompt" placeholder="检查 workspace 里的新文件并汇总" />
-        </div>
-        <div class="s-actions">
-          <span v-if="error" class="err">{{ error }}</span>
-          <button class="primary" :disabled="!draft.name || !draft.prompt || busy" @click="addTask">
-            {{ busy ? "保存中…" : "添加任务" }}
-          </button>
-        </div>
+  <div class="page-scroll">
+    <div class="page-content automation-page">
+      <div v-if="error || savedFlash" class="notice" :data-error="!!error" :role="error ? 'alert' : 'status'">
+        {{ error || savedFlash }}
+        <button v-if="!loaded && !loading" class="ghost" @click="load">重试</button>
+        <button v-else class="icon-button" aria-label="关闭提示" @click="error = ''; savedFlash = ''"><UiIcon name="close" /></button>
       </div>
-    </section>
+      <div class="automation-grid">
+        <section aria-labelledby="new-task-label">
+          <h2 id="new-task-label" class="section-title">新建定时任务</h2>
+          <p class="section-desc">在独立会话中按间隔运行提示词。</p>
+          <form class="surface task-form" @submit.prevent="addTask">
+            <label>任务名称<input v-model="draft.name" class="field" placeholder="例如：每日巡检" :disabled="busy" required /></label>
+            <label>间隔（分钟）<input v-model.number="draft.interval_m" class="field" type="number" min="1" step="1" :disabled="busy" required /></label>
+            <label>提示词<textarea v-model="draft.prompt" class="field" rows="4" placeholder="检查 workspace 里的新文件并汇总" :disabled="busy" required></textarea></label>
+            <button class="primary" :disabled="!validDraft || !loaded || busy"><UiIcon name="plus" />{{ busy ? "保存中…" : "添加任务" }}</button>
+          </form>
+        </section>
 
-    <section class="s-section">
-      <h2>任务列表</h2>
-      <div class="s-card" v-for="t in tasks" :key="t.id">
-        <div class="s-row">
-          <div class="s-info">
-            <div class="s-title">
-              {{ t.name }}
-              <span class="badge" :data-on="t.enabled">{{ t.enabled ? "启用" : "停用" }}</span>
+        <section aria-labelledby="tasks-label">
+          <h2 id="tasks-label" class="section-title">任务列表</h2>
+          <p class="section-desc">{{ loaded ? tasks.length + " 项任务" : "查看运行状态与最近结果。" }}</p>
+          <p v-if="loading" class="surface empty-state" role="status">正在读取任务…</p>
+          <p v-else-if="loaded && !tasks.length" class="surface empty-state"><UiIcon name="automations" />暂无定时任务</p>
+          <article v-for="task in tasks" :key="task.id" class="surface task-card">
+            <div class="task-top">
+              <h3>{{ task.name }}</h3>
+              <span class="status-tag" :data-on="task.enabled">{{ task.enabled ? "启用" : "停用" }}</span>
+              <PToggle :model-value="task.enabled" :disabled="busy" :aria-label="'启用 ' + task.name" @update:model-value="setEnabled(task, $event)" />
             </div>
-            <div class="s-sub">
-              每 {{ t.interval_m }} 分钟 · 上次运行 {{ fmtTime(t.last_run) }}
+            <p class="task-meta">每 {{ task.interval_m }} 分钟 · {{ task.last_run ? "上次运行 " + new Date(task.last_run).toLocaleString() : "从未运行" }}</p>
+            <p class="task-prompt">{{ task.prompt }}</p>
+            <details v-if="task.last_text" class="task-result">
+              <summary>上次运行结果</summary>
+              <pre>{{ task.last_text }}</pre>
+            </details>
+            <div class="task-actions">
+              <button class="ghost outline" :disabled="!!runningId || busy" @click="runNow(task)">{{ runningId === task.id ? "运行中…" : "立即运行" }}</button>
+              <button class="icon-button danger-text" :disabled="busy || runningId === task.id" :aria-label="'删除 ' + task.name" title="删除任务" @click="remove(task)"><UiIcon name="trash" /></button>
             </div>
-          </div>
-          <div class="ops">
-            <p-toggle v-model="t.enabled" @update:model-value="persist" />
-            <button class="ghost" :disabled="runningName === t.name" @click="runNow(t)">
-              {{ runningName === t.name ? "运行中…" : "立即运行" }}
-            </button>
-            <button class="ghost danger-text" @click="tasks = tasks.filter((x) => x.id !== t.id)">删除</button>
-          </div>
-        </div>
-        <div class="s-row" v-if="t.last_text">
-          <div class="s-info">
-            <div class="s-title">上次结果</div>
-            <div class="s-sub result">{{ t.last_text }}</div>
-          </div>
-        </div>
-      </div>
-      <p v-if="tasks.length === 0" class="hint">还没有定时任务。</p>
-    </section>
-
-    <div v-if="expanded" class="modal-backdrop" @click.self="expanded = null">
-      <div class="modal">
-        <h2>{{ expanded.name }} · {{ expanded.at }}</h2>
-        <pre class="result-pre">{{ expanded.text }}</pre>
-        <div class="modal-actions">
-          <button class="primary" @click="expanded = null">关闭</button>
-        </div>
+          </article>
+        </section>
       </div>
     </div>
+
+    <dialog ref="resultDialog" class="result-dialog surface" aria-labelledby="result-title" @close="result = null">
+      <template v-if="result">
+        <h2 id="result-title" class="section-title">{{ result.name }}</h2>
+        <p class="task-meta">{{ result.at }}</p>
+        <pre class="run-result">{{ result.text }}</pre>
+        <form method="dialog" class="task-actions"><button class="primary">关闭</button></form>
+      </template>
+    </dialog>
   </div>
 </template>
 
-<script lang="ts">
-export default {};
-</script>
-
 <style scoped>
-.auto-page {
-  flex: 1; overflow-y: auto;
-  width: 100%; max-width: 52rem; margin: 0 auto;
-  padding: 1.4rem 2rem 5rem;
-  display: flex; flex-direction: column; gap: 1.4rem;
-}
-.s-section h2 { margin: 0 0 .2rem; font-size: 1.05rem; }
-.s-desc { margin: 0 0 .7rem; font-size: .84rem; color: var(--text-dim); }
-.s-card {
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: .9rem;
-  padding: 0 .2rem;
-  margin-bottom: .7rem;
-}
-.s-row {
-  display: flex; align-items: center; justify-content: space-between;
-  gap: 1rem; padding: .75rem .9rem;
-}
-.s-row + .s-row { border-top: 1px solid var(--border); }
-.s-info { min-width: 0; flex: 1; }
-.s-title { font-weight: 600; font-size: .92rem; display: flex; align-items: center; gap: .5rem; }
-.s-sub { font-size: .78rem; color: var(--text-dim); margin-top: .1rem; }
-.s-sub.result { white-space: pre-wrap; max-height: 6rem; overflow-y: auto; }
-.s-input { border: 1px solid var(--border); border-radius: .5rem; background: var(--bg-side); color: inherit; font: inherit; padding: .4rem .6rem; width: 15rem; max-width: 45vw; }
-.s-input.num { width: 5.5rem; text-align: right; }
-.s-input-unit { display: flex; align-items: center; gap: .35rem; }
-.unit { font-size: .8rem; color: var(--text-dim); }
-.badge { font-size: .68rem; border-radius: 999px; padding: .05rem .5rem; border: 1px solid var(--border); color: var(--text-dim); }
-.badge[data-on="true"] { color: var(--accent); border-color: var(--accent); }
-.ops { display: flex; align-items: center; gap: .4rem; }
-.danger-text { color: var(--danger); }
-.hint { opacity: .5; font-size: .88rem; }
-.primary { background: var(--accent); color: #fff; border-radius: .5rem; padding: .45rem 1.2rem; }
-.primary:disabled { opacity: .5; }
-.saved { color: var(--accent); font-size: .85rem; }
-.err { color: var(--danger); font-size: .85rem; }
-.save-row { display: flex; justify-content: flex-end; align-items: center; gap: .8rem; }
-.modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,.5); display: grid; place-items: center; z-index: 20; }
-.modal {
-  background: var(--bg); border: 1px solid var(--border);
-  border-radius: 1rem; padding: 1.3rem 1.5rem;
-  width: min(40rem, 94vw); max-height: 80vh; overflow-y: auto;
-  display: flex; flex-direction: column; gap: .8rem;
-}
-.modal h2 { margin: 0; font-size: 1.05rem; }
-.modal-actions { display: flex; justify-content: flex-end; }
-.result-pre {
-  white-space: pre-wrap; overflow-wrap: anywhere;
-  background: var(--bubble); border-radius: .6rem;
-  padding: .8rem 1rem; margin: 0; font-size: .88rem;
-  max-height: 24rem; overflow-y: auto;
-}
+.automation-page { display: grid; gap: 1rem; }
+.automation-grid { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 1.4rem; align-items: start; }
+.task-form, .task-card { display: grid; gap: .7rem; padding: 1rem; }
+.task-form label { display: grid; gap: .35rem; font-weight: 600; }
+.task-form textarea { resize: vertical; min-height: 5rem; }
+.task-form .primary { justify-self: end; }
+.task-card + .task-card { margin-top: .65rem; }
+.task-top, .task-actions { display: flex; align-items: center; gap: .5rem; }
+.task-top h3 { flex: 1; min-width: 0; overflow-wrap: anywhere; margin: 0; font-size: 1rem; }
+.task-meta, .task-prompt { margin: 0; color: var(--text-dim); font-size: .85rem; overflow-wrap: anywhere; }
+.task-prompt { white-space: pre-wrap; }
+.task-result { border-top: 1px solid var(--border); padding-top: .55rem; }
+.task-result summary { cursor: pointer; color: var(--accent); }
+.task-result pre, .run-result { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--canvas); border-radius: .55rem; padding: .7rem; font: .86rem/1.6 var(--mono); }
+.task-result pre { max-height: 14rem; overflow: auto; margin: .5rem 0 0; }
+.task-actions { justify-content: flex-end; }
+.result-dialog { width: min(38rem, calc(100vw - 2rem)); max-height: 85dvh; color: var(--text); padding: 1.15rem; }
+.result-dialog::backdrop { background: #08140eb0; }
+.result-dialog .task-meta { margin-top: .35rem; }
 </style>

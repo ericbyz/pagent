@@ -19,7 +19,6 @@ export interface ChatMessage {
   text: string;
   thinking: string;
   tools: ToolRun[];
-  streaming?: boolean;
 }
 
 export interface UIRequest {
@@ -27,11 +26,13 @@ export interface UIRequest {
   method: string;
   title: string;
   message?: string;
+  placeholder?: string;
   options?: string[];
 }
 
 export interface ChatState {
   messages: ChatMessage[];
+  liveMessage: ChatMessage | null;
   streaming: boolean;
   connected: boolean;
   uiRequests: UIRequest[];
@@ -40,6 +41,7 @@ export interface ChatState {
 
 export const chat = reactive<ChatState>({
   messages: [],
+  liveMessage: null,
   streaming: false,
   connected: false,
   uiRequests: [],
@@ -47,11 +49,12 @@ export const chat = reactive<ChatState>({
 });
 
 // current assistant message being streamed (by contentIndex blocks)
-let draft: { blocks: Map<number, { kind: string; text: string }>; tools: ToolRun[] } | null = null;
+let draft: { blocks: Map<number, { kind: string; text: string }>; tools: Map<number, ToolRun> } | null = null;
 const execByCallId = new Map<string, ToolRun>();
 
 export function clearChat() {
   chat.messages = [];
+  chat.liveMessage = null;
   chat.streaming = false;
   chat.uiRequests = [];
   chat.providerError = "";
@@ -61,24 +64,28 @@ export function clearChat() {
 
 function ensureDraft() {
   if (!draft) {
-    draft = { blocks: new Map(), tools: [] };
+    draft = { blocks: new Map(), tools: new Map() };
   }
   return draft;
 }
 
-function flushDraft() {
-  const d = draft;
-  if (!d) return;
-  draft = null;
+function draftMessage(d: NonNullable<typeof draft>): ChatMessage | null {
   let text = "";
   let thinking = "";
-  for (const b of [...d.blocks.values()].sort((a, b) => a.kind.localeCompare(b.kind))) {
-    if (b.kind === "text" || b.kind === "text_start") text += b.text;
-    if (b.kind === "thinking") thinking += b.text;
+  const blocks = [...d.blocks.entries()].sort(([a], [b]) => a - b);
+  for (const [, block] of blocks) {
+    if (block.kind === "text") text += block.text;
+    if (block.kind === "thinking") thinking += block.text;
   }
-  // tool-only turns were already flushed by message_end; never render shells
-  if (!text && !thinking && d.tools.length === 0) return;
-  chat.messages.push({ role: "assistant", text, thinking, tools: d.tools });
+  if (!text && !thinking && !d.tools.size) return null;
+  return { role: "assistant", text, thinking, tools: [...d.tools.values()] };
+}
+
+function flushDraft() {
+  const message = draft ? draftMessage(draft) : null;
+  draft = null;
+  chat.liveMessage = null;
+  if (message) chat.messages.push(message);
 }
 
 function upsertBlock(index: number, kind: string): { kind: string; text: string } {
@@ -119,7 +126,7 @@ export function handleEvent(raw: string) {
           upsertBlock(a.contentIndex, "text").text += a.delta ?? "";
           break;
         case "text_end":
-          upsertBlock(a.contentIndex, "text").text = a.content ?? "";
+          if (typeof a.content === "string") upsertBlock(a.contentIndex, "text").text = a.content;
           break;
         case "thinking_start":
           upsertBlock(a.contentIndex, "thinking");
@@ -128,36 +135,41 @@ export function handleEvent(raw: string) {
           upsertBlock(a.contentIndex, "thinking").text += a.delta ?? "";
           break;
         case "thinking_end":
-          upsertBlock(a.contentIndex, "thinking").text = a.content ?? "";
+          if (typeof a.content === "string") upsertBlock(a.contentIndex, "thinking").text = a.content;
           break;
         case "toolcall_start": {
-          const run: ToolRun = {
-            toolCallId: a.id ?? "",
+          const run = reactive<ToolRun>({
+            toolCallId: a.id ?? a.partial?.content?.[a.contentIndex]?.id ?? "",
             name: a.toolName ?? "tool",
             argsPreview: "",
             status: "running",
             startedAt: Date.now(),
-          };
-          d.tools.push(run);
+          });
+          d.tools.set(a.contentIndex, run);
           if (run.toolCallId) execByCallId.set(run.toolCallId, run);
           break;
         }
         case "toolcall_delta": {
-          const run = d.tools.find((r) => r.status === "running");
+          const run = d.tools.get(a.contentIndex);
           if (run) run.argsPreview += a.delta ?? "";
           break;
         }
         case "toolcall_end": {
           const tc = a.toolCall ?? {};
-          const run = d.tools.find((r) => r.status === "running") ??
-            execByCallId.get(tc.id ?? "");
+          const run = d.tools.get(a.contentIndex) ?? execByCallId.get(tc.id ?? "");
           if (run) {
+            if (tc.id && tc.id !== run.toolCallId) {
+              if (run.toolCallId) execByCallId.delete(run.toolCallId);
+              run.toolCallId = tc.id;
+              execByCallId.set(tc.id, run);
+            }
             run.name = tc.toolName ?? run.name;
             run.argsPreview = JSON.stringify(tc.arguments ?? tc.input ?? {});
           }
           break;
         }
       }
+      chat.liveMessage = draftMessage(d);
       chat.streaming = true;
       break;
     }
@@ -181,6 +193,7 @@ export function handleEvent(raw: string) {
           .map((p) => p.text ?? "")
           .join("\n")
           .slice(0, 4000);
+        execByCallId.delete(ev.toolCallId);
       }
       break;
     }
@@ -190,7 +203,9 @@ export function handleEvent(raw: string) {
       if (role === "assistant") {
         // the authoritative message replaces any streamed draft
         const d = draft;
+        const tools = d ? [...d.tools.values()] : [];
         draft = null;
+        chat.liveMessage = null;
         const parts = (ev.message?.content ?? []) as { type: string; text?: string; thinking?: string }[];
         let text = "";
         let thinking = "";
@@ -203,10 +218,10 @@ export function handleEvent(raw: string) {
           // failed retries produce empty turns — surface one error instead
           if (!chat.providerError) chat.providerError = "the model call failed (see Settings)";
         } else if (text || thinking) {
-          chat.messages.push({ role: "assistant", text, thinking, tools: d?.tools ?? [] });
-        } else if (d && d.tools.length > 0) {
+          chat.messages.push({ role: "assistant", text, thinking, tools });
+        } else if (tools.length > 0) {
           // tool-only turn (the next message carries the answer text)
-          chat.messages.push({ role: "assistant", text: "", thinking: "", tools: d.tools });
+          chat.messages.push({ role: "assistant", text: "", thinking: "", tools });
         }
       } else if (role === "user") {
         // echoed user message: dedupe against optimistic append
@@ -230,6 +245,7 @@ export function handleEvent(raw: string) {
           method: ev.method,
           title: ev.title ?? "pagent",
           message: ev.message ?? "",
+          placeholder: ev.placeholder,
           options: ev.options,
         });
       }
