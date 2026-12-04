@@ -138,8 +138,8 @@ function connect() {
   };
 }
 
-async function send() {
-  const text = input.value.trim();
+async function send(preset?: unknown) {
+  const text = (typeof preset === "string" ? preset : input.value).trim();
   if (!text || chat.streaming) return;
   input.value = "";
   addUserMessage(text);
@@ -315,9 +315,23 @@ onBeforeUnmount(() => es?.close());
         <div ref="listEl" class="list">
           <div v-if="chat.messages.length === 0 && chat.uiRequests.length === 0" class="empty">
             <div class="empty-logo">p<span>a</span>gent</div>
-            <p>Ask anything about your NAS.</p>
+            <p class="empty-tag">你的 NAS 智能助手 — 找文件、读日志、跑命令、定时干活</p>
+            <div class="suggest-grid" v-if="!notConfigured">
+              <button class="suggest" @click="send('帮我看看 NAS 上还有多少可用空间')">
+                <span class="s-ico">💾</span>还有多少可用空间？
+              </button>
+              <button class="suggest" @click="send('workspace 目录里有什么？帮我总结一下')">
+                <span class="s-ico">📂</span>workspace 里有什么？
+              </button>
+              <button class="suggest" @click="send('搜索一下和备份相关的文档')">
+                <span class="s-ico">🔎</span>语义搜索备份相关文档
+              </button>
+              <button class="suggest" @click="send('每天早上 9 点检查一次磁盘占用并发给我')">
+                <span class="s-ico">⏰</span>建一个每日巡检任务
+              </button>
+            </div>
             <p v-if="notConfigured" class="empty-sub">
-              First time? <button class="link" @click="tab = 'settings'">Configure a model</button> to start.
+              第一次使用？<button class="link" @click="tab = 'settings'">先配置一个模型</button>
             </p>
           </div>
 
@@ -378,11 +392,11 @@ onBeforeUnmount(() => es?.close());
               :disabled="!chat.connected"
               rows="1"
               placeholder="Message pagent…"
-              @keydown.enter.exact.prevent="send"
+              @keydown.enter.exact.prevent="send()"
               @input="autoGrow($event)"
             ></textarea>
             <button v-if="chat.streaming" class="send stop" @click="abort" title="Stop">■</button>
-            <button v-else class="send" :disabled="!input.trim() || !chat.connected" @click="send" title="Send">↑</button>
+            <button v-else class="send" :disabled="!input.trim() || !chat.connected" @click="send()" title="Send">↑</button>
           </div>
           <p class="foot-note">pagent can make mistakes. Write operations always ask for confirmation.</p>
         </div>
@@ -465,7 +479,7 @@ body {
   background: var(--bg);
   color: var(--text);
   font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
-  font-size: 15px;
+  font-size: 0.9375rem; /* follows the html size Settings writes (rem chain) */
   line-height: 1.6;
 }
 button { font: inherit; cursor: pointer; border: none; background: none; color: inherit; }
@@ -523,7 +537,10 @@ button:disabled { opacity: .4; cursor: default; }
 .main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 .topbar {
   display: flex; align-items: center; gap: .6rem;
-  padding: .55rem 1rem; border-bottom: 1px solid var(--border);
+  padding: .6rem 1.1rem; border-bottom: 1px solid var(--border);
+  position: sticky; top: 0; z-index: 5;
+  background: color-mix(in srgb, var(--bg) 82%, transparent);
+  backdrop-filter: blur(8px);
 }
 .burger { display: none; font-size: 1.1rem; padding: .1rem .4rem; border-radius: .4rem; }
 .burger:hover { background: var(--bg-hover); }
@@ -538,9 +555,23 @@ button:disabled { opacity: .4; cursor: default; }
   padding: 1.5rem 1rem 1rem;
   display: flex; flex-direction: column; gap: 1.4rem;
 }
-.empty { text-align: center; margin-top: 22vh; }
-.empty-logo { font-size: 2rem; font-weight: 700; letter-spacing: -.02em; }
+.empty { text-align: center; margin-top: 16vh; }
+.empty-logo { font-size: 2.6rem; font-weight: 700; letter-spacing: -.03em; }
 .empty-logo span { color: var(--accent); }
+.empty-tag { color: var(--text-dim); font-size: .95rem; margin: .4rem 0 1.6rem; }
+.suggest-grid {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 17rem));
+  gap: .7rem; justify-content: center;
+}
+.suggest {
+  display: flex; align-items: center; gap: .55rem;
+  border: 1px solid var(--border); border-radius: .8rem;
+  padding: .7rem .9rem; text-align: left; font-size: .9rem;
+  background: var(--bg); color: var(--text);
+  transition: border-color .15s, background .15s, transform .15s;
+}
+.suggest:hover { border-color: var(--accent); background: var(--bg-hover); transform: translateY(-1px); }
+.s-ico { font-size: 1rem; }
 .empty-sub { font-size: .9rem; color: var(--text-dim); }
 .turn { display: flex; flex-direction: column; }
 .user-bubble {
@@ -555,20 +586,32 @@ button:disabled { opacity: .4; cursor: default; }
 .assistant-row { display: flex; gap: .8rem; }
 .avatar {
   flex-shrink: 0;
-  width: 1.7rem; height: 1.7rem; border-radius: 50%;
-  background: var(--accent); color: #fff;
+  width: 1.8rem; height: 1.8rem; border-radius: .55rem;
+  background: linear-gradient(135deg, #10a37f, #0b7c62);
+  color: #fff;
   display: grid; place-items: center;
-  font-size: .85rem; font-weight: 700;
-  margin-top: .15rem;
+  font-size: .9rem; font-weight: 700;
+  margin-top: .1rem;
+  box-shadow: 0 1px 4px rgba(16, 163, 127, .35);
 }
 .assistant-body { min-width: 0; flex: 1; }
-.md { overflow-wrap: anywhere; }
-.md p { margin: .4em 0; }
-.md pre { background: var(--bubble); border-radius: .5rem; padding: .7rem .9rem; overflow-x: auto; font-size: .88rem; }
-.md code { background: var(--bubble); border-radius: .3rem; padding: .08em .35em; font-size: .88em; }
+.md { overflow-wrap: anywhere; font-size: .95rem; }
+.md p { margin: .45em 0; }
+.md h1, .md h2, .md h3 { margin: .8em 0 .35em; line-height: 1.35; }
+.md a { color: var(--accent); }
+.md pre {
+  background: var(--bubble); border: 1px solid var(--border);
+  border-radius: .6rem; padding: .75rem .95rem;
+  overflow-x: auto; font-size: .85rem; line-height: 1.5;
+}
+.md code { background: var(--bubble); border-radius: .3rem; padding: .1em .4em; font-size: .86em; }
 .md pre code { background: none; padding: 0; }
-.md table { border-collapse: collapse; margin: .5em 0; }
-.md th, .md td { border: 1px solid var(--border); padding: .3em .7em; }
+.md table { border-collapse: separate; border-spacing: 0; margin: .6em 0; border: 1px solid var(--border); border-radius: .6rem; overflow: hidden; }
+.md th, .md td { border-bottom: 1px solid var(--border); padding: .4em .8em; }
+.md tr:last-child td { border-bottom: none; }
+.md th { background: var(--bg-side); text-align: left; font-weight: 600; }
+.md blockquote { margin: .5em 0; padding: .1em 0 .1em .9em; border-left: 3px solid var(--border); color: var(--text-dim); }
+.md hr { border: none; border-top: 1px solid var(--border); margin: 1em 0; }
 .thinking {
   font-size: .85rem; color: var(--text-dim);
   border-left: 2px solid var(--border);
@@ -576,12 +619,14 @@ button:disabled { opacity: .4; cursor: default; }
 }
 .thinking summary { cursor: pointer; }
 .thinking div { white-space: pre-wrap; margin-top: .3rem; }
-.tool { margin: .45rem 0; font-size: .85rem; }
+.tool { margin: .5rem 0 .2rem; font-size: .84rem; max-width: 34rem; }
 .tool summary {
-  cursor: pointer; display: flex; align-items: center; gap: .45rem;
-  background: var(--bubble); border-radius: .5rem; padding: .3rem .7rem;
-  list-style: none;
+  cursor: pointer; display: flex; align-items: center; gap: .5rem;
+  border: 1px solid var(--border); border-radius: .6rem; padding: .34rem .75rem;
+  list-style: none; background: var(--bg);
+  transition: background .15s;
 }
+.tool summary:hover { background: var(--bg-hover); }
 .tool summary::-webkit-details-marker { display: none; }
 .tool-icon { color: var(--accent); }
 .tool-icon[data-status="error"] { color: var(--danger); }
@@ -600,7 +645,7 @@ button:disabled { opacity: .4; cursor: default; }
 .confirm-title { font-weight: 600; }
 .confirm-msg { font-size: .88rem; opacity: .85; white-space: pre-wrap; margin: .3rem 0; }
 .confirm-actions { display: flex; gap: .5rem; margin-top: .5rem; }
-.typing { display: flex; gap: .3rem; padding: .3rem .2rem; }
+.typing { display: flex; gap: .3rem; padding: .4rem 2.6rem .2rem; }
 .typing span {
   width: .45rem; height: .45rem; border-radius: 50%;
   background: var(--text-dim); animation: blink 1.2s infinite;
@@ -619,12 +664,16 @@ button:disabled { opacity: .4; cursor: default; }
 }
 .composer {
   display: flex; align-items: flex-end; gap: .3rem;
-  border: 1px solid var(--border); border-radius: 1.4rem;
+  border: 1px solid var(--border); border-radius: 1.5rem;
   background: var(--bubble);
-  padding: .45rem .45rem .45rem 1rem;
-  box-shadow: 0 2px 12px rgba(0,0,0,.06);
+  padding: .55rem .55rem .55rem 1.1rem;
+  box-shadow: 0 4px 20px rgba(0,0,0,.08);
+  transition: border-color .15s, box-shadow .15s;
 }
-.composer:focus-within { border-color: var(--accent); }
+.composer:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 4px 22px color-mix(in srgb, var(--accent) 18%, transparent);
+}
 .composer textarea {
   flex: 1; resize: none; border: none; outline: none;
   background: transparent; color: inherit; font: inherit;
