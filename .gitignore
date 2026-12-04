@@ -20,3 +20,4 @@ Thumbs.db
 web/dist/*
 !web/dist/.keep
 bridge/dist/
+*.exe
