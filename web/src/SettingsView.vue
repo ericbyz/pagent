@@ -748,7 +748,13 @@ onMounted(async () => {
 .radio { display: flex; align-items: center; gap: .35rem; font-size: .85rem; }
 .add-btn { border: 1px dashed var(--border); border-radius: .7rem; padding: .55rem; width: 100%; }
 .danger-text { color: var(--danger); }
-.save-row { display: flex; justify-content: flex-end; }
+.save-row {
+  position: sticky; bottom: 0;
+  display: flex; justify-content: flex-end; align-items: center; gap: .8rem;
+  padding: .7rem .2rem;
+  background: linear-gradient(to top, var(--bg) 75%, transparent);
+}
+.saved { color: var(--accent); font-size: .85rem; }
 .primary { background: var(--accent); color: #fff; border-radius: .5rem; padding: .45rem 1.2rem; }
 .primary:disabled { opacity: .5; }
 .saved { color: var(--accent); font-size: .85rem; }

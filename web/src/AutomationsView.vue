@@ -48,7 +48,7 @@ async function persist() {
   busy.value = false;
 }
 
-function addTask() {
+async function addTask() {
   tasks.value.push({
     id: genId(),
     name: draft.value.name || `任务 ${tasks.value.length + 1}`,
@@ -57,6 +57,7 @@ function addTask() {
     enabled: true,
   });
   draft.value = { name: "", interval_m: 60, prompt: "" };
+  await persist();
 }
 
 async function runNow(t: Task) {
@@ -104,8 +105,13 @@ onMounted(load);
           <div class="s-info"><div class="s-title">提示词</div><div class="s-sub">到点后发给 agent 的完整指令。</div></div>
           <input class="s-input" v-model="draft.prompt" placeholder="检查 workspace 里的新文件并汇总" />
         </div>
+        <div class="s-actions">
+          <span v-if="error" class="err">{{ error }}</span>
+          <button class="primary" :disabled="!draft.name || !draft.prompt || busy" @click="addTask">
+            {{ busy ? "保存中…" : "添加任务" }}
+          </button>
+        </div>
       </div>
-      <button class="primary" :disabled="!draft.name || !draft.prompt" @click="addTask">添加任务</button>
     </section>
 
     <section class="s-section">
@@ -147,12 +153,6 @@ onMounted(load);
           <button class="primary" @click="expanded = null">关闭</button>
         </div>
       </div>
-    </div>
-
-    <div class="save-row">
-      <span v-if="savedFlash" class="saved">{{ savedFlash }}</span>
-      <span v-if="error" class="err">{{ error }}</span>
-      <button class="primary" :disabled="busy" @click="persist">{{ busy ? "保存中…" : "保存任务列表" }}</button>
     </div>
   </div>
 </template>

@@ -81,7 +81,7 @@ const TEXT_EXT = new Set([
 
 const crumbs = computed(() => {
   const parts = path.value.split("/").filter(Boolean);
-  const out: { name: string; path: string }[] = [{ name: "/", path: "/" }];
+  const out: { name: string; path: string }[] = [{ name: "🖥️ NAS", path: "/" }];
   let acc = "";
   for (const p of parts) {
     acc += "/" + p;

@@ -6,6 +6,7 @@
 package policy
 
 import (
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -43,6 +44,49 @@ type Verdict struct {
 // readTools never change the managed directory and never reach the network.
 var readTools = []string{"read", "ls", "grep", "find"}
 
+// bashReadCmds are shell commands that cannot mutate the system; a bash call
+// whose command word is one of these is classified read-only instead of
+// prompting the user every turn for harmless exploration.
+var bashReadCmds = []string{
+	"ls", "pwd", "cat", "head", "tail", "grep", "find", "stat", "du", "df",
+	"wc", "file", "which", "tree", "echo", "uname", "whoami", "date", "ps", "id",
+	"cd", "sed", "awk", "sort", "uniq", "cut", "tr", "diff", "basename", "dirname",
+}
+
+// cmdSep splits a shell line into segments on pipes and separators so each
+// segment's command word can be checked independently.
+var cmdSep = regexp.MustCompile(`\|\||[|;&]`)
+
+// bashReadClass inspects the bash input: returns "read" when every segment
+// of the command line starts with a known read-only builtin and there is no
+// redirection or command substitution, "" otherwise.
+func bashReadClass(input any) string {
+	m, ok := input.(map[string]any)
+	if !ok {
+		return ""
+	}
+	cmd, ok := m["command"].(string)
+	if !ok {
+		return ""
+	}
+	cmd = strings.TrimSpace(cmd)
+	if strings.ContainsAny(cmd, "><`$") {
+		return "" // redirection or substitution: not provably read-only
+	}
+	for _, seg := range cmdSep.Split(cmd, -1) {
+		seg = strings.TrimSpace(seg)
+		if seg == "" {
+			continue
+		}
+		first := strings.SplitN(seg, " ", 2)[0]
+		first = strings.Trim(first, `"'`)
+		if !slices.Contains(bashReadCmds, first) {
+			return ""
+		}
+	}
+	return "read"
+}
+
 // confirmTools can modify files or run processes.
 var confirmTools = []string{"bash", "write", "edit"}
 
@@ -55,7 +99,7 @@ func toolClass(tool string) string {
 		return "mutating"
 	case strings.HasPrefix(tool, "pagent_fs_read") ||
 		tool == "pagent_fs_list" || tool == "pagent_fs_usage" ||
-		tool == "pagent_search":
+		tool == "pagent_search" || tool == "pagent_host_info":
 		return "read"
 	case strings.HasPrefix(tool, "pagent_fs_remove"):
 		return "destructive"
@@ -93,11 +137,15 @@ func (e *Engine) DenyList() []string { return e.deny }
 
 // Decide returns the verdict for one tool call. Input is part of the
 // signature for future path-based rules; the preset stage ignores it.
-func (e *Engine) Decide(tool string, _ any) Verdict {
+func (e *Engine) Decide(tool string, input any) Verdict {
 	if slices.Contains(e.deny, tool) {
 		return Verdict{Decision: Deny, Reason: "tool denied by pagent policy"}
 	}
 	if slices.Contains(e.allow, tool) {
+		return Verdict{Decision: Allow}
+	}
+	// harmless shell exploration does not need a confirmation dialog
+	if tool == "bash" && bashReadClass(input) == "read" {
 		return Verdict{Decision: Allow}
 	}
 

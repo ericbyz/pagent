@@ -67,14 +67,16 @@ function ensureDraft() {
 function flushDraft() {
   const d = draft;
   if (!d) return;
+  draft = null;
   let text = "";
   let thinking = "";
   for (const b of [...d.blocks.values()].sort((a, b) => a.kind.localeCompare(b.kind))) {
     if (b.kind === "text" || b.kind === "text_start") text += b.text;
     if (b.kind === "thinking") thinking += b.text;
   }
+  // tool-only turns were already flushed by message_end; never render shells
+  if (!text && !thinking && d.tools.length === 0) return;
   chat.messages.push({ role: "assistant", text, thinking, tools: d.tools });
-  draft = null;
 }
 
 function upsertBlock(index: number, kind: string): { kind: string; text: string } {
@@ -181,10 +183,9 @@ export function handleEvent(raw: string) {
       // authoritative final message; replace the streamed draft
       const role = ev.message?.role;
       if (role === "assistant") {
-        if (draft) {
-          draft.blocks.clear();
-          draft.tools = [];
-        }
+        // the authoritative message replaces any streamed draft
+        const d = draft;
+        draft = null;
         const parts = (ev.message?.content ?? []) as { type: string; text?: string; thinking?: string }[];
         let text = "";
         let thinking = "";
@@ -197,7 +198,10 @@ export function handleEvent(raw: string) {
           // failed retries produce empty turns — surface one error instead
           if (!chat.providerError) chat.providerError = "the model call failed (see Settings)";
         } else if (text || thinking) {
-          chat.messages.push({ role: "assistant", text, thinking, tools: [] });
+          chat.messages.push({ role: "assistant", text, thinking, tools: d?.tools ?? [] });
+        } else if (d && d.tools.length > 0) {
+          // tool-only turn (the next message carries the answer text)
+          chat.messages.push({ role: "assistant", text: "", thinking: "", tools: d.tools });
         }
       } else if (role === "user") {
         // echoed user message: dedupe against optimistic append

@@ -101,7 +101,10 @@ async function refreshAvailableModels() {
   const merged = [...new Set([...fromPi, ...fromConfig])];
   if (merged.length > 0) availableModels.value = merged;
   if (availableModels.value.length > 0 && !currentModel.value) {
-    currentModel.value = availableModels.value[0];
+    // reflect the configured default (Settings → active provider)
+    const act = providers.value.find((x) => (x.index ?? 0) === activeIdx.value);
+    const def = act ? `pagent-${act.index ?? 0}/${act.model}` : "";
+    currentModel.value = merged.includes(def) ? def : merged[0];
   }
 }
 
@@ -408,6 +411,7 @@ export default {
   --bg-side: #f9f9f9;
   --bg-hover: #ececec;
   --bubble: #f4f4f4;
+  --bubble-strong: #e9e9ef;
   --text: #0d0d0d;
   --text-dim: #8e8ea0;
   --border: #e4e4e4;
@@ -421,6 +425,7 @@ export default {
   --bg-side: #171717;
   --bg-hover: #2f2f2f;
   --bubble: #2f2f2f;
+  --bubble-strong: #3a3a3a;
   --text: #ececec;
   --text-dim: #9b9b9b;
   --border: #363636;
@@ -434,6 +439,7 @@ export default {
     --bg-side: #171717;
     --bg-hover: #2f2f2f;
     --bubble: #2f2f2f;
+    --bubble-strong: #3a3a3a;
     --text: #ececec;
     --text-dim: #9b9b9b;
     --border: #363636;
@@ -443,6 +449,17 @@ export default {
 }
 * { box-sizing: border-box; }
 html, body { height: 100%; }
+* {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--text-dim) 30%, transparent) transparent;
+}
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--text-dim) 30%, transparent);
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover { background: color-mix(in srgb, var(--text-dim) 55%, transparent); }
 body {
   margin: 0;
   background: var(--bg);
@@ -482,18 +499,20 @@ button:disabled { opacity: .4; cursor: default; }
 .side-item { text-align: left; padding: .45rem .7rem; border-radius: .5rem; font-size: .92rem; }
 .side-item:hover { background: var(--bg-hover); }
 .side-item[data-active="true"] { background: var(--bg-hover); font-weight: 600; }
-.side-model { margin-top: auto; padding: .4rem .3rem; }
+.side-model { flex-shrink: 0; padding: .4rem .3rem; }
 .side-label { display: block; font-size: .72rem; color: var(--text-dim); margin-bottom: .2rem; }
 .side-model select {
   width: 100%; font-size: .82rem;
   background: var(--bg); color: var(--text);
   border: 1px solid var(--border); border-radius: .45rem; padding: .3rem .4rem;
 }
-.side-sessions { display: flex; flex-direction: column; gap: .05rem; overflow-y: auto; max-height: 30vh; }
+.side-sessions { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: .05rem; overflow-y: auto; }
 .session-row { display: flex; align-items: center; gap: .15rem; }
-.session { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: .85rem; opacity: .85; text-align: left; }
-.session-del { opacity: 0; color: var(--text-dim); padding: .1rem .3rem; border-radius: .35rem; font-size: .75rem; }
-.session-row:hover .session-del { opacity: .8; }
+.session { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: .86rem; opacity: .8; text-align: left; }
+.session-row { position: relative; border-radius: .5rem; }
+.session-row:hover { background: var(--bg-hover); }
+.session-del { opacity: 0; color: var(--text-dim); padding: .15rem .3rem; border-radius: .35rem; font-size: .78rem; flex-shrink: 0; }
+.session-row:hover .session-del { opacity: .75; }
 .session-del:hover { color: var(--danger); background: var(--bg-hover); }
 .session[data-active="true"] { opacity: 1; }
 .side-foot { display: flex; flex-direction: column; gap: .2rem; padding-top: .5rem; border-top: 1px solid var(--border); }
@@ -526,11 +545,12 @@ button:disabled { opacity: .4; cursor: default; }
 .turn { display: flex; flex-direction: column; }
 .user-bubble {
   align-self: flex-end;
-  background: var(--bubble);
-  border-radius: 1rem;
-  padding: .6rem 1rem;
-  max-width: 80%;
+  background: var(--bubble-strong);
+  border-radius: 1.2rem;
+  padding: .6rem 1.05rem;
+  max-width: 78%;
   white-space: pre-wrap;
+  line-height: 1.55;
 }
 .assistant-row { display: flex; gap: .8rem; }
 .avatar {
