@@ -67,6 +67,18 @@ function applyTheme() {
   root.dataset.theme = theme.value;
   root.style.fontSize = fontSize.value + "px";
 }
+const uiLocale = ref("auto");
+async function applyLocale() {
+  const { setLocale } = await import("./i18n");
+  await setLocale(uiLocale.value);
+}
+async function loadLocale() {
+  const { i18n } = await import("./i18n");
+  const { initI18n } = await import("./i18n");
+  await initI18n();
+  uiLocale.value = i18n.pref;
+}
+void loadLocale;
 function persistUiPrefs() {
   localStorage.setItem("pagent-ui", JSON.stringify({ theme: theme.value, fontSize: fontSize.value }));
 }
@@ -415,6 +427,21 @@ onMounted(async () => {
                   { value: 'dark', label: '🌙 深色' },
                 ]"
                 @update:model-value="theme = $event; applyTheme(); persistUiPrefs()"
+              />
+            </div>
+            <div class="s-row">
+              <div class="s-info">
+                <div class="s-title">界面语言 / Language</div>
+                <div class="s-sub">跟随系统时按浏览器语言自动选择；也会决定 agent 的回复语言。Follows the browser on auto; also sets the agent's reply language.</div>
+              </div>
+              <p-select
+                :model-value="uiLocale"
+                :options="[
+                  { value: 'auto', label: '🌐 跟随系统 / Auto' },
+                  { value: 'zh-CN', label: '简体中文' },
+                  { value: 'en', label: 'English' },
+                ]"
+                @update:model-value="uiLocale = $event; applyLocale()"
               />
             </div>
             <div class="s-row">

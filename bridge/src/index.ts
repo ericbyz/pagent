@@ -67,6 +67,18 @@ export default function pagentBridge(pi: ExtensionAPI) {
     return undefined;
   });
 
+  // -- 1b. reply language ----------------------------------------------------
+
+  // The web UI archives a language preference (auto/zh-CN/en); the host
+  // passes the resolved instruction via env. Appended through
+  // before_agent_start so the model answers in the user's language.
+  const localeInstruction = process.env.PAGENT_LOCALE_INSTRUCTION ?? "";
+  if (localeInstruction) {
+    pi.on("before_agent_start", (event) => {
+      return { systemPrompt: `${event.systemPrompt}\n\n${localeInstruction}` };
+    });
+  }
+
   // -- 2. project trust ----------------------------------------------------
 
   pi.on("project_trust", (_event, _ctx): ProjectTrustEventResult => {

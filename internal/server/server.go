@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"os"
 	"path"
 	"path/filepath"
 	"strings"
@@ -38,6 +39,8 @@ type Server struct {
 	// semantic search (nil in minimal deployments)
 	search    *search.Indexer
 	embedPath string
+	// uiPrefsPath archives the UI language so the agent matches it
+	uiPrefsPath string
 
 	// stopCh is closed when the process begins shutting down; SSE handlers
 	// watch it so http.Server.Shutdown does not block on their open streams
@@ -59,7 +62,8 @@ func New(cfg config.Config, logger *slog.Logger, assets fs.FS, manager *agent.Ma
 		nas:       nas,
 		tosPath:   cfg.TOSConfigPath,
 		auto:      automation.NewStore(filepath.Join(cfg.DataDir, "automations.json")),
-		embedPath: filepath.Join(cfg.DataDir, "embed.cfg.json"),
+		embedPath:   filepath.Join(cfg.DataDir, "embed.cfg.json"),
+		uiPrefsPath: filepath.Join(cfg.DataDir, "ui.json"),
 		stopCh:    make(chan struct{}),
 	}
 
@@ -80,6 +84,8 @@ func New(cfg config.Config, logger *slog.Logger, assets fs.FS, manager *agent.Ma
 	}
 	s.registerChatRoutes(mux)
 	s.registerSearchRoutes(mux)
+	mux.HandleFunc("GET /api/ui-prefs", s.handleGetUiPrefs)
+	mux.HandleFunc("PUT /api/ui-prefs", s.handlePutUiPrefs)
 	// Unknown API routes answer with JSON, not with the SPA shell.
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
@@ -185,6 +191,50 @@ func (s *Server) handleBridgePolicy(w http.ResponseWriter, r *http.Request) {
 	}
 	v := s.policy.Load().Decide(req.Tool, req.Input)
 	writeJSON(w, http.StatusOK, v)
+}
+
+// handleGetUiPrefs returns the archived UI preferences (language).
+func (s *Server) handleGetUiPrefs(w http.ResponseWriter, _ *http.Request) {
+	var out struct {
+		Locale string `json:"locale"`
+	}
+	if data, err := os.ReadFile(s.uiPrefsPath); err == nil {
+		_ = json.Unmarshal(data, &out)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// handlePutUiPrefs archives UI preferences set in the web app.
+func (s *Server) handlePutUiPrefs(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Locale string `json:"locale"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4*1024)).Decode(&in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	switch in.Locale {
+	case "auto", "zh-CN", "en":
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "locale must be auto, zh-CN or en"})
+		return
+	}
+	data, _ := json.MarshalIndent(map[string]string{"locale": in.Locale}, "", "  ")
+	tmp := s.uiPrefsPath + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := os.Rename(tmp, s.uiPrefsPath); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	// the reply language rides on the pi child's env; bounce it so the next
+	// turn spawns with the new instruction
+	if s.manager != nil {
+		s.manager.Restart()
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true, "restarted": true})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

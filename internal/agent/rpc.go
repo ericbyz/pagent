@@ -72,6 +72,38 @@ type SpawnOptions struct {
 	AgentDir    string // pi's agent dir (models.json, settings)
 	Model       string // "provider/model" pin; empty lets pi pick its default
 	NoSession   bool   // fire-and-forget runs: leave no session files behind
+	DataDir     string // host state dir; reads ui.json for the reply language
+}
+
+// ReadUILocale returns the language preference archived by the web UI:
+// "auto", "zh-CN" or "en" ("" when unset/unreadable).
+func ReadUILocale(dataDir string) string {
+	if dataDir == "" {
+		return ""
+	}
+	data, err := os.ReadFile(filepath.Join(dataDir, "ui.json"))
+	if err != nil {
+		return ""
+	}
+	var v struct {
+		Locale string `json:"locale"`
+	}
+	if json.Unmarshal(data, &v) != nil {
+		return ""
+	}
+	return v.Locale
+}
+
+// localeInstruction renders the system-prompt tail that pins the reply
+// language; empty when the user follows the conversation language.
+func localeInstruction(locale string) string {
+	switch locale {
+	case "zh-CN":
+		return "Always respond in Simplified Chinese (简体中文), regardless of the language the user writes in."
+	case "en":
+		return "Always respond in English, regardless of the language the user writes in."
+	}
+	return ""
 }
 
 // Spawn starts a pi RPC child. The child outlives the calling context; use
@@ -117,6 +149,9 @@ func Spawn(o SpawnOptions, logger *slog.Logger) (*Session, error) {
 		"PAGENT_ROOT_DIR="+o.WorkDir,
 		"PI_OFFLINE=1", // no update checks or catalog refresh from pi.dev
 	)
+	if instr := localeInstruction(ReadUILocale(o.DataDir)); instr != "" {
+		cmd.Env = append(cmd.Env, "PAGENT_LOCALE_INSTRUCTION="+instr)
+	}
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -480,10 +515,11 @@ type Manager struct {
 	agentDir     string
 	hostURL      string
 	defaultModel string
+	dataDir      string
 	logger       *slog.Logger
 }
 
-func NewManager(piPath, bridgePath, sessionsDir, workDir, agentDir, hostURL, defaultModel string, logger *slog.Logger) *Manager {
+func NewManager(piPath, bridgePath, sessionsDir, workDir, agentDir, hostURL, defaultModel, dataDir string, logger *slog.Logger) *Manager {
 	return &Manager{
 		piPath:       piPath,
 		bridgePath:   bridgePath,
@@ -492,6 +528,7 @@ func NewManager(piPath, bridgePath, sessionsDir, workDir, agentDir, hostURL, def
 		agentDir:     agentDir,
 		hostURL:      hostURL,
 		defaultModel: defaultModel,
+		dataDir:      dataDir,
 		logger:       logger,
 	}
 }
@@ -628,6 +665,7 @@ func (m *Manager) Get() (*Session, error) {
 		HostURL:     m.hostURL,
 		AgentDir:    m.agentDir,
 		Model:       m.defaultModel,
+		DataDir:     m.dataDir,
 	}, m.logger)
 	if err != nil {
 		return nil, err

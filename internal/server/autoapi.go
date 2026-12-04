@@ -90,7 +90,7 @@ func (s *Server) handleAutomationsRun(w http.ResponseWriter, r *http.Request) {
 	sess, err := agent.Spawn(agent.SpawnOptions{
 		PiPath: s.cfg.PiBinary, BridgePath: s.cfg.BridgePath, SessionsDir: s.cfg.SessionsDir,
 		WorkDir: s.cfg.WorkDir, HostURL: s.hostURL(), AgentDir: s.cfg.AgentDir,
-		Model: cur.DefaultModelID(), NoSession: true,
+		Model: cur.DefaultModelID(), NoSession: true, DataDir: s.cfg.DataDir,
 	}, slog.Default())
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})

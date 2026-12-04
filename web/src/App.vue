@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 
 import { chat, clearChat, handleEvent, loadHistory, render, addUserMessage } from "./chat";
+import { i18n, initI18n, setLocale, t } from "./i18n";
 import SkillsView from "./SkillsView.vue";
 import SettingsView from "./SettingsView.vue";
 import FileBrowser from "./FileBrowser.vue";
@@ -35,7 +36,7 @@ const currentModel = ref("");
 const sessions = ref<{ id: string; path: string; title: string; current: boolean }[]>([]);
 const workdir = ref("");
 let es: EventSource | null = null;
-const crumbLabel = computed(() => ({ chat: "Chat", skills: "Skills", settings: "Settings", files: "Files", automations: "Automations" }[tab.value] ?? "Chat"));
+const crumbLabel = computed(() => ({ chat: t("navChat"), skills: t("navSkills"), settings: t("navSettings"), files: t("navFiles"), automations: t("navAuto") }[tab.value] ?? t("navChat")));
 
 // Restore persisted UI preferences on every page load. SettingsView edits
 // them; without this the theme would revert until its page was visited.
@@ -114,11 +115,11 @@ const POLICY_MODES: { mode: "read-only" | "balanced" | "full"; label: string }[]
   { mode: "balanced", label: "🤔 确认" },
   { mode: "read-only", label: "🔒 只读" },
 ];
-const MODE_HINT: Record<string, string> = {
-  "full": "读取自动 · 写入/删除需确认",
-  "balanced": "写入和未知工具先询问",
-  "read-only": "仅允许读取类操作",
-};
+const MODE_HINT = computed<Record<string, string>>(() => ({
+  "full": t("hintFull"),
+  "balanced": t("hintBalanced"),
+  "read-only": t("hintRO"),
+}));
 async function loadPolicy() {
   try {
     const resp = await fetch("/api/policy");
@@ -275,10 +276,11 @@ async function answerUI(id: string, value: unknown, cancelled = false) {
 }
 
 function toolLabel(status: string): string {
-  return { running: "running", ok: "done", error: "failed" }[status] ?? status;
+  return { running: t("toolRunning"), ok: t("toolDone"), error: t("toolFailed") }[status] ?? status;
 }
 
 onMounted(async () => {
+  await initI18n();
   connect();
   await loadHistory();
   await loadPolicy();
@@ -294,15 +296,15 @@ onBeforeUnmount(() => es?.close());
   <div class="app">
     <aside class="sidebar" :data-open="sidebarOpen">
       <div class="side-head"><span class="logo">p<span class="logo-dot">a</span>gent</span></div>
-      <button class="new-chat" @click="newChat"><span class="plus">＋</span> New chat</button>
+      <button class="new-chat" @click="newChat">{{ t("newChat") }}</button>
       <nav class="side-nav">
-        <button class="side-item" :data-active="tab === 'chat'" @click="tab = 'chat'; sidebarOpen = false">💬 Chat</button>
-        <button class="side-item" :data-active="tab === 'files'" @click="tab = 'files'; sidebarOpen = false">📁 Files</button>
-        <button class="side-item" :data-active="tab === 'skills'" @click="tab = 'skills'; sidebarOpen = false">🧩 Skills</button>
-        <button class="side-item" :data-active="tab === 'automations'" @click="tab = 'automations'; sidebarOpen = false">⏱ Automations</button>
+        <button class="side-item" :data-active="tab === 'chat'" @click="tab = 'chat'; sidebarOpen = false">{{ t("navChat") }}</button>
+        <button class="side-item" :data-active="tab === 'files'" @click="tab = 'files'; sidebarOpen = false">{{ t("navFiles") }}</button>
+        <button class="side-item" :data-active="tab === 'skills'" @click="tab = 'skills'; sidebarOpen = false">{{ t("navSkills") }}</button>
+        <button class="side-item" :data-active="tab === 'automations'" @click="tab = 'automations'; sidebarOpen = false">{{ t("navAuto") }}</button>
       </nav>
       <div class="side-sessions" v-if="sessions.length">
-        <div class="side-label">Conversations</div>
+        <div class="side-label">{{ t("conversations") }}</div>
         <div v-for="s in sessions" :key="s.path" class="session-row">
           <button
             class="side-item session" :data-active="s.current" :disabled="busySession === s.path"
@@ -315,7 +317,7 @@ onBeforeUnmount(() => es?.close());
         </div>
       </div>
       <div class="side-model" v-if="availableModels.length">
-        <label class="side-label">Model</label>
+        <label class="side-label">{{ t("model") }}</label>
         <p-select
           :model-value="currentModel"
           :options="availableModels.map((m) => ({ value: m, label: m }))"
@@ -324,8 +326,8 @@ onBeforeUnmount(() => es?.close());
         />
       </div>
       <div class="side-foot">
-        <span class="conn" :data-on="chat.connected">{{ chat.connected ? "online" : "offline" }}</span>
-        <button class="side-item" :data-active="tab === 'settings'" @click="tab = 'settings'; sidebarOpen = false">⚙ Settings</button>
+        <span class="conn" :data-on="chat.connected">{{ chat.connected ? t("online") : t("offline") }}</span>
+        <button class="side-item" :data-active="tab === 'settings'" @click="tab = 'settings'; sidebarOpen = false">{{ t("navSettings") }}</button>
       </div>
     </aside>
     <div class="sidebar-scrim" v-if="sidebarOpen" @click="sidebarOpen = false"></div>
@@ -347,23 +349,23 @@ onBeforeUnmount(() => es?.close());
         <div ref="listEl" class="list">
           <div v-if="chat.messages.length === 0 && chat.uiRequests.length === 0" class="empty">
             <div class="empty-logo">p<span>a</span>gent</div>
-            <p class="empty-tag">你的 NAS 智能助手 — 找文件、读日志、跑命令、定时干活</p>
+            <p class="empty-tag">{{ t("emptyTag") }}</p>
             <div class="suggest-grid" v-if="!notConfigured">
-              <button class="suggest" @click="send('帮我看看 NAS 上还有多少可用空间')">
-                <span class="s-ico">💾</span>还有多少可用空间？
+              <button class="suggest" @click="send(t('s1'))">
+                <span class="s-ico">💾</span>{{ t("s1") }}
               </button>
-              <button class="suggest" @click="send('workspace 目录里有什么？帮我总结一下')">
-                <span class="s-ico">📂</span>workspace 里有什么？
+              <button class="suggest" @click="send(t('s2'))">
+                <span class="s-ico">📂</span>{{ t("s2") }}
               </button>
-              <button class="suggest" @click="send('搜索一下和备份相关的文档')">
-                <span class="s-ico">🔎</span>语义搜索备份相关文档
+              <button class="suggest" @click="send(t('s3'))">
+                <span class="s-ico">🔎</span>{{ t("s3") }}
               </button>
-              <button class="suggest" @click="send('每天早上 9 点检查一次磁盘占用并发给我')">
-                <span class="s-ico">⏰</span>建一个每日巡检任务
+              <button class="suggest" @click="send(t('s4'))">
+                <span class="s-ico">⏰</span>{{ t("s4") }}
               </button>
             </div>
             <p v-if="notConfigured" class="empty-sub">
-              第一次使用？<button class="link" @click="tab = 'settings'">先配置一个模型</button>
+              {{ t("firstTime") }}<button class="link" @click="tab = 'settings'">{{ t("configureModel") }}</button>
             </p>
           </div>
 
@@ -375,9 +377,9 @@ onBeforeUnmount(() => es?.close());
               <div class="assistant-row">
                 <div class="avatar">p</div>
                 <div class="assistant-body">
-                  <details v-if="m.thinking" class="thinking"><summary>Thinking</summary><div>{{ m.thinking }}</div></details>
+                  <details v-if="m.thinking" class="thinking"><summary>{{ t("thinking") }}</summary><div>{{ m.thinking }}</div></details>
                   <div v-if="m.tools.length" class="tool-flow">
-                    <div class="flow-label">调用流程</div>
+                    <div class="flow-label">{{ t("toolFlow") }}</div>
                     <details v-for="t in m.tools" :key="t.toolCallId" class="tool" :data-status="t.status" :open="t.status === 'running' || undefined">
                       <summary>
                         <span class="tool-icon" :data-status="t.status">{{ t.status === "running" ? "⟳" : t.status === "error" ? "✕" : "✓" }}</span>
@@ -403,13 +405,13 @@ onBeforeUnmount(() => es?.close());
             <div class="confirm-msg">{{ r.message }}</div>
             <div class="confirm-actions">
               <template v-if="r.method === 'confirm'">
-                <button class="primary" @click="answerUI(r.id, true)">Allow</button>
-                <button class="ghost" @click="answerUI(r.id, false)">Deny</button>
+                <button class="primary" @click="answerUI(r.id, true)">{{ t("allow") }}</button>
+                <button class="ghost" @click="answerUI(r.id, false)">{{ t("deny") }}</button>
               </template>
               <template v-else-if="r.method === 'select'">
                 <button v-for="opt in r.options ?? []" :key="opt" class="ghost" @click="answerUI(r.id, opt)">{{ opt }}</button>
               </template>
-              <button class="ghost" @click="answerUI(r.id, undefined, true)">Cancel</button>
+              <button class="ghost" @click="answerUI(r.id, undefined, true)">{{ t("cancel") }}</button>
             </div>
           </div>
 
@@ -426,7 +428,7 @@ onBeforeUnmount(() => es?.close());
               v-model="input"
               :disabled="!chat.connected"
               rows="1"
-              placeholder="Message pagent…"
+              :placeholder="t('composerHint')"
               @keydown.enter.exact.prevent="send()"
               @input="autoGrow($event)"
             ></textarea>
@@ -439,10 +441,10 @@ onBeforeUnmount(() => es?.close());
               class="mode-chip" :data-on="policyMode === pm.mode"
               :title="MODE_HINT[pm.mode]"
               @click="setPolicy(pm.mode)"
-            >{{ pm.label }}</button>
+            >{{ pm.mode === "full" ? t("modeAuto") : pm.mode === "balanced" ? t("modeConfirm") : t("modeRO") }}</button>
             <span class="mode-hint">{{ MODE_HINT[policyMode] }}</span>
           </div>
-          <p class="foot-note">pagent may make mistakes.</p>
+          <p class="foot-note">{{ t("footnote") }}</p>
         </div>
       </template>
     </main>

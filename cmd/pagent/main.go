@@ -106,7 +106,7 @@ func serve(args []string) error {
 
 	hostURL := fmt.Sprintf("http://127.0.0.1:%d", cfg.Port)
 	manager := agent.NewManager(cfg.PiBinary, cfg.BridgePath, cfg.SessionsDir, cfg.WorkDir, cfg.AgentDir,
-		hostURL, model.DefaultModelID(), logger)
+		hostURL, model.DefaultModelID(), cfg.DataDir, logger)
 	nas := nasfs.NewService(cfg.WorkDir, nasRoots(cfg.FSRoots))
 	srv := server.New(cfg, logger, web.Dist(), manager, nas)
 
@@ -133,7 +133,7 @@ func serve(args []string) error {
 		sess, err := agent.Spawn(agent.SpawnOptions{
 			PiPath: cfg.PiBinary, BridgePath: cfg.BridgePath, SessionsDir: cfg.SessionsDir,
 			WorkDir: cfg.WorkDir, HostURL: hostURL, AgentDir: cfg.AgentDir,
-			Model: cur.DefaultModelID(), NoSession: true,
+			Model: cur.DefaultModelID(), NoSession: true, DataDir: cfg.DataDir,
 		}, logger)
 		if err != nil {
 			return "", err

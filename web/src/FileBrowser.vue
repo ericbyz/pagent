@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 
+import { t } from "./i18n";
+
 interface Entry {
   name: string;
   is_dir: boolean;
@@ -81,7 +83,7 @@ const TEXT_EXT = new Set([
 
 const crumbs = computed(() => {
   const parts = path.value.split("/").filter(Boolean);
-  const out: { name: string; path: string }[] = [{ name: "🖥️ NAS", path: "/" }];
+  const out: { name: string; path: string }[] = [{ name: t("navFiles").includes("文件") ? "🖥️ NAS" : "🖥️ NAS", path: "/" }];
   let acc = "";
   for (const p of parts) {
     acc += "/" + p;
@@ -260,9 +262,9 @@ onMounted(load);
         </template>
       </nav>
       <div class="fb-actions">
-        <button class="ghost" @click="startCreate">＋ 新建文件</button>
+        <button class="ghost" @click="startCreate">{{ t("newFile") }}</button>
         <label class="ghost upload-btn">
-          {{ uploading ? "上传中…" : "上传" }}
+          {{ uploading ? t("uploading") : t("upload") }}
           <input ref="fileInput" type="file" hidden @change="onUploadChange" />
         </label>
         <button class="ghost" @click="load">⟳</button>
@@ -271,18 +273,18 @@ onMounted(load);
 
     <div class="fb-search">
       <input
-        v-model="searchQ" class="s-input" placeholder="语义搜索：按内容含义查找文件…（回车搜索）"
+        v-model="searchQ" class="s-input" :placeholder="t('searchPlaceholder')"
         @keydown.enter="runSearch"
       />
       <button class="primary" :disabled="searching || !searchQ.trim()" @click="runSearch">
-        {{ searching ? "搜索中…" : "搜索" }}
+        {{ searching ? t("searching") : t("searchBtn") }}
       </button>
-      <button v-if="searchHits" class="ghost" @click="searchHits = null">清除</button>
+      <button v-if="searchHits" class="ghost" @click="searchHits = null">{{ t("clear") }}</button>
     </div>
     <p v-if="searchError" class="fb-error">{{ searchError }}</p>
 
     <div v-if="searchHits" class="fb-list">
-      <p v-if="!searchHits.length" class="fb-error">索引中没有匹配内容。</p>
+      <p v-if="!searchHits.length" class="fb-error">{{ t("noMatch") }}</p>
       <div v-for="h in searchHits" :key="h.path + h.score" class="fb-row search-hit" @click="openHit(h)">
         <div class="hit-main">
           <div class="hit-path">{{ h.path }}</div>
@@ -302,7 +304,7 @@ onMounted(load);
 
     <div class="fb-list" v-if="!preview && !searchHits">
       <div class="fb-head">
-        <span>名称</span><span>大小</span><span>修改时间</span><span></span>
+        <span>{{ t("colName") }}</span><span>{{ t("colSize") }}</span><span>{{ t("colMtime") }}</span><span></span>
       </div>
       <div v-for="e in entries" :key="e.name" class="fb-row" @dblclick="enter(e)">
         <button class="fb-name" @click="enter(e)">
