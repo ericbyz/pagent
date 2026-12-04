@@ -266,6 +266,11 @@ func (s *Server) handleChatUIResponse(w http.ResponseWriter, r *http.Request) {
 	if in.Cancelled {
 		msg["cancelled"] = true
 	} else {
+		// pi's protocol: confirm dialogs read "confirmed", select/input read
+		// "value" (docs/rpc-extension-ui.md); sending both covers every method
+		if b, ok := in.Value.(bool); ok {
+			msg["confirmed"] = b
+		}
 		msg["value"] = in.Value
 	}
 	if err := sess.SendRaw(msg); err != nil {

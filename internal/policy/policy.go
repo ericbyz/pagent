@@ -99,7 +99,9 @@ func toolClass(tool string) string {
 		return "mutating"
 	case strings.HasPrefix(tool, "pagent_fs_read") ||
 		tool == "pagent_fs_list" || tool == "pagent_fs_usage" ||
-		tool == "pagent_search" || tool == "pagent_host_info":
+		tool == "pagent_search" || tool == "pagent_host_info" ||
+		strings.HasPrefix(tool, "pagent_tos_"):
+		// TOS tools are whitelisted read-only system queries
 		return "read"
 	case strings.HasPrefix(tool, "pagent_fs_remove"):
 		return "destructive"
