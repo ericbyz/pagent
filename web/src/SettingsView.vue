@@ -555,19 +555,19 @@ onMounted(async () => {
       <template v-else-if="active === 'policy'">
         <section class="s-section">
           <h2>安全与策略</h2>
-          <p class="s-desc">控制 agent 使用工具的权限级别。写操作和删除在所有级别下都会请求用户确认。</p>
+          <p class="s-desc">控制 agent 使用工具的权限级别。拒绝清单在任何级别下都优先生效。</p>
           <div class="s-card">
             <div class="s-row">
               <div class="s-info">
                 <div class="s-title">策略级别</div>
-                <div class="s-sub">read-only：只允许读取；balanced：写入需确认（推荐）；full：除拒绝清单外全部放行。</div>
+                <div class="s-sub">自动：工具直接执行，不打断对话（推荐）；确认：写入和未知工具先询问；只读：仅允许读取。</div>
               </div>
               <p-select
                 :model-value="policyForm.preset"
                 :options="[
-                  { value: 'read-only', label: 'read-only（只读）' },
-                  { value: 'balanced', label: 'balanced（均衡）' },
-                  { value: 'full', label: 'full（完全控制）' },
+                  { value: 'full', label: '⚡ 自动（推荐）' },
+                  { value: 'balanced', label: '🤔 确认模式' },
+                  { value: 'read-only', label: '🔒 只读' },
                 ]"
                 @update:model-value="policyForm.preset = $event"
               />

@@ -18,7 +18,8 @@ type Config struct {
 	Port int `json:"port"`
 	// DataDir is the writable state directory.
 	DataDir string `json:"data_dir"`
-	// PolicyPreset is one of "read-only", "balanced" (default), "full".
+	// PolicyPreset is one of "read-only", "balanced", "full" (default).
+	// "full" is the auto mode: tools run without confirmation dialogs.
 	PolicyPreset string `json:"policy_preset,omitempty"`
 	// PolicyAllow / PolicyDeny are exact tool-name overrides applied on top
 	// of the preset (deny wins over allow).
@@ -124,6 +125,16 @@ func Load(path string) (Config, error) {
 	}
 	if cfg.SessionsDir == "" {
 		cfg.SessionsDir = DefaultDataDir + "/sessions"
+	}
+	if len(cfg.FSRoots) == 0 {
+		// a NAS assistant should at least see the home trees and the TOS
+		// storage volume read-only; writes stay fenced to the workdir
+		cfg.FSRoots = []FSRoot{{Path: "/home", Mode: "ro"}, {Path: "/Volume1", Mode: "ro"}}
+	}
+	if cfg.PolicyPreset == "" {
+		// auto mode by default: no confirmation dialogs unless the user
+		// switches presets in Settings (deny-list always wins)
+		cfg.PolicyPreset = "full"
 	}
 	if cfg.TOSConfigPath == "" {
 		cfg.TOSConfigPath = DefaultDataDir + "/tos.cfg.json"
