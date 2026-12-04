@@ -20,6 +20,7 @@ import (
 	"github.com/ericbyz/pagent/internal/config"
 	"github.com/ericbyz/pagent/internal/nasfs"
 	"github.com/ericbyz/pagent/internal/policy"
+	"github.com/ericbyz/pagent/internal/search"
 	"github.com/ericbyz/pagent/internal/version"
 )
 
@@ -33,6 +34,10 @@ type Server struct {
 	tosPath   string
 	auto      *automation.Store
 	handler   http.Handler
+
+	// semantic search (nil in minimal deployments)
+	search    *search.Indexer
+	embedPath string
 
 	// stopCh is closed when the process begins shutting down; SSE handlers
 	// watch it so http.Server.Shutdown does not block on their open streams
@@ -54,6 +59,7 @@ func New(cfg config.Config, logger *slog.Logger, assets fs.FS, manager *agent.Ma
 		nas:       nas,
 		tosPath:   cfg.TOSConfigPath,
 		auto:      automation.NewStore(filepath.Join(cfg.DataDir, "automations.json")),
+		embedPath: filepath.Join(cfg.DataDir, "embed.cfg.json"),
 		stopCh:    make(chan struct{}),
 	}
 
@@ -73,6 +79,7 @@ func New(cfg config.Config, logger *slog.Logger, assets fs.FS, manager *agent.Ma
 		s.registerAutomationRoutes(mux)
 	}
 	s.registerChatRoutes(mux)
+	s.registerSearchRoutes(mux)
 	// Unknown API routes answer with JSON, not with the SPA shell.
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})

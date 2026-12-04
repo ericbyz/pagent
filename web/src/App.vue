@@ -184,6 +184,26 @@ async function loadSessions() {
   } catch { /* ignore */ }
 }
 
+async function renameSession(s: { path: string; title: string }) {
+  const name = window.prompt("Rename conversation", s.title);
+  if (!name || !name.trim()) return;
+  busySession.value = s.path;
+  try {
+    const resp = await fetch("/api/chat/session/rename", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: s.path, name: name.trim() }),
+    });
+    if (!resp.ok) {
+      const e = await resp.json().catch(() => ({ error: resp.statusText }));
+      alert(e.error || "rename failed");
+    }
+  } finally {
+    busySession.value = "";
+    await loadSessions();
+  }
+}
+
 async function deleteSession(path: string) {
   busySession.value = path;
   await fetch("/api/chat/sessions?path=" + encodeURIComponent(path), { method: "DELETE" });
@@ -253,6 +273,8 @@ onBeforeUnmount(() => es?.close());
             class="side-item session" :data-active="s.current" :disabled="busySession === s.path"
             @click="switchSession(s.path)" :title="s.title"
           >{{ s.title }}</button>
+          <button class="session-del" :title="'Rename conversation'" :disabled="busySession === s.path"
+            @click.stop="renameSession(s)">✎</button>
           <button class="session-del" :title="'Delete conversation'" :disabled="busySession === s.path"
             @click.stop="deleteSession(s.path)">✕</button>
         </div>

@@ -22,6 +22,51 @@ const uploading = ref(false);
 const uploadTarget = ref("");
 const fileInput = ref<HTMLInputElement | null>(null);
 
+interface SearchHit {
+  path: string;
+  score: number;
+  text: string;
+  mtime: number;
+}
+
+const searchQ = ref("");
+const searching = ref(false);
+const searchHits = ref<SearchHit[] | null>(null);
+const searchError = ref("");
+
+async function runSearch() {
+  const q = searchQ.value.trim();
+  if (!q) { searchHits.value = null; return; }
+  searching.value = true;
+  searchError.value = "";
+  try {
+    const resp = await fetch("/api/search?q=" + encodeURIComponent(q) + "&limit=20");
+    const body = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      searchError.value = body.error ?? ("HTTP " + resp.status);
+      searchHits.value = null;
+    } else {
+      searchHits.value = body;
+    }
+  } catch (e) {
+    searchError.value = String(e);
+  } finally {
+    searching.value = false;
+  }
+}
+
+function openHit(h: SearchHit) {
+  const name = h.path.split("/").pop() ?? h.path;
+  preview.value = { name, path: h.path, content: "", writable: false, saving: false };
+  previewError.value = "";
+  fetch("/api/fs/read?path=" + encodeURIComponent(h.path))
+    .then(async (resp) => {
+      const body = await resp.json().catch(() => ({}));
+      if (!resp.ok) { previewError.value = body.error ?? ("HTTP " + resp.status); return; }
+      if (preview.value && preview.value.path === h.path) preview.value.content = body.content ?? "";
+    });
+}
+
 function onUploadChange(e: Event) {
   const input = e.target as HTMLInputElement;
   const f = input.files?.[0];
@@ -224,6 +269,29 @@ onMounted(load);
       </div>
     </div>
 
+    <div class="fb-search">
+      <input
+        v-model="searchQ" class="s-input" placeholder="语义搜索：按内容含义查找文件…（回车搜索）"
+        @keydown.enter="runSearch"
+      />
+      <button class="primary" :disabled="searching || !searchQ.trim()" @click="runSearch">
+        {{ searching ? "搜索中…" : "搜索" }}
+      </button>
+      <button v-if="searchHits" class="ghost" @click="searchHits = null">清除</button>
+    </div>
+    <p v-if="searchError" class="fb-error">{{ searchError }}</p>
+
+    <div v-if="searchHits" class="fb-list">
+      <p v-if="!searchHits.length" class="fb-error">索引中没有匹配内容。</p>
+      <div v-for="h in searchHits" :key="h.path + h.score" class="fb-row search-hit" @click="openHit(h)">
+        <div class="hit-main">
+          <div class="hit-path">{{ h.path }}</div>
+          <div class="hit-snip">{{ h.text.slice(0, 160).replace(/\s+/g, " ") }}</div>
+        </div>
+        <span class="hit-score">{{ (h.score * 100).toFixed(0) }}%</span>
+      </div>
+    </div>
+
     <div v-if="creating" class="create-row">
       <input v-model="newName" class="s-input" placeholder="新文件名，如 notes.md" @keydown.enter="createFile" />
       <button class="primary" @click="createFile">创建</button>
@@ -232,7 +300,7 @@ onMounted(load);
 
     <p v-if="error" class="fb-error">{{ error }}</p>
 
-    <div class="fb-list" v-if="!preview">
+    <div class="fb-list" v-if="!preview && !searchHits">
       <div class="fb-head">
         <span>名称</span><span>大小</span><span>修改时间</span><span></span>
       </div>
@@ -273,6 +341,12 @@ onMounted(load);
 
 <style scoped>
 .fb { flex: 1; display: flex; flex-direction: column; min-height: 0; gap: .6rem; }
+.fb-search { display: flex; gap: .5rem; margin: .6rem 0; }
+.fb-search .s-input { flex: 1; }
+.hit-main { flex: 1; min-width: 0; text-align: left; }
+.hit-path { font-weight: 600; font-size: .9rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hit-snip { color: var(--muted); font-size: .82rem; margin-top: .15rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hit-score { color: var(--accent); font-size: .8rem; font-weight: 600; }
 .fb-toolbar { display: flex; align-items: center; justify-content: space-between; gap: .8rem; flex-wrap: wrap; }
 .crumbs { display: flex; align-items: center; gap: .2rem; flex-wrap: wrap; font-size: .9rem; }
 .crumb { padding: .15rem .4rem; border-radius: .4rem; color: var(--accent); }

@@ -58,6 +58,12 @@ export class HostClient {
     return this.get<T>(`/api/fs/${op}?${qs}`);
   }
 
+  /** Semantic search over the host's embedding index. */
+  async search<T = Record<string, unknown>>(query: Record<string, string>): Promise<T> {
+    const qs = new URLSearchParams(query).toString();
+    return this.get<T>(`/api/search?${qs}`);
+  }
+
   private async get<T>(path: string): Promise<T> {
     const resp = await this.fetchWithTimeout(path, { method: "GET" });
     return this.parse<T>(resp);

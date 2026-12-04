@@ -576,6 +576,20 @@ func (m *Manager) RenameSession(name string) error {
 	return s.RenameSession(nil, name)
 }
 
+// RenameSessionPath renames a persisted conversation. Renaming one that is
+// not currently loaded switches the live child to it first, because pi's
+// set_session_name applies to the loaded session.
+func (m *Manager) RenameSessionPath(path, name string) error {
+	cur := m.CurrentID()
+	target := SessionIDFromPath(path)
+	if cur == "" || target == "" || cur != target {
+		if err := m.SwitchTo(path); err != nil {
+			return err
+		}
+	}
+	return m.RenameSession(name)
+}
+
 // RemoveSession deletes a persisted conversation; if it is the live one the
 // child is reset to a fresh session first.
 func (m *Manager) RemoveSession(path string) error {

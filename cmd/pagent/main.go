@@ -24,6 +24,7 @@ import (
 	"github.com/ericbyz/pagent/internal/config"
 	"github.com/ericbyz/pagent/internal/modelcfg"
 	"github.com/ericbyz/pagent/internal/nasfs"
+	"github.com/ericbyz/pagent/internal/search"
 	"github.com/ericbyz/pagent/internal/server"
 	"github.com/ericbyz/pagent/internal/version"
 	"github.com/ericbyz/pagent/web"
@@ -109,6 +110,15 @@ func serve(args []string) error {
 	nas := nasfs.NewService(cfg.WorkDir, nasRoots(cfg.FSRoots))
 	srv := server.New(cfg, logger, web.Dist(), manager, nas)
 
+	// semantic search: index the workdir plus every configured shared root
+	var roots []string
+	for _, r := range cfg.FSRoots {
+		roots = append(roots, r.Path)
+	}
+	ix := search.New(filepath.Join(cfg.DataDir, "search.db"),
+		filepath.Join(cfg.DataDir, "embed.cfg.json"), cfg.WorkDir, roots, logger)
+	srv.SetSearch(ix)
+
 	// scheduled agent prompts (Settings → 自动化): run due tasks on start
 	// and every minute afterwards.
 	autoStore := automation.NewStore(filepath.Join(cfg.DataDir, "automations.json"))
@@ -136,6 +146,7 @@ func serve(args []string) error {
 	// lifecycle), so stop cleanly on the first signal.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	ix.Start(ctx) // background semantic indexing
 	automation.NewScheduler(autoStore, runner).Start(ctx)
 	return srv.Run(ctx)
 }

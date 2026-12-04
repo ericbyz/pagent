@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"time"
 )
@@ -16,6 +17,27 @@ func main() {
 	port := flag.Int("port", 8099, "listen port")
 	reply := flag.String("reply", "Hello from the stub model! I can confirm the pagent chat pipeline works end to end.", "reply text")
 	flag.Parse()
+
+	// /v1/embeddings: deterministic bag-of-character-bigrams vectors (dim 64)
+	// so index/retrieve plumbing is testable without a real embedding model.
+	http.HandleFunc("/v1/embeddings", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model string   `json:"model"`
+			Input []string `json:"input"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		out := make([]map[string]any, 0, len(body.Input))
+		for i, s := range body.Input {
+			v := stubEmbed(s)
+			fs := make([]float64, len(v))
+			for j, f := range v {
+				fs[j] = float64(f)
+			}
+			out = append(out, map[string]any{"index": i, "embedding": fs})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": out})
+	})
 
 	http.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -56,4 +78,29 @@ func splitWords(s string) []string {
 		}
 	}
 	return out
+}
+
+// stubEmbed maps text into a fixed 64-dim vector from character bigram
+// hashes, L2-normalised. Semantically meaningless but deterministic and
+// collision-tolerant enough to exercise ranking.
+func stubEmbed(s string) []float32 {
+	v := make([]float32, 64)
+	rs := []rune(s)
+	for i := 0; i+1 < len(rs); i++ {
+		h := (int(rs[i])*31 + int(rs[i+1])*17) % (64 * 97)
+		v[h%64] += 1
+	}
+	var norm float64
+	for _, f := range v {
+		norm += float64(f) * float64(f)
+	}
+	norm = math.Sqrt(norm)
+	if norm == 0 {
+		v[0] = 1
+		return v
+	}
+	for i := range v {
+		v[i] /= float32(norm)
+	}
+	return v
 }

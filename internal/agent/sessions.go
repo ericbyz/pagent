@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -26,6 +27,7 @@ type SessionInfo struct {
 type sessionHeader struct {
 	Type string `json:"type"`
 	ID   string `json:"id"`
+	Name string `json:"name"` // display name set via set_session_name
 }
 
 type sessionMessage struct {
@@ -39,8 +41,18 @@ type sessionMessage struct {
 	} `json:"message"`
 }
 
-// scanSession reads one JSONL file: header id + first user text as title.
-// Only the first 64 KiB are read — long sessions must not slow listing.
+type sessionInfoLine struct {
+	Type string `json:"type"`
+	Name string `json:"name"`
+}
+
+// scanMaxBytes bounds how much of a session file listing reads; long
+// sessions must not slow the sidebar.
+const scanMaxBytes = 512 * 1024
+
+// scanSession reads one JSONL file: header id, first user text as fallback
+// title, and any session_info rename line (pi appends it at the end, it
+// does not rewrite the header).
 func scanSession(path string) (SessionInfo, bool) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -48,22 +60,36 @@ func scanSession(path string) (SessionInfo, bool) {
 	}
 	defer f.Close()
 
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 32*1024), 64*1024)
+	sc := bufio.NewScanner(io.LimitReader(f, scanMaxBytes))
+	sc.Buffer(make([]byte, 32*1024), 256*1024)
 	info := SessionInfo{Path: path}
 	gotHeader := false
-	for sc.Scan() && sc.Bytes()[0] == '{' {
+	for sc.Scan() {
+		line := sc.Bytes()
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
 		if !gotHeader {
 			var h sessionHeader
-			if err := json.Unmarshal(sc.Bytes(), &h); err != nil || h.Type != "session" {
+			if err := json.Unmarshal(line, &h); err != nil || h.Type != "session" {
 				return SessionInfo{}, false // not a session file
 			}
 			info.ID = h.ID
+			info.Title = strings.TrimSpace(h.Name) // header name (newer pi)
 			gotHeader = true
 			continue
 		}
+		// rename marker: keep the last non-empty name seen
+		var si sessionInfoLine
+		if json.Unmarshal(line, &si) == nil && si.Type == "session_info" && strings.TrimSpace(si.Name) != "" {
+			info.Title = strings.TrimSpace(si.Name)
+			continue
+		}
+		if info.Title != "" {
+			continue // renamed already; no need to mine the first prompt
+		}
 		var m sessionMessage
-		if err := json.Unmarshal(sc.Bytes(), &m); err != nil {
+		if err := json.Unmarshal(line, &m); err != nil {
 			continue
 		}
 		if m.Type == "message" && m.Message.Role == "user" {
@@ -77,7 +103,6 @@ func scanSession(path string) (SessionInfo, bool) {
 					break
 				}
 			}
-			break // title found; stop reading
 		}
 	}
 	if !gotHeader {
@@ -87,6 +112,16 @@ func scanSession(path string) (SessionInfo, bool) {
 		info.Title = "(empty conversation)"
 	}
 	return info, true
+}
+
+// SessionIDFromPath reads just the session header line and returns the id
+// ("" when the file is not a pi session).
+func SessionIDFromPath(path string) string {
+	info, ok := scanSession(path)
+	if !ok {
+		return ""
+	}
+	return info.ID
 }
 
 // ListSessions scans dir for *.jsonl conversations, newest first, marking

@@ -54,7 +54,8 @@ func toolClass(tool string) string {
 	case slices.Contains(confirmTools, tool):
 		return "mutating"
 	case strings.HasPrefix(tool, "pagent_fs_read") ||
-		tool == "pagent_fs_list" || tool == "pagent_fs_usage":
+		tool == "pagent_fs_list" || tool == "pagent_fs_usage" ||
+		tool == "pagent_search":
 		return "read"
 	case strings.HasPrefix(tool, "pagent_fs_remove"):
 		return "destructive"

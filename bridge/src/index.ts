@@ -137,6 +137,52 @@ export default function pagentBridge(pi: ExtensionAPI) {
     });
   }
 
+  // semantic search over the indexed NAS trees (host does embedding + ranking)
+  pi.registerTool({
+    name: "pagent_search",
+    label: "semantic search",
+    description:
+      "Search files across the NAS (the managed directory and configured shared " +
+      "roots) by MEANING, not by filename — e.g. 'backup retention policy' finds " +
+      "documents about that topic even without those words. Requires the host to " +
+      "have an embedding model configured; falls back with an error otherwise.",
+    parameters: {
+      type: "object",
+      properties: {
+        q: { type: "string", description: "Natural-language search query" },
+        limit: { type: "number", description: "Max results (default 8, max 50)" },
+      },
+      required: ["q"],
+    } as unknown as TSchema,
+    annotations: { readOnlyHint: true },
+    async execute(_toolCallId, params) {
+      try {
+        const hits = await host.search<{ path: string; score: number; text: string }[]>({
+          q: String((params as Record<string, unknown>).q ?? ""),
+          limit: String((params as Record<string, unknown>).limit ?? 8),
+        });
+        if (hits.length === 0) {
+          return { content: [{ type: "text", text: "no matches in the index" }], details: undefined };
+        }
+        const lines = hits.map(
+          (h, i) =>
+            `${i + 1}. ${h.path} (score ${h.score.toFixed(3)})\n   ` +
+            h.text.slice(0, 200).replace(/\s+/g, " "),
+        );
+        return {
+          content: [{ type: "text", text: lines.join("\n") }],
+          details: undefined,
+        };
+      } catch (err) {
+        return {
+          content: [{ type: "text", text: `pagent search error: ${String(err)}` }],
+          details: undefined,
+          isError: true,
+        };
+      }
+    },
+  });
+
   // -- diagnostics ---------------------------------------------------------
 
   pi.registerCommand("pagent-status", {

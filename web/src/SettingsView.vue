@@ -36,6 +36,7 @@ const navGroups = computed(() => {
       label: "Agent 能力",
       items: [
         { key: "policy", label: "安全与策略", icon: "🛡️" },
+        { key: "search", label: "语义搜索", icon: "🔎" },
         { key: "skills-link", label: "技能", icon: "🧩", link: true },
       ],
     },
@@ -268,9 +269,83 @@ async function save() {
   }
 }
 
+// ---- semantic search (embedding model + index status) ----
+interface EmbedCfg { base_url: string; api_key: string; model: string }
+interface SearchStatus { files: number; chunks: number; running: boolean; last_error: string }
+
+const EMBED_PRESETS: { name: string; logo: string; color: string; base_url: string; model: string }[] = [
+  { name: "SiliconFlow", logo: "S", color: "#7c3aed", base_url: "https://api.siliconflow.cn/v1", model: "BAAI/bge-m3" },
+  { name: "智谱 GLM", logo: "Z", color: "#3859ff", base_url: "https://open.bigmodel.cn/api/paas/v4", model: "embedding-3" },
+  { name: "Ollama 本地", logo: "O", color: "#111827", base_url: "http://127.0.0.1:11434/v1", model: "nomic-embed-text" },
+];
+
+const embed = ref<EmbedCfg>({ base_url: "", api_key: "", model: "" });
+const embedKeySet = ref(false);
+const embedSaving = ref(false);
+const embedFlash = ref("");
+const embedError = ref("");
+const searchStatus = ref<SearchStatus | null>(null);
+const reindexing = ref(false);
+
+async function loadEmbed() {
+  try {
+    const resp = await fetch("/api/embed");
+    if (!resp.ok) return;
+    const cfg = await resp.json();
+    embed.value = { base_url: cfg.base_url ?? "", api_key: "", model: cfg.model ?? "" };
+    embedKeySet.value = Boolean(cfg.key_set);
+  } catch { /* offline */ }
+  void refreshSearchStatus();
+}
+
+async function saveEmbed() {
+  embedSaving.value = true;
+  embedError.value = "";
+  embedFlash.value = "";
+  try {
+    const resp = await fetch("/api/embed", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(embed.value),
+    });
+    if (!resp.ok) {
+      const j = await resp.json().catch(() => ({}));
+      embedError.value = j.error ?? ("HTTP " + resp.status);
+      return;
+    }
+    embedFlash.value = "已保存，正在后台重建索引";
+    await loadEmbed();
+  } finally {
+    embedSaving.value = false;
+    window.setTimeout(() => { embedFlash.value = ""; }, 4000);
+  }
+}
+
+function applyEmbedPreset(pr: { base_url: string; model: string }) {
+  embed.value.base_url = pr.base_url;
+  embed.value.model = pr.model;
+}
+
+async function refreshSearchStatus() {
+  try {
+    const resp = await fetch("/api/search/status");
+    if (resp.ok) searchStatus.value = await resp.json();
+  } catch { /* offline */ }
+}
+
+async function reindex() {
+  reindexing.value = true;
+  try {
+    await fetch("/api/search/reindex", { method: "POST" });
+    window.setTimeout(refreshSearchStatus, 1500);
+  } finally {
+    window.setTimeout(() => { reindexing.value = false; }, 800);
+  }
+}
+
 onMounted(async () => {
   loadUiPrefs();
-  await Promise.all([loadModels(), loadTOS(), loadPolicy(), loadVersion()]);
+  await Promise.all([loadModels(), loadTOS(), loadPolicy(), loadVersion(), loadEmbed()]);
 });
 </script>
 
@@ -509,6 +584,75 @@ onMounted(async () => {
         </section>
       </template>
 
+      <!-- 语义搜索 -->
+      <template v-else-if="active === 'search'">
+        <section class="s-section">
+          <h2>嵌入模型</h2>
+          <p class="s-desc">
+            语义搜索用一个 embedding 模型把文件内容变成向量后建索引，支持"按含义找文件"。
+            与聊天模型相互独立；推荐 SiliconFlow / 智谱 或本地 Ollama。
+          </p>
+          <div class="s-card">
+            <div class="preset-grid">
+              <button
+                v-for="pr in EMBED_PRESETS" :key="pr.name" class="preset-card" type="button"
+                @click="applyEmbedPreset(pr)"
+              >
+                <span class="preset-logo" :style="{ background: pr.color }">{{ pr.logo }}</span>
+                <span class="preset-name">{{ pr.name }}</span>
+                <span class="preset-model">{{ pr.model }}</span>
+              </button>
+            </div>
+            <div class="s-row">
+              <div class="s-info"><div class="s-title">API 地址</div><div class="s-sub">OpenAI 兼容 embeddings 端点的基础地址。</div></div>
+              <input class="s-input" v-model="embed.base_url" placeholder="https://api.siliconflow.cn/v1" />
+            </div>
+            <div class="s-row">
+              <div class="s-info">
+                <div class="s-title">API Key</div>
+                <div class="s-sub">{{ embedKeySet ? "已保存密钥，留空沿用。" : "本地 Ollama 可留空。" }}</div>
+              </div>
+              <input class="s-input" v-model="embed.api_key" type="password" placeholder="留空沿用已存值" />
+            </div>
+            <div class="s-row">
+              <div class="s-info"><div class="s-title">模型</div><div class="s-sub">如 BAAI/bge-m3、embedding-3、nomic-embed-text。</div></div>
+              <input class="s-input" v-model="embed.model" placeholder="BAAI/bge-m3" />
+            </div>
+            <div class="s-actions">
+              <span v-if="embedFlash" class="flash">{{ embedFlash }}</span>
+              <span v-if="embedError" class="err">{{ embedError }}</span>
+              <button class="primary" :disabled="embedSaving" @click="saveEmbed">
+                {{ embedSaving ? "保存中…" : "保存并重建索引" }}
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <section class="s-section">
+          <h2>索引状态</h2>
+          <p class="s-desc">后台每小时自动增量更新；也可手动重建。</p>
+          <div class="s-card">
+            <div class="s-row">
+              <div class="s-info">
+                <div class="s-title">已索引</div>
+                <div class="s-sub">
+                  {{ searchStatus ? (searchStatus.chunks + " 个文本块 / " + searchStatus.files + " 个文件") : "—" }}
+                </div>
+              </div>
+              <span class="s-badge" :data-on="searchStatus?.running">{{ searchStatus?.running ? "索引中…" : "空闲" }}</span>
+            </div>
+            <div class="s-row" v-if="searchStatus?.last_error">
+              <div class="s-info"><div class="s-title">上次错误</div><div class="s-sub">{{ searchStatus.last_error }}</div></div>
+            </div>
+            <div class="s-actions">
+              <button class="ghost" :disabled="reindexing || !searchStatus?.running && !searchStatus" @click="reindex">
+                {{ reindexing ? "已触发…" : "手动重建索引" }}
+              </button>
+            </div>
+          </div>
+        </section>
+      </template>
+
       <!-- 关于 -->
       <template v-else-if="active === 'about'">
         <section class="s-section">
@@ -627,6 +771,8 @@ onMounted(async () => {
     }
     .prov-name { font-weight: 600; font-size: .92rem; display: flex; align-items: center; gap: .45rem; min-width: 0; }
     .def-badge { font-size: .66rem; color: var(--accent); border: 1px solid var(--accent); border-radius: 999px; padding: 0 .45rem; font-weight: 400; }
+    .s-badge { font-size: .75rem; color: var(--muted); border: 1px solid var(--border, #d0d0d0); border-radius: 999px; padding: .1rem .6rem; }
+    .s-badge[data-on="true"] { color: var(--accent); border-color: var(--accent); }
     .nokey { font-size: .66rem; color: var(--warn); border: 1px solid var(--warn); border-radius: 999px; padding: 0 .45rem; font-weight: 400; }
     .prov-model { flex: 1; font-size: .8rem; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; }
     .prov-ops { display: flex; gap: .3rem; }

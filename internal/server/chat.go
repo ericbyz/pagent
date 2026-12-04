@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/ericbyz/pagent/internal/agent"
@@ -24,6 +25,7 @@ func (s *Server) registerChatRoutes(mux *http.ServeMux) {
 		s.registerTOSRoutes(mux)
 	}
 	mux.HandleFunc("POST /api/chat/session/switch", s.handleChatSessionSwitch)
+	mux.HandleFunc("POST /api/chat/session/rename", s.handleChatSessionRename)
 	mux.HandleFunc("GET /api/chat/events", s.handleChatEvents)
 	mux.HandleFunc("POST /api/chat/prompt", s.handleChatPrompt)
 	mux.HandleFunc("POST /api/chat/abort", s.handleChatAbort)
@@ -286,6 +288,44 @@ func (s *Server) handleChatSessionDelete(w http.ResponseWriter, r *http.Request)
 	}
 	if err := s.manager.RemoveSession(path); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// handleChatSessionRename renames a persisted conversation. Renaming a
+// non-current session switches the live child to it first (pi names the
+// loaded session); path omitted renames the live conversation. The client
+// reloads the list and the chat view.
+func (s *Server) handleChatSessionRename(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Path string `json:"path"`
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	in.Name = strings.TrimSpace(in.Name)
+	if in.Name == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing name"})
+		return
+	}
+	if len(in.Name) > 80 {
+		in.Name = in.Name[:80]
+	}
+	if s.manager == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "chat not available"})
+		return
+	}
+	var err error
+	if in.Path == "" {
+		err = s.manager.RenameSession(in.Name)
+	} else {
+		err = s.manager.RenameSessionPath(in.Path, in.Name)
+	}
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
