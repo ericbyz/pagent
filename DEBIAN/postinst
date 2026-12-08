@@ -38,8 +38,14 @@ if [ ! -f "${DATA_DIR}/config.json" ]; then
     fi
 fi
 
+# The service user must ALWAYS be able to read the config: make it
+# world-readable (no secrets in it — keys live in models.cfg.json, which the
+# app itself writes as pagent) instead of depending on chown succeeding.
 chown -R "${APPID}:${APPID}" "${APP_DIR}" 2>/dev/null || true
-chmod 640 "${DATA_DIR}/config.json" 2>/dev/null || true
+chmod 644 "${DATA_DIR}/config.json" 2>/dev/null || true
+# the data tree must at least be traversable for the service user even when
+# the chown above is blocked by the installer environment
+chmod 755 "${DATA_DIR}" 2>/dev/null || true
 
 # systemd unit: install into the system dir (idempotent with the App Center
 # installer, cleaned up in postrm)
