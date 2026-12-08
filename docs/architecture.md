@@ -43,7 +43,7 @@ pi 不预装 Node（独立二进制内嵌 Bun）；宿主与 pi 之间只有两�
 /usr/local/pagent/bridge/…          编译后的扩展
 /usr/local/pagent/{config.ini,pagent.lang,pagent.env,images/,init.d/,packaging-extras/}
 /etc/pagent/config.json             首装种子（postinst，640）
-/var/lib/pagent                     状态目录（sessions、已装技能、pi-home）
+/usr/local/pagent/data                     状态目录（sessions、已装技能、pi-home）
 ```
 
 systemd 单元遵循 TOS 约束：专用用户、NoNewPrivileges、ProtectSystem=strict、

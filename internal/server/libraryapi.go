@@ -1,0 +1,216 @@
+package server
+
+import (
+	"encoding/json"
+	"net/http"
+	"path/filepath"
+	"strings"
+
+	"github.com/ericbyz/pagent/internal/library"
+	"github.com/ericbyz/pagent/internal/nasfs"
+	"github.com/ericbyz/pagent/internal/search"
+)
+
+// SetLibraryPath points the server at the library roots state file
+// (data/library.json). Called by cmd/pagent before Run.
+func (s *Server) SetLibraryPath(path string) { s.libraryPath = path }
+
+// absPath reports whether p is an absolute path on any platform we run on:
+// POSIX (/Volume1/x) or a Windows drive letter (C:/x).
+func absPath(p string) bool {
+	if p == "" || p == "/" {
+		return false
+	}
+	if strings.HasPrefix(p, "/") {
+		return true
+	}
+	if len(p) >= 2 && p[1] == ':' && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) {
+		return true
+	}
+	return false
+}
+
+// registerLibraryRoutes wires the AI library page: shared-folder picker,
+// manifest browsing and search status live here.
+func (s *Server) registerLibraryRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/library", s.handleLibraryList)
+	mux.HandleFunc("GET /api/library/roots", s.handleLibraryGetRoots)
+	mux.HandleFunc("PUT /api/library/roots", s.handleLibraryPutRoots)
+}
+
+// tosShare is one row of the TOS shared-folder list.
+type tosShare struct {
+	Name      string `json:"name"`
+	Path      string `json:"path"`
+	Encrypted bool   `json:"encrypted"`
+	Hidden    bool   `json:"hidden"`
+	Selected  bool   `json:"selected"`
+}
+
+// handleLibraryGetRoots lists the TOS shared folders with the current
+// selection flags. Requires the TOS bridge (pagent only runs on TOS).
+func (s *Server) handleLibraryGetRoots(w http.ResponseWriter, _ *http.Request) {
+	cfg := s.loadTOS()
+	if !cfg.Valid() {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"configured": false,
+			"shares":     []tosShare{},
+			"error":      "tos-bridge-unconfigured",
+		})
+		return
+	}
+	client := s.tosClientFor(cfg)
+	if client == nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"configured": false,
+			"shares":     []tosShare{},
+			"error":      "tos-client-unavailable",
+		})
+		return
+	}
+	raw, err := client.Get("/v2/folder/list")
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	var envelope struct {
+		Code bool   `json:"code"`
+		Msg  string `json:"msg"`
+		Data []struct {
+			Name     string `json:"folder_name"`
+			MntPath  string `json:"mnt_path"`
+			Hidden   int    `json:"hidden"`
+			Ecryptfs int    `json:"ecryptfs"`
+			Type     string `json:"type"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "unexpected TOS reply: " + err.Error()})
+		return
+	}
+	if !envelope.Code {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "TOS refused folder/list: " + envelope.Msg})
+		return
+	}
+	sel, err := library.Load(s.libraryPath)
+	if err != nil {
+		sel = library.Roots{}
+	}
+	selected := map[string]bool{}
+	for _, p := range sel.Paths {
+		selected[p] = true
+	}
+	shares := make([]tosShare, 0, len(envelope.Data))
+	for _, f := range envelope.Data {
+		if f.MntPath == "" {
+			continue
+		}
+		shares = append(shares, tosShare{
+			Name:      f.Name,
+			Path:      f.MntPath,
+			Encrypted: f.Ecryptfs != 0,
+			Hidden:    f.Hidden != 0,
+			Selected:  selected[f.MntPath],
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"configured": true, "shares": shares})
+}
+
+// handleLibraryPutRoots saves the selection, syncs the agent fence (the
+// picked trees become readable read-only) and reindexes in the background.
+func (s *Server) handleLibraryPutRoots(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Paths []string `json:"paths"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	clean := make([]string, 0, len(in.Paths))
+	seen := map[string]bool{}
+	for _, p := range in.Paths {
+		// TOS roots are POSIX-absolute (/Volume1/...). Drive-letter paths are
+		// also accepted so a Windows dev build can index a local tree.
+		p = filepath.ToSlash(filepath.Clean(filepath.FromSlash(strings.TrimSpace(p))))
+		if !absPath(p) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "library roots must be absolute paths: " + p})
+			return
+		}
+		if seen[p] {
+			continue
+		}
+		seen[p] = true
+		clean = append(clean, p)
+	}
+	if err := library.Save(s.libraryPath, library.Roots{Paths: clean}); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	s.syncFence(clean)
+	started := false
+	if s.search != nil {
+		started = s.search.Reindex()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "reindexing": started})
+}
+
+// syncFence rebuilds the agent file fence: config roots + the library
+// selection (read-only), so pagent_fs_read/download can serve library files.
+func (s *Server) syncFence(libPaths []string) {
+	if s.nas == nil {
+		return
+	}
+	roots := make([]nasfs.Root, 0, len(s.cfg.FSRoots)+len(libPaths))
+	for _, r := range s.cfg.FSRoots {
+		roots = append(roots, nasfs.Root{Path: r.Path, Mode: r.Mode})
+	}
+	for _, p := range libPaths {
+		roots = append(roots, nasfs.Root{Path: p, Mode: "ro"})
+	}
+	s.nas.SetRoots(roots)
+}
+
+// handleLibraryList answers the library browser: kind filter, name
+// substring, newest first, plus per-kind counts for the filter badges.
+func (s *Server) handleLibraryList(w http.ResponseWriter, r *http.Request) {
+	if s.search == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "search not available"})
+		return
+	}
+	q := r.URL.Query()
+	kind := q.Get("kind")
+	switch kind {
+	case "", search.KindDocument, search.KindAudio, search.KindVideo, search.KindImage, search.KindOther:
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown kind"})
+		return
+	}
+	limit := 200
+	if v := q.Get("limit"); v != "" {
+		if n := atoiDefault(v, 200); n > 0 && n <= 1000 {
+			limit = n
+		}
+	}
+	offset := 0
+	if v := q.Get("offset"); v != "" {
+		if n := atoiDefault(v, 0); n >= 0 {
+			offset = n
+		}
+	}
+	files, err := s.search.ListFiles(kind, q.Get("q"), limit, offset)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	counts, err := s.search.CountByKind()
+	if err != nil {
+		counts = map[string]int{}
+	}
+	// surface a scan problem without failing the listing
+	status := s.search.Status()
+	resp := map[string]any{"files": files, "counts": counts, "roots": status.Roots}
+	if status.LastErr != "" {
+		resp["last_error"] = status.LastErr
+	}
+	writeJSON(w, http.StatusOK, resp)
+}

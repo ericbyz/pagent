@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // Root is one fenced tree.
@@ -21,6 +22,7 @@ type Root struct {
 
 // Service answers file operations inside the fence.
 type Service struct {
+	mu      sync.RWMutex
 	workDir string
 	roots   []Root
 }
@@ -28,20 +30,36 @@ type Service struct {
 // NewService builds a fence around workDir (read-write) plus extra roots.
 // Paths are cleaned; the workdir always wins as "rw".
 func NewService(workDir string, roots []Root) *Service {
+	return &Service{workDir: workDir, roots: normalize(workDir, roots)}
+}
+
+// normalize cleans and dedups roots with the workdir first, longest prefix
+// first, so /Volume1/x resolves before /Volume1. POSIX-absolute roots
+// (TOS shares) are accepted regardless of the host OS.
+func normalize(workDir string, roots []Root) []Root {
 	cleaned := []Root{{Path: workDir, Mode: "rw"}}
 	seen := map[string]bool{workDir: true}
 	for _, r := range roots {
-		r.Path = filepath.Clean(r.Path)
+		if strings.HasPrefix(r.Path, "/") {
+			r.Path = strings.TrimRight(r.Path, "/")
+			if r.Path == "" {
+				continue
+			}
+		} else {
+			r.Path = filepath.Clean(r.Path)
+			if !filepath.IsAbs(r.Path) {
+				continue
+			}
+		}
 		if r.Mode != "rw" {
 			r.Mode = "ro"
 		}
-		if !filepath.IsAbs(r.Path) || seen[r.Path] {
+		if seen[r.Path] {
 			continue
 		}
 		seen[r.Path] = true
 		cleaned = append(cleaned, r)
 	}
-	// longest prefix first, so /Volume1/x resolves before /Volume1
 	sort.Slice(cleaned, func(i, j int) bool {
 		a, b := cleaned[i].Path, cleaned[j].Path
 		if len(a) != len(b) {
@@ -49,7 +67,25 @@ func NewService(workDir string, roots []Root) *Service {
 		}
 		return a < b
 	})
-	return &Service{workDir: workDir, roots: cleaned}
+	return cleaned
+}
+
+// SetRoots atomically swaps the extra (non-workdir) fence roots. The library
+// page calls it when the user picks shared folders, so agent file tools can
+// read the newly selected trees without a restart.
+func (s *Service) SetRoots(roots []Root) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.roots = normalize(s.workDir, roots)
+}
+
+// Roots returns a copy of the current fence roots.
+func (s *Service) Roots() []Root {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]Root, len(s.roots))
+	copy(out, s.roots)
+	return out
 }
 
 // resolve maps an absolute user path to (root, subpath). Errors when the
@@ -59,7 +95,7 @@ func (s *Service) resolve(path string) (Root, string, error) {
 	if !filepath.IsAbs(p) {
 		return Root{}, "", fmt.Errorf("path must be absolute: %s", path)
 	}
-	for _, r := range s.roots {
+	for _, r := range s.Roots() {
 		if within(p, r.Path) {
 			return r, p, nil
 		}

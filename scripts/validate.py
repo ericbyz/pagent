@@ -115,8 +115,8 @@ def main() -> int:
         else:
             if seed.get("port") != UI_PORT:
                 err(f"{seed_path}: port {seed.get('port')} != {UI_PORT}")
-            if seed.get("data_dir") != "/var/lib/pagent":
-                advisories.append(f"{seed_path}: data_dir is not /var/lib/pagent")
+            if seed.get("data_dir") != f"/usr/local/{app_id}/data":
+                err(f"{seed_path}: data_dir must be /usr/local/{app_id}/data (self-contained install)")
 
     # unit: TOS-hardened invariants
     svc_path = f"init.d/{app_id}.service"
@@ -125,7 +125,7 @@ def main() -> int:
     else:
         svc = open(svc_path, encoding="utf-8").read()
         for needle in (f"User={app_id}", "NoNewPrivileges=true", "ProtectSystem=strict",
-                       f"ReadWritePaths=/var/lib/{app_id}", "ExecStart=/usr/local/pagent/bin/pagent serve"):
+                       f"ReadWritePaths=/usr/local/{app_id}/data", "ExecStart=/usr/local/pagent/bin/pagent serve"):
             if needle not in svc:
                 err(f"{svc_path}: missing {needle!r}")
         if re.search(r"^Restart=", svc, re.M):

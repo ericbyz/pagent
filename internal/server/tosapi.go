@@ -14,6 +14,7 @@ import (
 var tosAllowPrefixes = []string{
 	"/v2/app/list",
 	"/v2/storage/",
+	"/v2/folder/list", // shared folders (library page picker)
 	"/v2/desktop/init",
 	"/v2/login/state",
 	"/v2/system/",

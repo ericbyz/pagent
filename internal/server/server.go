@@ -37,8 +37,9 @@ type Server struct {
 	handler   http.Handler
 
 	// semantic search (nil in minimal deployments)
-	search    *search.Indexer
-	embedPath string
+	search      *search.Indexer
+	embedPath   string
+	libraryPath string
 	// uiPrefsPath archives the UI language so the agent matches it
 	uiPrefsPath string
 
@@ -56,15 +57,15 @@ func New(cfg config.Config, logger *slog.Logger, assets fs.FS, manager *agent.Ma
 		logger = slog.Default()
 	}
 	s := &Server{
-		cfg:       cfg,
-		manager:   manager,
-		modelPath: cfg.ModelPath,
-		nas:       nas,
-		tosPath:   cfg.TOSConfigPath,
-		auto:      automation.NewStore(filepath.Join(cfg.DataDir, "automations.json")),
+		cfg:         cfg,
+		manager:     manager,
+		modelPath:   cfg.ModelPath,
+		nas:         nas,
+		tosPath:     cfg.TOSConfigPath,
+		auto:        automation.NewStore(filepath.Join(cfg.DataDir, "automations.json")),
 		embedPath:   filepath.Join(cfg.DataDir, "embed.cfg.json"),
 		uiPrefsPath: filepath.Join(cfg.DataDir, "ui.json"),
-		stopCh:    make(chan struct{}),
+		stopCh:      make(chan struct{}),
 	}
 
 	s.policy.Store(policy.New(policy.Preset(cfg.PolicyPreset), cfg.PolicyAllow, cfg.PolicyDeny))
@@ -84,6 +85,7 @@ func New(cfg config.Config, logger *slog.Logger, assets fs.FS, manager *agent.Ma
 	}
 	s.registerChatRoutes(mux)
 	s.registerSearchRoutes(mux)
+	s.registerLibraryRoutes(mux)
 	mux.HandleFunc("GET /api/ui-prefs", s.handleGetUiPrefs)
 	mux.HandleFunc("PUT /api/ui-prefs", s.handlePutUiPrefs)
 	// Unknown API routes answer with JSON, not with the SPA shell.

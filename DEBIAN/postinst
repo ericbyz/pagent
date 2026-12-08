@@ -6,31 +6,45 @@ set -e
 
 APPID="pagent"
 APP_DIR="/usr/local/${APPID}"
+DATA_DIR="${APP_DIR}/data"
+LEGACY_DATA="/var/lib/${APPID}"
+LEGACY_ETC="/etc/${APPID}"
 
 if ! id -u "${APPID}" > /dev/null 2>&1; then
     useradd --system --no-create-home --shell /usr/sbin/nologin "${APPID}" 2>/dev/null || true
 fi
 
-chown -R "${APPID}:${APPID}" "${APP_DIR}" 2>/dev/null || true
+# ---- runtime layout (shipped by the deb skeleton; mkdir keeps bare upgrades safe)
+mkdir -p "${DATA_DIR}" "${DATA_DIR}/workspace" "${DATA_DIR}/pi-home" \
+         "${DATA_DIR}/skills" "${DATA_DIR}/sessions" 2>/dev/null || true
 
-# Config + state dirs
-mkdir -p /etc/pagent /var/lib/pagent 2>/dev/null || true
-
-# Seed config.json on first install only
-if [ ! -f /etc/pagent/config.json ]; then
-    cp "${APP_DIR}/packaging-extras/pagent.config.default" /etc/pagent/config.json
-    chown "${APPID}:${APPID}" /etc/pagent/config.json
-    chmod 640 /etc/pagent/config.json
-    echo "pagent: config seeded at /etc/pagent/config.json (UI: http://<NAS>:18260)"
+# ---- migrate state from the pre-0.2 layout (/var/lib/pagent + /etc/pagent)
+# Only when the new data tree is fresh, so repeated installs stay idempotent.
+if [ -d "${LEGACY_DATA}" ] && [ ! -f "${DATA_DIR}/.migrated" ]; then
+    cp -a "${LEGACY_DATA}/." "${DATA_DIR}/" 2>/dev/null || true
+    touch "${DATA_DIR}/.migrated"
+    echo "pagent: state migrated ${LEGACY_DATA} -> ${DATA_DIR}"
 fi
+
+# ---- seed / migrate host config
+if [ ! -f "${DATA_DIR}/config.json" ]; then
+    if [ -f "${LEGACY_ETC}/config.json" ]; then
+        cp "${LEGACY_ETC}/config.json" "${DATA_DIR}/config.json"
+        sed -i 's#/var/lib/pagent#/usr/local/pagent/data#g' "${DATA_DIR}/config.json"
+        echo "pagent: config migrated ${LEGACY_ETC} -> ${DATA_DIR}"
+    else
+        cp "${APP_DIR}/packaging-extras/pagent.config.default" "${DATA_DIR}/config.json"
+        echo "pagent: config seeded at ${DATA_DIR}/config.json (UI: http://<NAS>:18260)"
+    fi
+fi
+
+chown -R "${APPID}:${APPID}" "${APP_DIR}" 2>/dev/null || true
+chmod 640 "${DATA_DIR}/config.json" 2>/dev/null || true
 
 # systemd unit: install into the system dir (idempotent with the App Center
 # installer, cleaned up in postrm)
 cp "${APP_DIR}/init.d/pagent.service" /etc/systemd/system/pagent.service
 chmod 644 /etc/systemd/system/pagent.service
-
-chown -R "${APPID}:${APPID}" /etc/pagent /var/lib/pagent 2>/dev/null || true
-chmod 640 /etc/pagent/config.json 2>/dev/null || true
 
 case "$1" in
     configure)

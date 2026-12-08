@@ -1,0 +1,220 @@
+package server
+
+import (
+	"bytes"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"testing/fstest"
+
+	"github.com/ericbyz/pagent/internal/config"
+	"github.com/ericbyz/pagent/internal/nasfs"
+	"github.com/ericbyz/pagent/internal/search"
+	"github.com/ericbyz/pagent/internal/tosbridge"
+)
+
+// fakeTOS speaks just enough of the TOS web API for the bridge: the RSA
+// login dance plus one whitelisted GET.
+func fakeTOS(t *testing.T, folders string) *httptest.Server {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := base64.StdEncoding.EncodeToString(
+		pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: "X-Csrf-Token", Value: "tok1"})
+		w.WriteHeader(200)
+	})
+	mux.HandleFunc("/v2/login", func(w http.ResponseWriter, r *http.Request) {
+		var body struct{ Username, Password string }
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Username == "" {
+			w.Header().Set("X-Rsa-Token", pub)
+			w.WriteHeader(200)
+			return
+		}
+		enc, err := base64.StdEncoding.DecodeString(body.Password)
+		if err != nil {
+			t.Errorf("decode password: %v", err)
+		}
+		if plain, err := rsa.DecryptPKCS1v15(rand.Reader, key, enc); err != nil || string(plain) != "secret" {
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte(`{"code":false,"msg":"bad credentials"}`))
+			return
+		}
+		http.SetCookie(w, &http.Cookie{Name: "X-Csrf-Token", Value: "tok2"})
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(`{"is_login":false,"code":true,"data":"login successful!"}`))
+	})
+	mux.HandleFunc("/v2/folder/list", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(folders))
+	})
+	return httptest.NewServer(mux)
+}
+
+func newLibraryServer(t *testing.T, tosURL string) (*httptest.Server, string, *nasfs.Service) {
+	t.Helper()
+	tmp := t.TempDir()
+	cfg := config.Config{
+		Port:          0,
+		DataDir:       tmp,
+		WorkDir:       filepath.Join(tmp, "workspace"),
+		FSRoots:       []config.FSRoot{{Path: "/home", Mode: "ro"}},
+		TOSConfigPath: filepath.Join(tmp, "tos.cfg.json"),
+	}
+	if tosURL != "" {
+		if err := tosbridge.SaveConfig(cfg.TOSConfigPath, tosbridge.Config{
+			Enabled: true, BaseURL: tosURL, Username: "qaq", Password: "secret",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assets := fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("<html>pagent</html>")}}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	nas := nasfs.NewService(cfg.WorkDir, nasfsToRoots(cfg.FSRoots))
+	srv := New(cfg, logger, assets, nil, nas)
+	libPath := filepath.Join(tmp, "library.json")
+	srv.SetLibraryPath(libPath)
+	srv.SetSearch(search.New(filepath.Join(tmp, "search.db"),
+		filepath.Join(tmp, "embed.cfg.json"), libPath, logger))
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	return ts, tmp, nas
+}
+
+func nasfsToRoots(in []config.FSRoot) []nasfs.Root {
+	out := make([]nasfs.Root, 0, len(in))
+	for _, r := range in {
+		out = append(out, nasfs.Root{Path: r.Path, Mode: r.Mode})
+	}
+	return out
+}
+
+func TestLibraryRootsUnconfigured(t *testing.T) {
+	ts, _, _ := newLibraryServer(t, "")
+	resp, err := http.Get(ts.URL + "/api/library/roots")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Configured bool             `json:"configured"`
+		Shares     []map[string]any `json:"shares"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Configured || len(out.Shares) != 0 {
+		t.Errorf("unconfigured bridge must answer empty: %+v", out)
+	}
+}
+
+func TestLibraryRootsListAndSelect(t *testing.T) {
+	folders := `{"is_login":true,"code":true,"data":[
+		{"folder_name":"public","mnt_path":"/Volume1/public","hidden":0,"ecryptfs":0},
+		{"folder_name":"vault","mnt_path":"/Volume1/vault","hidden":0,"ecryptfs":1}
+	]}`
+	tos := fakeTOS(t, folders)
+	ts, tmp, nas := newLibraryServer(t, tos.URL)
+
+	// list: two shares, one flagged encrypted
+	resp, err := http.Get(ts.URL + "/api/library/roots")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listing struct {
+		Configured bool       `json:"configured"`
+		Shares     []tosShare `json:"shares"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&listing); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if !listing.Configured || len(listing.Shares) != 2 {
+		t.Fatalf("listing = %+v", listing)
+	}
+	if listing.Shares[0].Path != "/Volume1/public" || listing.Shares[0].Encrypted {
+		t.Errorf("share[0] = %+v", listing.Shares[0])
+	}
+	if !listing.Shares[1].Encrypted {
+		t.Errorf("share[1] should be flagged encrypted: %+v", listing.Shares[1])
+	}
+
+	// select one → saved to library.json and the fence gains it read-only
+	body := `{"paths":["/Volume1/public"]}`
+	put, err := http.NewRequest(http.MethodPut, ts.URL+"/api/library/roots", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	put.Header.Set("Content-Type", "application/json")
+	resp2, err := http.DefaultClient.Do(put)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+	if resp2.StatusCode != 200 {
+		b, _ := io.ReadAll(resp2.Body)
+		t.Fatalf("PUT status %d: %s", resp2.StatusCode, b)
+	}
+	data, err := os.ReadFile(filepath.Join(tmp, "library.json"))
+	if err != nil || !bytes.Contains(data, []byte("/Volume1/public")) {
+		t.Errorf("library.json = %s (%v)", data, err)
+	}
+	found := false
+	for _, r := range nas.Roots() {
+		if r.Path == `/Volume1\public` || r.Path == "/Volume1/public" {
+			found = r.Mode == "ro"
+		}
+	}
+	if !found {
+		t.Errorf("fence missing library root: %+v", nas.Roots())
+	}
+
+	// relative paths are refused
+	put2, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/library/roots", strings.NewReader(`{"paths":["relative/path"]}`))
+	resp3, err := http.DefaultClient.Do(put2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp3.Body.Close()
+	if resp3.StatusCode != http.StatusBadRequest {
+		t.Errorf("relative path status = %d, want 400", resp3.StatusCode)
+	}
+}
+
+func TestLibraryListEmpty(t *testing.T) {
+	ts, _, _ := newLibraryServer(t, "")
+	resp, body := get(t, ts.URL+"/api/library")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	var out struct {
+		Files  []map[string]any `json:"files"`
+		Counts map[string]int   `json:"counts"`
+	}
+	if err := json.Unmarshal([]byte(body), &out); err != nil && body != "{\"files\":null,\"counts\":null,\"roots\":null}\n" {
+		t.Fatalf("decode %q: %v", body, err)
+	}
+	if len(out.Files) != 0 {
+		t.Errorf("fresh install should list nothing: %+v", out.Files)
+	}
+}

@@ -7,7 +7,7 @@ import { jsonRequest, request } from "./api";
 import brand from "../../images/icons/pagent.svg";
 import SkillsView from "./SkillsView.vue";
 import SettingsView from "./SettingsView.vue";
-import FileBrowser from "./FileBrowser.vue";
+import LibraryView from "./LibraryView.vue";
 import AutomationsView from "./AutomationsView.vue";
 import ChatTurn from "./ChatTurn.vue";
 import PSelect from "./pSelect.vue";
@@ -57,7 +57,6 @@ const modelOptions = computed(() => availableModels.value.map((id) => {
   return { value: id, label };
 }));
 const sessions = ref<{ id: string; path: string; title: string; current: boolean }[]>([]);
-const workdir = ref<string | null>(null);
 const settingsSection = ref("appearance");
 let es: EventSource | null = null;
 let reconnect: number | undefined;
@@ -69,7 +68,6 @@ const chatEmpty = computed(() => !chat.messages.length && !chat.liveMessage && !
 function navigate(page: Tab, section = "appearance") {
   tab.value = page;
   if (page === "settings") settingsSection.value = section;
-  if (page === "files" && workdir.value === "") void loadWorkdir();
 }
 
 watch(tab, (page) => {
@@ -106,18 +104,6 @@ async function refreshConfigured() {
     activeIdx.value = cfg.active ?? 0;
   } catch {
     /* host offline; the chat banner covers it */
-  }
-}
-
-async function loadWorkdir() {
-  try {
-    const resp = await fetch("/api/version");
-    const v = await resp.json();
-    if (resp.ok) workdir.value = v.workdir ?? "";
-  } catch {
-    /* preserve the last known workspace */
-  } finally {
-    workdir.value ??= "";
   }
 }
 
@@ -376,7 +362,6 @@ async function settingsChanged(section: string) {
 
 onMounted(async () => {
   void initI18n();
-  void loadWorkdir();
   void loadPolicy();
   await refreshConfigured();
   if (!notConfigured.value) await loadHistory();
@@ -446,7 +431,7 @@ onBeforeUnmount(() => {
 
       <SkillsView v-if="tab === 'skills'" />
       <AutomationsView v-else-if="tab === 'automations'" />
-      <FileBrowser v-else-if="tab === 'files'" :workdir="workdir" @retry-workspace="loadWorkdir" />
+      <LibraryView v-else-if="tab === 'files'" />
 
       <SettingsView v-else-if="tab === 'settings'" :initial-section="settingsSection" @changed="settingsChanged" @goto-skills="navigate('skills')" />
 

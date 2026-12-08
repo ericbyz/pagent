@@ -23,6 +23,10 @@ const paths = {
   shield: "m12 3 8 3v6c0 4-4 7-8 9-4-2-8-5-8-9V6Z M9 12l2 2 4-4",
   info: "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0Z M12 11v6 M12 7v.01",
   display: "M3 4h18v13H3Z M8 21h8 M12 17v4",
+  audio: "M9 18a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z M9 18V5l12-2v13 M21 16a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z",
+  video: "M3 5h18v14H3Z M10 9l6 3-6 3Z",
+  image: "M3 5h18v14H3Z M8.5 11a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3Z M21 16l-5-5L5 19",
+  layers: "M12 3c4.4 0 8 1.3 8 3v12c0 1.7-3.6 3-8 3s-8-1.3-8-3V6c0-1.7 3.6-3 8-3Z M4 9c0 1.7 3.6 3 8 3s8-1.3 8-3",
 };
 
 defineProps<{ name: keyof typeof paths }>();

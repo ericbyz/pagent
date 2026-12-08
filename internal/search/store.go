@@ -38,6 +38,16 @@ func Open(path string) (*Store, error) {
 			vec    BLOB NOT NULL
 		)`,
 		"CREATE INDEX IF NOT EXISTS idx_chunks_path ON chunks(path)",
+		// library manifest: every recognized file in the selected folders,
+		// including media that has no text content to embed yet
+		`CREATE TABLE IF NOT EXISTS files (
+			path  TEXT PRIMARY KEY,
+			name  TEXT NOT NULL,
+			kind  TEXT NOT NULL,
+			size  INTEGER NOT NULL,
+			mtime INTEGER NOT NULL
+		)`,
+		"CREATE INDEX IF NOT EXISTS idx_files_kind ON files(kind)",
 	} {
 		if _, err := db.Exec(stmt); err != nil {
 			db.Close()
@@ -117,6 +127,124 @@ func (s *Store) DeletePaths(paths []string) error {
 	return tx.Commit()
 }
 
+// FileRow is one library manifest entry.
+type FileRow struct {
+	Path  string `json:"path"`
+	Name  string `json:"name"`
+	Kind  string `json:"kind"` // document | audio | video | image | other
+	Size  int64  `json:"size"`
+	MTime int64  `json:"mtime"` // unix seconds
+}
+
+// UpsertFiles replaces the manifest rows in one transaction.
+func (s *Store) UpsertFiles(rows []FileRow) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	for _, r := range rows {
+		if _, err := tx.Exec(
+			`INSERT INTO files(path, name, kind, size, mtime) VALUES(?,?,?,?,?)
+			 ON CONFLICT(path) DO UPDATE SET name=excluded.name, kind=excluded.kind,
+			   size=excluded.size, mtime=excluded.mtime`,
+			r.Path, r.Name, r.Kind, r.Size, r.MTime,
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// DeleteFilePaths removes manifest rows for files that vanished.
+func (s *Store) DeleteFilePaths(paths []string) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	for _, p := range paths {
+		if _, err := tx.Exec("DELETE FROM files WHERE path = ?", p); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// KnownFilePaths returns every path in the manifest.
+func (s *Store) KnownFilePaths() (map[string]bool, error) {
+	rows, err := s.db.Query("SELECT path FROM files")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, err
+		}
+		out[p] = true
+	}
+	return out, rows.Err()
+}
+
+// ListFiles answers the library browser: kind filter ("", = all), name
+// substring, newest first.
+func (s *Store) ListFiles(kind, q string, limit, offset int) ([]FileRow, error) {
+	sql := "SELECT path, name, kind, size, mtime FROM files WHERE 1=1"
+	args := []any{}
+	if kind != "" {
+		sql += " AND kind = ?"
+		args = append(args, kind)
+	}
+	if q != "" {
+		sql += " AND name LIKE ?"
+		args = append(args, "%"+q+"%")
+	}
+	sql += " ORDER BY mtime DESC, path LIMIT ? OFFSET ?"
+	args = append(args, limit, offset)
+	rows, err := s.db.Query(sql, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []FileRow{}
+	for rows.Next() {
+		var r FileRow
+		if err := rows.Scan(&r.Path, &r.Name, &r.Kind, &r.Size, &r.MTime); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// CountByKind returns the manifest size per kind.
+func (s *Store) CountByKind() (map[string]int, error) {
+	rows, err := s.db.Query("SELECT kind, COUNT(*) FROM files GROUP BY kind")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int{}
+	for rows.Next() {
+		var k string
+		var n int
+		if err := rows.Scan(&k, &n); err != nil {
+			return nil, err
+		}
+		out[k] = n
+	}
+	return out, rows.Err()
+}
+
 // KnownMtimes returns path → (mtime, chunk count) for incremental scans.
 func (s *Store) KnownMtimes() (map[string]int64, error) {
 	rows, err := s.db.Query("SELECT path, mtime, COUNT(*) FROM chunks GROUP BY path")
@@ -179,9 +307,9 @@ func (s *Store) Search(q []float32, k int) ([]Hit, error) {
 	qn := vecNorm(q)
 	for rows.Next() {
 		var (
-			sc     scored
-			mtime  int64
-			blob   []byte
+			sc    scored
+			mtime int64
+			blob  []byte
 		)
 		if err := rows.Scan(&sc.path, &mtime, &sc.text, &blob); err != nil {
 			return nil, err

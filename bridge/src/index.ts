@@ -149,15 +149,17 @@ export default function pagentBridge(pi: ExtensionAPI) {
     });
   }
 
-  // semantic search over the indexed NAS trees (host does embedding + ranking)
+  // semantic search over the AI library (host does embedding + ranking)
   pi.registerTool({
     name: "pagent_search",
     label: "semantic search",
     description:
-      "Search files across the NAS (the managed directory and configured shared " +
-      "roots) by MEANING, not by filename — e.g. 'backup retention policy' finds " +
-      "documents about that topic even without those words. Requires the host to " +
-      "have an embedding model configured; falls back with an error otherwise.",
+      "Search the AI library (the shared folders the user selected on the Files " +
+      "page) by MEANING, not by filename — e.g. 'backup retention policy' finds " +
+      "documents about that topic even without those words. Covers documents " +
+      "(text + PDF bodies) and media files by name (audio/video/image). Requires " +
+      "the host to have an embedding model configured; falls back with an error " +
+      "otherwise.",
     parameters: {
       type: "object",
       properties: {

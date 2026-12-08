@@ -9,9 +9,9 @@ Type=simple
 User=pagent
 Group=pagent
 EnvironmentFile=/usr/local/pagent/pagent.env
-Environment=PAGENT_CONFIG=/etc/pagent/config.json
-Environment=PI_CODING_AGENT_DIR=/var/lib/pagent/pi-home
-WorkingDirectory=/var/lib/pagent
+Environment=PAGENT_CONFIG=/usr/local/pagent/data/config.json
+Environment=PI_CODING_AGENT_DIR=/usr/local/pagent/data/pi-home
+WorkingDirectory=/usr/local/pagent/data/workspace
 ExecStart=/usr/local/pagent/bin/pagent serve
 TimeoutStartSec=60
 TimeoutStopSec=15
@@ -33,8 +33,9 @@ RestrictSUIDSGID=true
 RemoveIPC=true
 SystemCallArchitectures=native
 
-# pagent writes session/skill state under /var/lib/pagent only
-ReadWritePaths=/var/lib/pagent
+# pagent writes all state under its own data tree only (shipped by the deb);
+# /home and the storage volume stay read-only for indexing and agent reads
+ReadWritePaths=/usr/local/pagent/data
 
 LimitNOFILE=65536
 

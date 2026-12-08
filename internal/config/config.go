@@ -60,23 +60,39 @@ type FSRoot struct {
 
 // Defaults matching packaging-extras/pagent.config.default. The port must be
 // kept in sync with config.ini (scripts/validate.py checks it).
+//
+// Everything the app writes lives under the install tree
+// (/usr/local/pagent/data): the deb ships the directory skeleton, so no
+// external path has to exist on a freshly flashed TOS box.
 const (
-	DefaultPort    = 18260
-	DefaultDataDir = "/var/lib/pagent"
+	DefaultPort     = 18260
+	DefaultInstall  = "/usr/local/pagent"
+	DefaultDataDir  = DefaultInstall + "/data"
+	legacyConfigDir = "/etc/pagent"
+	legacyDataDir   = "/var/lib/pagent"
 )
 
 // DefaultPath returns the default config file path. $PAGENT_CONFIG overrides
-// it, which is also how a development checkout runs outside TOS.
+// it, which is also how a development checkout runs outside TOS. A config
+// seeded by an older release (under /etc/pagent) still wins when the new
+// location has none yet, so an in-place upgrade keeps user settings.
 func DefaultPath() string {
 	if p := os.Getenv("PAGENT_CONFIG"); p != "" {
 		return p
 	}
-	return "/etc/pagent/config.json"
+	if _, err := os.Stat(DefaultDataDir + "/config.json"); err == nil {
+		return DefaultDataDir + "/config.json"
+	}
+	if _, err := os.Stat(legacyConfigDir + "/config.json"); err == nil {
+		return legacyConfigDir + "/config.json"
+	}
+	return DefaultDataDir + "/config.json"
 }
 
 // Load reads the config from path. A missing file is not an error: defaults
 // are used instead, so `go run ./cmd/pagent` works on a developer machine.
-// $PAGENT_PORT and $PAGENT_DATA_DIR override the loaded values.
+// $PAGENT_PORT and $PAGENT_DATA_DIR override the loaded values — the data
+// dir first, so every derived default (workdir, sessions, …) follows it.
 func Load(path string) (Config, error) {
 	var cfg Config
 	if path != "" {
@@ -91,7 +107,20 @@ func Load(path string) (Config, error) {
 			}
 		}
 	}
-	if cfg.Port == 0 {
+	envPortSet := false
+	if v := os.Getenv("PAGENT_PORT"); v != "" {
+		port, err := strconv.Atoi(v)
+		if err != nil {
+			return cfg, fmt.Errorf("PAGENT_PORT: %w", err)
+		}
+		cfg.Port = port
+		envPortSet = true
+	}
+	if v := os.Getenv("PAGENT_DATA_DIR"); v != "" {
+		cfg.DataDir = v
+	}
+	// an explicit PAGENT_PORT=0 must stay invalid instead of becoming default
+	if cfg.Port == 0 && !envPortSet {
 		cfg.Port = DefaultPort
 	}
 	if cfg.DataDir == "" {
@@ -104,15 +133,15 @@ func Load(path string) (Config, error) {
 		cfg.BridgePath = "/usr/local/pagent/bridge/index.js"
 	}
 	if cfg.WorkDir == "" {
-		cfg.WorkDir = DefaultDataDir + "/workspace"
+		cfg.WorkDir = cfg.DataDir + "/workspace"
 	}
 	if cfg.AgentDir == "" {
-		cfg.AgentDir = DefaultDataDir + "/pi-home"
+		cfg.AgentDir = cfg.DataDir + "/pi-home"
 	}
 	if cfg.ModelPath == "" {
-		// state, not config: it holds an API key and /etc is read-only under
-		// the unit's ProtectSystem=strict; /var/lib/pagent is whitelisted
-		cfg.ModelPath = DefaultDataDir + "/models.cfg.json"
+		// state, not config: it holds an API key and lives inside the data
+		// tree whitelisted by the unit's ReadWritePaths
+		cfg.ModelPath = cfg.DataDir + "/models.cfg.json"
 	}
 	if cfg.ProviderID == "" {
 		cfg.ProviderID = "pagent"
@@ -121,10 +150,10 @@ func Load(path string) (Config, error) {
 		cfg.BuiltinSkillsDir = "/usr/local/pagent/resources/skills"
 	}
 	if cfg.InstalledSkillsDir == "" {
-		cfg.InstalledSkillsDir = DefaultDataDir + "/skills"
+		cfg.InstalledSkillsDir = cfg.DataDir + "/skills"
 	}
 	if cfg.SessionsDir == "" {
-		cfg.SessionsDir = DefaultDataDir + "/sessions"
+		cfg.SessionsDir = cfg.DataDir + "/sessions"
 	}
 	if len(cfg.FSRoots) == 0 {
 		// a NAS assistant should at least see the home trees and the TOS
@@ -137,20 +166,27 @@ func Load(path string) (Config, error) {
 		cfg.PolicyPreset = "full"
 	}
 	if cfg.TOSConfigPath == "" {
-		cfg.TOSConfigPath = DefaultDataDir + "/tos.cfg.json"
-	}
-	if v := os.Getenv("PAGENT_PORT"); v != "" {
-		port, err := strconv.Atoi(v)
-		if err != nil {
-			return cfg, fmt.Errorf("PAGENT_PORT: %w", err)
-		}
-		cfg.Port = port
-	}
-	if v := os.Getenv("PAGENT_DATA_DIR"); v != "" {
-		cfg.DataDir = v
+		cfg.TOSConfigPath = cfg.DataDir + "/tos.cfg.json"
 	}
 	if cfg.Port < 1 || cfg.Port > 65535 {
 		return cfg, fmt.Errorf("invalid port %d", cfg.Port)
 	}
 	return cfg, nil
+}
+
+// EnsureDirs creates the runtime layout under DataDir. The deb ships the
+// skeleton, but a bare `go run` (or a wiped tree) must still boot: every
+// consumer assumes these exist. Idempotent.
+func (c Config) EnsureDirs() error {
+	for _, dir := range []string{
+		c.DataDir, c.WorkDir, c.AgentDir, c.InstalledSkillsDir, c.SessionsDir,
+	} {
+		if dir == "" {
+			continue
+		}
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("create %s: %w", dir, err)
+		}
+	}
+	return nil
 }

@@ -22,6 +22,7 @@ import (
 	"github.com/ericbyz/pagent/internal/agent"
 	"github.com/ericbyz/pagent/internal/automation"
 	"github.com/ericbyz/pagent/internal/config"
+	"github.com/ericbyz/pagent/internal/library"
 	"github.com/ericbyz/pagent/internal/modelcfg"
 	"github.com/ericbyz/pagent/internal/nasfs"
 	"github.com/ericbyz/pagent/internal/search"
@@ -75,6 +76,11 @@ func serve(args []string) error {
 	if err != nil {
 		return err
 	}
+	// self-contained runtime layout: the deb ships the skeleton, but a bare
+	// checkout or wiped tree must still boot
+	if err := cfg.EnsureDirs(); err != nil {
+		return err
+	}
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 
@@ -107,17 +113,25 @@ func serve(args []string) error {
 	hostURL := fmt.Sprintf("http://127.0.0.1:%d", cfg.Port)
 	manager := agent.NewManager(cfg.PiBinary, cfg.BridgePath, cfg.SessionsDir, cfg.WorkDir, cfg.AgentDir,
 		hostURL, model.DefaultModelID(), cfg.DataDir, logger)
-	nas := nasfs.NewService(cfg.WorkDir, nasRoots(cfg.FSRoots))
+	// the agent's fence covers the config roots plus the library selection
+	// (read-only), so file tools can reach everything the user picked
+	libRoots, err := library.Load(filepath.Join(cfg.DataDir, "library.json"))
+	if err != nil {
+		logger.Warn("library roots unreadable", "err", err)
+	}
+	fenceRoots := nasRoots(cfg.FSRoots)
+	for _, p := range libRoots.Paths {
+		fenceRoots = append(fenceRoots, nasfs.Root{Path: p, Mode: "ro"})
+	}
+	nas := nasfs.NewService(cfg.WorkDir, fenceRoots)
 	srv := server.New(cfg, logger, web.Dist(), manager, nas)
 
-	// semantic search: index the workdir plus every configured shared root
-	var roots []string
-	for _, r := range cfg.FSRoots {
-		roots = append(roots, r.Path)
-	}
+	// semantic search over the folders selected on the library page
 	ix := search.New(filepath.Join(cfg.DataDir, "search.db"),
-		filepath.Join(cfg.DataDir, "embed.cfg.json"), cfg.WorkDir, roots, logger)
+		filepath.Join(cfg.DataDir, "embed.cfg.json"),
+		filepath.Join(cfg.DataDir, "library.json"), logger)
 	srv.SetSearch(ix)
+	srv.SetLibraryPath(filepath.Join(cfg.DataDir, "library.json"))
 
 	// scheduled agent prompts (Settings → 自动化): run due tasks on start
 	// and every minute afterwards.

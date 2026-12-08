@@ -23,7 +23,7 @@ func (s *Server) handleGetPolicy(w http.ResponseWriter, _ *http.Request) {
 }
 
 // handlePutPolicy switches the runtime policy and persists it as a state
-// override (/var/lib/pagent is writable under ProtectSystem=strict; /etc is
+// override (the data dir is writable under ProtectSystem=strict; /etc is
 // not). The override wins over config.json on the next start.
 func (s *Server) handlePutPolicy(w http.ResponseWriter, r *http.Request) {
 	policyMu.Lock()

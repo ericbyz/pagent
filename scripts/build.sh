@@ -98,6 +98,10 @@ build_platform() {
              "${staging}/usr/local/${APP_ID}/init.d" \
              "${staging}/usr/local/${APP_ID}/packaging-extras" \
              "${staging}/usr/local/${APP_ID}/resources/skills" \
+             "${staging}/usr/local/${APP_ID}/data/workspace" \
+             "${staging}/usr/local/${APP_ID}/data/pi-home" \
+             "${staging}/usr/local/${APP_ID}/data/skills" \
+             "${staging}/usr/local/${APP_ID}/data/sessions" \
              "${staging}/usr/share/doc/${APP_ID}" \
              "${staging}/DEBIAN"
 
