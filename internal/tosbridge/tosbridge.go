@@ -75,6 +75,12 @@ type Client struct {
 	loggedIn bool
 }
 
+// ClientAPI is the TOS surface the server consumes; the password client and
+// the browser-session (cookie passthrough) client both satisfy it.
+type ClientAPI interface {
+	Get(path string) (json.RawMessage, error)
+}
+
 // NewClient builds an unauthenticated client. Cookies are managed manually:
 // net/http/cookiejar refuses to store cookies for IP hosts, and TOS is
 // typically reached at http://127.0.0.1:8181 on the NAS itself.
@@ -87,6 +93,33 @@ func NewClient(base, user, pwd string) (*Client, error) {
 		cookies: map[string]string{},
 		http:    &http.Client{Timeout: 20 * time.Second},
 	}, nil
+}
+
+// NewCookieClient builds a client that reuses the browser's TOS session:
+// cookies are host-scoped (ports don't matter), so a user who is logged into
+// the TOS web UI carries the session to pagent too. Acting as that user —
+// instead of a stored account — is the correct privilege model for reading
+// their shared folders. No re-login: an expired session is an error.
+func NewCookieClient(base, cookieHeader string) (*Client, error) {
+	base = strings.TrimRight(base, "/")
+	c := &Client{
+		base:     base,
+		cookies:  map[string]string{},
+		http:     &http.Client{Timeout: 20 * time.Second},
+		loggedIn: true, // the browser session IS the login
+	}
+	for _, part := range strings.Split(cookieHeader, ";") {
+		kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
+		if len(kv) == 2 && kv[0] != "" && kv[1] != "" {
+			c.cookies[kv[0]] = kv[1]
+		}
+	}
+	// the rotating session cookie name makes a fixed check impossible; just
+	// require that the browser actually sent some cookies
+	if len(c.cookies) == 0 {
+		return nil, errors.New("no TOS session cookies in request")
+	}
+	return c, nil
 }
 
 // storeCookies captures Set-Cookie values (csrf token, session id).
@@ -181,7 +214,8 @@ func (c *Client) Login() error {
 }
 
 // Get performs an authenticated GET of a /v2/ path, re-logging in once when
-// the session has expired. The result is the raw JSON body.
+// the session has expired (password clients only — cookie clients just fail,
+// they have no credentials of their own). The result is the raw JSON body.
 func (c *Client) Get(path string) (json.RawMessage, error) {
 	if !strings.HasPrefix(path, "/v2/") {
 		return nil, errors.New("only /v2/ paths are allowed")
@@ -191,7 +225,7 @@ func (c *Client) Get(path string) (json.RawMessage, error) {
 		return nil, err
 	}
 	// expired session: TOS answers 401/403 — retry once after re-login
-	if isAuthFailure(raw) {
+	if isAuthFailure(raw) && c.pwd != "" {
 		c.loggedIn = false
 		if err := c.Login(); err != nil {
 			return nil, fmt.Errorf("re-login: %w", err)

@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"github.com/ericbyz/pagent/internal/library"
 	"github.com/ericbyz/pagent/internal/nasfs"
 	"github.com/ericbyz/pagent/internal/search"
+	"github.com/ericbyz/pagent/internal/tosbridge"
 )
 
 // SetLibraryPath points the server at the library roots state file
@@ -47,11 +49,27 @@ type tosShare struct {
 	Selected  bool   `json:"selected"`
 }
 
-// handleLibraryGetRoots lists the TOS shared folders with the current
-// selection flags. Requires the TOS bridge (pagent only runs on TOS).
-func (s *Server) handleLibraryGetRoots(w http.ResponseWriter, _ *http.Request) {
+// tosClientForRequest prefers the browser's own TOS session (cookie
+// passthrough — cookies are host-scoped, so a user logged into the TOS web
+// UI carries their session to pagent) and falls back to the stored account.
+func (s *Server) tosClientForRequest(r *http.Request) (tosbridge.ClientAPI, bool) {
+	if ck := r.Header.Get("Cookie"); ck != "" {
+		if c, err := tosbridge.NewCookieClient(s.tosBaseURL(), ck); err == nil {
+			return c, true
+		}
+	}
 	cfg := s.loadTOS()
 	if !cfg.Valid() {
+		return nil, false
+	}
+	return s.tosClientFor(cfg), true
+}
+
+// handleLibraryGetRoots lists the TOS shared folders with the current
+// selection flags, acting as the logged-in user when possible.
+func (s *Server) handleLibraryGetRoots(w http.ResponseWriter, r *http.Request) {
+	client, ok := s.tosClientForRequest(r)
+	if !ok {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"configured": false,
 			"shares":     []tosShare{},
@@ -59,19 +77,30 @@ func (s *Server) handleLibraryGetRoots(w http.ResponseWriter, _ *http.Request) {
 		})
 		return
 	}
-	client := s.tosClientFor(cfg)
-	if client == nil {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"configured": false,
-			"shares":     []tosShare{},
-			"error":      "tos-client-unavailable",
-		})
-		return
-	}
-	raw, err := client.Get("/v2/folder/list")
+	shares, err := fetchTosShares(client)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
+	}
+	sel, err := library.Load(s.libraryPath)
+	if err != nil {
+		sel = library.Roots{}
+	}
+	selected := map[string]bool{}
+	for _, p := range sel.Paths {
+		selected[p] = true
+	}
+	for i := range shares {
+		shares[i].Selected = selected[shares[i].Path]
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"configured": true, "shares": shares})
+}
+
+// fetchTosShares calls the TOS folder list and maps it to library shares.
+func fetchTosShares(client tosbridge.ClientAPI) ([]tosShare, error) {
+	raw, err := client.Get("/v2/folder/list")
+	if err != nil {
+		return nil, err
 	}
 	var envelope struct {
 		Code bool   `json:"code"`
@@ -85,20 +114,10 @@ func (s *Server) handleLibraryGetRoots(w http.ResponseWriter, _ *http.Request) {
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &envelope); err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "unexpected TOS reply: " + err.Error()})
-		return
+		return nil, fmt.Errorf("unexpected TOS reply: %w", err)
 	}
 	if !envelope.Code {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "TOS refused folder/list: " + envelope.Msg})
-		return
-	}
-	sel, err := library.Load(s.libraryPath)
-	if err != nil {
-		sel = library.Roots{}
-	}
-	selected := map[string]bool{}
-	for _, p := range sel.Paths {
-		selected[p] = true
+		return nil, fmt.Errorf("TOS refused folder/list: %s", envelope.Msg)
 	}
 	shares := make([]tosShare, 0, len(envelope.Data))
 	for _, f := range envelope.Data {
@@ -110,10 +129,9 @@ func (s *Server) handleLibraryGetRoots(w http.ResponseWriter, _ *http.Request) {
 			Path:      f.MntPath,
 			Encrypted: f.Ecryptfs != 0,
 			Hidden:    f.Hidden != 0,
-			Selected:  selected[f.MntPath],
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"configured": true, "shares": shares})
+	return shares, nil
 }
 
 // handleLibraryPutRoots saves the selection, syncs the agent fence (the

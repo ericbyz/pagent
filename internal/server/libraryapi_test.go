@@ -201,6 +201,75 @@ func TestLibraryRootsListAndSelect(t *testing.T) {
 	}
 }
 
+func TestLibraryCookiePassthrough(t *testing.T) {
+	// TOS accepts the request only with a valid session cookie — the shape
+	// the browser's passthrough session produces (no password login).
+	folders := `{"is_login":true,"code":true,"data":[
+		{"folder_name":"public","mnt_path":"/Volume1/public","hidden":0,"ecryptfs":0}
+	]}`
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, _ := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	pub := base64.StdEncoding.EncodeToString(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: "X-Csrf-Token", Value: "tok1"})
+		w.WriteHeader(200)
+	})
+	mux.HandleFunc("/v2/login", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-Rsa-Token", pub)
+		w.WriteHeader(200)
+	})
+	mux.HandleFunc("/v2/folder/list", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Cookie") == "" {
+			w.Write([]byte(`{"is_login":false,"code":false}`))
+			return
+		}
+		w.Write([]byte(folders))
+	})
+	tosSrv := httptest.NewServer(mux)
+	t.Cleanup(tosSrv.Close)
+
+	tmp := t.TempDir()
+	cfg := config.Config{
+		Port: 0, DataDir: tmp,
+		WorkDir:       filepath.Join(tmp, "workspace"),
+		TOSConfigPath: filepath.Join(tmp, "tos.cfg.json"),
+	}
+	// bridge disabled (no stored credentials) but base_url recorded: the
+	// passthrough client still needs to know where TOS lives
+	if err := tosbridge.SaveConfig(cfg.TOSConfigPath, tosbridge.Config{
+		Enabled: false, BaseURL: tosSrv.URL,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assets := fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("<html>pagent</html>")}}
+	srv := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), assets, nil, nil)
+	srv.SetLibraryPath(filepath.Join(tmp, "library.json"))
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/library/roots", nil)
+	req.Header.Set("Cookie", "TMSESSNAME=abc123; X-Csrf-Token=tok1")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Configured bool       `json:"configured"`
+		Shares     []tosShare `json:"shares"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	if !out.Configured || len(out.Shares) != 1 || out.Shares[0].Path != "/Volume1/public" {
+		t.Errorf("cookie passthrough listing = %+v", out)
+	}
+}
+
 func TestLibraryListEmpty(t *testing.T) {
 	ts, _, _ := newLibraryServer(t, "")
 	resp, body := get(t, ts.URL+"/api/library")

@@ -34,6 +34,15 @@ func (s *Server) loadTOS() tosbridge.Config {
 	return cfg
 }
 
+// tosBaseURL returns the TOS web API address to talk to: the stored
+// configuration when present, else the local default.
+func (s *Server) tosBaseURL() string {
+	if cfg := s.loadTOS(); cfg.BaseURL != "" {
+		return cfg.BaseURL
+	}
+	return "http://127.0.0.1:8181"
+}
+
 // tosClientFor returns a client for the configured TOS, or nil when the
 // bridge is disabled/unconfigured.
 func (s *Server) tosClientFor(cfg tosbridge.Config) *tosbridge.Client {
