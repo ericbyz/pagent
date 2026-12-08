@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -16,6 +17,25 @@ import (
 // SetLibraryPath points the server at the library roots state file
 // (data/library.json). Called by cmd/pagent before Run.
 func (s *Server) SetLibraryPath(path string) { s.libraryPath = path }
+
+// SetSessionPath points the server at the delegated TOS session file
+// (data/tos.session.json). Called by cmd/pagent before Run.
+func (s *Server) SetSessionPath(path string) { s.sessionPath = path }
+
+// captureSession stores the browser's TOS session cookies so background
+// scans can walk TOS-managed volumes as the logged-in user. Only persisted
+// after a verified-working passthrough (the shares listed fine).
+func (s *Server) captureSession(r *http.Request) {
+	ck := r.Header.Get("Cookie")
+	if ck == "" {
+		return
+	}
+	if err := library.SaveSession(s.sessionPath, library.Session{
+		Cookie: ck, Base: s.tosBaseURL(),
+	}); err != nil {
+		log.Printf("library: session capture failed: %v", err)
+	}
+}
 
 // absPath reports whether p is an absolute path on any platform we run on:
 // POSIX (/Volume1/x) or a Windows drive letter (C:/x).
@@ -82,6 +102,8 @@ func (s *Server) handleLibraryGetRoots(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
+	// verified-working TOS session: delegate it to background scans
+	s.captureSession(r)
 	sel, err := library.Load(s.libraryPath)
 	if err != nil {
 		sel = library.Roots{}

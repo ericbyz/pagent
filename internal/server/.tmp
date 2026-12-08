@@ -1,0 +1,4 @@
+{
+  "cookie": "TMSESSNAME=abc123; X-Csrf-Token=tok1",
+  "base": "http://127.0.0.1:52449"
+}

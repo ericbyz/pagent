@@ -6,7 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -56,7 +58,7 @@ func writeTree(t *testing.T) string {
 	}
 	files := map[string]string{
 		"meeting-notes.md":         "# Meeting\nThe backup retention policy is 30 days.",
-		"sub/季度报告.txt":            "Q3 revenue grew 12% quarter over quarter.",
+		"sub/季度报告.txt":             "Q3 revenue grew 12% quarter over quarter.",
 		"年度总结会议录音.mp3":             "fake-audio-bytes",
 		"holiday-photo.jpg":        "fake-image-bytes",
 		"ignored-spreadsheet.xlsx": "fake-xlsx-bytes",
@@ -129,6 +131,100 @@ func TestScanManifestWithoutModel(t *testing.T) {
 	counts, _ := ix.CountByKind()
 	if counts[KindDocument] != 2 || counts[KindAudio] != 1 || counts[KindImage] != 1 {
 		t.Errorf("counts = %v", counts)
+	}
+}
+
+// fakeTOSFiles serves a /Volume1 share over the file manager API the way the
+// real TOS does: local walk fails (no such directory on the test machine),
+// so the scan must fall back to the delegated TOS session.
+func fakeTOSFiles(t *testing.T) *httptest.Server {
+	tree := map[string]string{"/Volume1/share": "", "/Volume1/share/notes.md": "# 季度总结\n备份策略与归档流程说明。"}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v2/fileManage/list", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("path") == "" {
+			w.Write([]byte(`{"code":false}`))
+			return
+		}
+		dir := r.URL.Query().Get("path")
+		out := []map[string]any{}
+		for p := range tree {
+			if p == dir {
+				continue
+			}
+			if path.Dir(p) != dir {
+				continue
+			}
+			isDir := tree[p] == ""
+			e := map[string]any{
+				"name": path.Base(p), "path": p,
+				"f_type": map[bool]string{true: "folder", false: "file"}[isDir],
+				"size":   0, "m_time_stamp": 1796700000, "hidden": false,
+			}
+			if !isDir {
+				e["size"] = 42
+			}
+			out = append(out, e)
+		}
+		w.Write([]byte(`{"code":true,"data":{"total":` + itoa(len(out)) + `,"data":` + mustJSON(out) + `}}`))
+	})
+	mux.HandleFunc("/v2/fileManage/fileDownload", func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Query().Get("paths")
+		body, ok := tree[p]
+		if !ok || body == "" {
+			w.Write([]byte(`{"code":false,"msg":"download path not found"}`))
+			return
+		}
+		w.Write([]byte(body))
+	})
+	return httptest.NewServer(mux)
+}
+
+func itoa(n int) string { return strconv.Itoa(n) }
+
+func mustJSON(v any) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+
+func TestScanViaTosSession(t *testing.T) {
+	tmp := t.TempDir()
+	libPath := filepath.Join(tmp, "library.json")
+	saveRoots(t, libPath, "/Volume1/share") // does not exist locally
+
+	tos := fakeTOSFiles(t)
+	cfgPath := filepath.Join(tmp, "embed.cfg.json")
+	if err := os.WriteFile(cfgPath,
+		[]byte(`{"base_url":"`+stubEmbeddings().URL+`","model":"stub-embed"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sessPath := filepath.Join(tmp, "tos.session.json")
+	sess, _ := json.Marshal(library.Session{Cookie: "TMSESSNAME=x", Base: tos.URL})
+	if err := os.WriteFile(sessPath, sess, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ix := New(filepath.Join(tmp, "search.db"), cfgPath, libPath, nil)
+	ix.SetSessionPath(sessPath)
+	ix.Reindex()
+	waitForScan(t, ix, 0)
+
+	rows, err := ix.ListFiles("", "", 100, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].Name != "notes.md" || rows[0].Kind != KindDocument {
+		t.Fatalf("api-walk manifest = %+v, lastErr=%q", rows, ix.LastErr.Load())
+	}
+	if ix.LastErr.Load() != "" {
+		t.Errorf("last_error = %q, want empty", ix.LastErr.Load())
+	}
+	// content was read through the API and embedded
+	hits, err := ix.Query(context.Background(), "备份策略", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) == 0 || !strings.Contains(hits[0].Path, "notes.md") {
+		t.Errorf("api-walk content search failed, got %+v", hits)
 	}
 }
 

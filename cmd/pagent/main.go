@@ -130,8 +130,10 @@ func serve(args []string) error {
 	ix := search.New(filepath.Join(cfg.DataDir, "search.db"),
 		filepath.Join(cfg.DataDir, "embed.cfg.json"),
 		filepath.Join(cfg.DataDir, "library.json"), logger)
+	ix.SetSessionPath(filepath.Join(cfg.DataDir, "tos.session.json"))
 	srv.SetSearch(ix)
 	srv.SetLibraryPath(filepath.Join(cfg.DataDir, "library.json"))
+	srv.SetSessionPath(filepath.Join(cfg.DataDir, "tos.session.json"))
 
 	// scheduled agent prompts (Settings → 自动化): run due tasks on start
 	// and every minute afterwards.

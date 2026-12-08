@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/ericbyz/pagent/internal/embedcfg"
 	"github.com/ericbyz/pagent/internal/library"
+	"github.com/ericbyz/pagent/internal/tosbridge"
 	"github.com/ledongthuc/pdf"
 )
 
@@ -87,6 +89,8 @@ type Indexer struct {
 	running atomic.Bool
 	Scans   atomic.Int64 // completed scan runs (test synchronization)
 
+	sessionPath atomic.Value // string: tos.session.json (delegated login)
+
 	logger *slog.Logger
 
 	// status
@@ -107,9 +111,23 @@ func New(storePath, cfgPath, libraryPath string, logger *slog.Logger) *Indexer {
 	}
 	ix.cfgPath.Store(cfgPath)
 	ix.libraryPath.Store(libraryPath)
+	ix.sessionPath.Store("")
 	ix.LastErr.Store("")
 	ix.LastRun.Store(time.Time{})
 	return ix
+}
+
+// SetSessionPath points the indexer at the delegated TOS session file
+// (captured from the browser when the user opens the library page).
+func (ix *Indexer) SetSessionPath(path string) { ix.sessionPath.Store(path) }
+
+// sessionClient builds a TOS client acting as the delegated user.
+func (ix *Indexer) sessionClient() (*tosbridge.Client, error) {
+	s, err := library.LoadSession(ix.sessionPath.Load().(string))
+	if err != nil || s.Cookie == "" || s.Base == "" {
+		return nil, errors.New("no delegated TOS session")
+	}
+	return tosbridge.NewCookieClient(s.Base, s.Cookie)
 }
 
 // Roots reads the currently selected library folders.
@@ -360,12 +378,13 @@ func (ix *Indexer) scan(ctx context.Context) {
 
 	var rootErrs []string
 	for _, root := range roots {
+		rootErr := ""
 		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
 				if path == root {
-					// the user picked this folder but the service cannot
-					// read it — surface instead of silently indexing zero
-					rootErrs = append(rootErrs, fmt.Sprintf("%s: %v", root, err))
+					// the user picked this folder but the service account
+					// cannot read it — remember and try the TOS session
+					rootErr = err.Error()
 				}
 				return nil // unreadable entries are skipped, not fatal
 			}
@@ -392,58 +411,31 @@ func (ix *Indexer) scan(ctx context.Context) {
 			if old, ok := known[path]; ok && old == mt {
 				return nil // unchanged
 			}
-
-			// manifest row: every recognized file, any kind
-			row := FileRow{Path: path, Name: d.Name(), Kind: kind, Size: info.Size(), MTime: mt}
-			// content to embed: text/pdf bodies, media file names
-			var chunks []string
-			switch {
-			case kind == KindDocument && strings.ToLower(filepath.Ext(path)) == ".pdf":
-				if info.Size() <= maxPDFBytes {
-					if txt := pdfText(path); txt != "" {
-						chunks = chunkText(txt)
-					}
-				}
-			case kind == KindDocument:
-				if info.Size() <= maxTextBytes {
-					data, err := os.ReadFile(path)
-					if err == nil {
-						chunks = chunkText(string(data))
-					}
-				}
-			default: // audio / video / image: name-level match only, for now
-				chunks = []string{strings.TrimSuffix(d.Name(), filepath.Ext(d.Name()))}
+			chunks, err := ix.fileChunks(path, kind, d.Name(), info.Size())
+			if err != nil {
+				return nil // unreadable content degrades to manifest-only
 			}
-			if err := st.UpsertFiles([]FileRow{row}); err != nil {
+			if err := indexOne(ctx, st, cfg, modelOK, path, d.Name(), kind, info.Size(), mt, chunks); err != nil {
 				return err
-			}
-			if !modelOK {
-				return nil
-			}
-			for start := 0; start < len(chunks); start += embedBatch {
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				end := min(start+embedBatch, len(chunks))
-				vecs, err := Embed(ctx, cfg, chunks[start:end])
-				if err != nil {
-					return err
-				}
-				batch := make([]Chunk, 0, end-start)
-				for i, v := range vecs {
-					batch = append(batch, Chunk{
-						Path: path, MTime: mt, Pos: start + i,
-						Text: chunks[start+i], Vec: v,
-					})
-				}
-				if err := st.UpsertPath(batch); err != nil {
-					return err
-				}
 			}
 			return nil
 		})
 		if err != nil { // ctx cancelled or embed endpoint failed: stop this run
 			fail(err)
+			return
+		}
+		if rootErr == "" {
+			continue
+		}
+		// local read failed (TOS-managed volumes deny the service account):
+		// walk the same tree AS the delegated user through the TOS API
+		client, cerr := ix.sessionClient()
+		if cerr != nil {
+			rootErrs = append(rootErrs, fmt.Sprintf("%s: %s (no TOS session delegated)", root, rootErr))
+			continue
+		}
+		if aerr := ix.apiWalkRoot(ctx, st, cfg, modelOK, client, root, known, seen, &files); aerr != nil {
+			fail(aerr)
 			return
 		}
 	}
@@ -487,16 +479,17 @@ func (ix *Indexer) scan(ctx context.Context) {
 // malformed files yield "" (the file is still listed in the manifest).
 func pdfText(path string) string {
 	defer func() { _ = recover() }() // the extractor panics on some malformed files
-	f, err := os.Open(path)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return ""
 	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return ""
-	}
-	r, err := pdf.NewReader(f, info.Size())
+	return pdfTextData(data)
+}
+
+// pdfTextData is pdfText for in-memory content (TOS API reads).
+func pdfTextData(data []byte) (txt string) {
+	defer func() { _ = recover() }()
+	r, err := pdf.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		return ""
 	}
@@ -517,6 +510,139 @@ func pdfText(path string) string {
 		}
 	}
 	return buf.String()
+}
+
+// fileChunks extracts the embeddable text of one local file: document bodies
+// (plain text or PDF text layer) or the bare name for media kinds.
+func (ix *Indexer) fileChunks(path, kind, name string, size int64) ([]string, error) {
+	var chunks []string
+	switch {
+	case kind == KindDocument && strings.ToLower(filepath.Ext(path)) == ".pdf":
+		if size <= maxPDFBytes {
+			if data, err := os.ReadFile(path); err == nil {
+				if txt := pdfTextData(data); txt != "" {
+					chunks = chunkText(txt)
+				}
+			}
+		}
+	case kind == KindDocument:
+		if size <= maxTextBytes {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return nil, err
+			}
+			chunks = chunkText(string(data))
+		}
+	default: // audio / video / image: name-level match only, for now
+		chunks = []string{strings.TrimSuffix(name, filepath.Ext(name))}
+	}
+	return chunks, nil
+}
+
+// indexOne writes the manifest row and, when a model is configured, the
+// content vectors for one file.
+func indexOne(ctx context.Context, st *Store, cfg embedcfg.Config, modelOK bool,
+	path, name, kind string, size, mt int64, chunks []string) error {
+	if err := st.UpsertFiles([]FileRow{{
+		Path: path, Name: name, Kind: kind, Size: size, MTime: mt,
+	}}); err != nil {
+		return err
+	}
+	if !modelOK {
+		return nil
+	}
+	for start := 0; start < len(chunks); start += embedBatch {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		end := min(start+embedBatch, len(chunks))
+		vecs, err := Embed(ctx, cfg, chunks[start:end])
+		if err != nil {
+			return err
+		}
+		batch := make([]Chunk, 0, end-start)
+		for i, v := range vecs {
+			batch = append(batch, Chunk{
+				Path: path, MTime: mt, Pos: start + i,
+				Text: chunks[start+i], Vec: v,
+			})
+		}
+		if err := st.UpsertPath(batch); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// skipFMName mirrors the local walk's skip rules for TOS listings.
+func skipFMName(name string) bool {
+	return strings.HasPrefix(name, ".") || name == "#recycle" || name == "@tmp"
+}
+
+// apiWalkRoot indexes a TOS-managed tree through the file manager API,
+// acting as the delegated user. Seen/known bookkeeping matches the local
+// walk so incremental scans and cleanup stay uniform.
+func (ix *Indexer) apiWalkRoot(ctx context.Context, st *Store, cfg embedcfg.Config,
+	modelOK bool, client *tosbridge.Client, root string,
+	known map[string]int64, seen map[string]bool, files *int64) error {
+	seen[root] = true
+	var walk func(dir string, depth int) error
+	walk = func(dir string, depth int) error {
+		if depth > 24 { // sanity cap against pathological trees
+			return nil
+		}
+		entries, err := client.FMList(dir, 200)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if e.Hidden || skipFMName(e.Name) {
+				continue
+			}
+			if e.IsDir {
+				if err := walk(e.Path, depth+1); err != nil {
+					return err
+				}
+				continue
+			}
+			kind := classify(filepath.Ext(e.Name))
+			if kind == "" || e.Size == 0 {
+				continue
+			}
+			seen[e.Path] = true
+			*files++
+			if old, ok := known[e.Path]; ok && old == e.MTime {
+				continue // unchanged
+			}
+			var chunks []string
+			switch {
+			case kind == KindDocument && strings.ToLower(filepath.Ext(e.Name)) == ".pdf":
+				if e.Size <= maxPDFBytes {
+					if data, err := client.FMRead(e.Path, maxPDFBytes); err == nil {
+						if txt := pdfTextData(data); txt != "" {
+							chunks = chunkText(txt)
+						}
+					}
+				}
+			case kind == KindDocument:
+				if e.Size <= maxTextBytes {
+					if data, err := client.FMRead(e.Path, maxTextBytes); err == nil {
+						chunks = chunkText(string(data))
+					}
+				}
+			default: // audio / video / image: name-level match only, for now
+				chunks = []string{strings.TrimSuffix(e.Name, filepath.Ext(e.Name))}
+			}
+			if err := indexOne(ctx, st, cfg, modelOK, e.Path, e.Name, kind, e.Size, e.MTime, chunks); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return walk(root, 0)
 }
 
 // chunkText splits s into overlapping character windows on rune boundaries.

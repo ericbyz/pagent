@@ -40,6 +40,7 @@ type Server struct {
 	search      *search.Indexer
 	embedPath   string
 	libraryPath string
+	sessionPath string
 	// uiPrefsPath archives the UI language so the agent matches it
 	uiPrefsPath string
 
