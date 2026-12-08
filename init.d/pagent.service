@@ -12,6 +12,9 @@ EnvironmentFile=/usr/local/pagent/pagent.env
 Environment=PAGENT_CONFIG=/usr/local/pagent/data/config.json
 Environment=PI_CODING_AGENT_DIR=/usr/local/pagent/data/pi-home
 WorkingDirectory=/usr/local/pagent/data/workspace
+# root-run pre-start: the App Center installer may leave the data tree
+# root-owned; fix it before dropping to the pagent user
+ExecStartPre=+/usr/local/pagent/bin/fixperms
 ExecStart=/usr/local/pagent/bin/pagent serve
 TimeoutStartSec=60
 TimeoutStopSec=15

@@ -129,6 +129,7 @@ build_platform() {
     install -m 644 config.ini    "${staging}/usr/local/${APP_ID}/config.ini"
     install -m 644 pagent.env    "${staging}/usr/local/${APP_ID}/pagent.env"
     install -m 644 pagent.lang   "${staging}/usr/local/${APP_ID}/pagent.lang"
+    install -m 755 packaging-extras/fixperms.sh "${staging}/usr/local/${APP_ID}/bin/fixperms"
     install -m 644 images/icons/pagent.svg "${staging}/usr/local/${APP_ID}/images/icons/pagent.svg"
     install -m 644 init.d/pagent.service "${staging}/usr/local/${APP_ID}/init.d/pagent.service"
     install -m 644 packaging-extras/pagent.config.default "${staging}/usr/local/${APP_ID}/packaging-extras/pagent.config.default"
