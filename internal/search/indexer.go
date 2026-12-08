@@ -358,9 +358,15 @@ func (ix *Indexer) scan(ctx context.Context) {
 		ix.Scans.Add(1)
 	}
 
+	var rootErrs []string
 	for _, root := range roots {
 		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
+				if path == root {
+					// the user picked this folder but the service cannot
+					// read it — surface instead of silently indexing zero
+					rootErrs = append(rootErrs, fmt.Sprintf("%s: %v", root, err))
+				}
 				return nil // unreadable entries are skipped, not fatal
 			}
 			if err := ctx.Err(); err != nil {
@@ -468,7 +474,11 @@ func (ix *Indexer) scan(ctx context.Context) {
 		ix.Chunks.Store(int64(n))
 	}
 	ix.Files.Store(files)
-	ix.LastErr.Store("")
+	if len(rootErrs) > 0 && files == 0 {
+		ix.LastErr.Store("cannot read selected folders: " + strings.Join(rootErrs, "; "))
+	} else {
+		ix.LastErr.Store("")
+	}
 	ix.LastRun.Store(time.Now())
 	ix.Scans.Add(1)
 }

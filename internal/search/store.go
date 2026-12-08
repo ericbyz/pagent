@@ -25,8 +25,11 @@ func Open(path string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	// WAL keeps background indexing from blocking queries.
+	// WAL keeps background indexing from blocking queries; busy_timeout
+	// makes short overlaps (a scan closing while a query opens) wait
+	// instead of failing with SQLITE_BUSY.
 	for _, stmt := range []string{
+		"PRAGMA busy_timeout=5000",
 		"PRAGMA journal_mode=WAL",
 		"PRAGMA synchronous=NORMAL",
 		`CREATE TABLE IF NOT EXISTS chunks (
