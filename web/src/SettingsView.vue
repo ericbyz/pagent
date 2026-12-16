@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from "vue";
 import { jsonRequest, request } from "./api";
 import { i18n, setLocale } from "./i18n";
 import PSelect from "./pSelect.vue";
+import SkillsView from "./SkillsView.vue";
 import PToggle from "./pToggle.vue";
 import UiIcon from "./UiIcon.vue";
 
@@ -18,7 +19,7 @@ interface Provider {
 }
 
 const props = defineProps<{ initialSection: string }>();
-const emit = defineEmits<{ changed: [section: string]; gotoSkills: [] }>();
+const emit = defineEmits<{ changed: [section: string] }>();
 
 // ---- navigation ----
 const search = ref("");
@@ -40,7 +41,7 @@ const groups = [
       items: [
         { key: "policy", label: "安全与策略", icon: "shield" },
         { key: "search", label: "语义搜索", icon: "search" },
-        { key: "skills-link", label: "技能", icon: "skills" },
+        { key: "skills", label: "技能", icon: "skills" },
       ],
     },
     {
@@ -58,10 +59,6 @@ const navGroups = computed(() => {
 });
 
 function navTo(item: { key: string }) {
-  if (item.key === "skills-link") {
-    emit("gotoSkills");
-    return;
-  }
   active.value = item.key;
   savedFlash.value = "";
   error.value = "";
@@ -350,7 +347,6 @@ onMounted(() => {
         >
           <UiIcon :name="item.icon" />
           {{ item.label }}
-          <span v-if="item.key === 'skills-link'" class="nav-ext" aria-hidden="true">↗</span>
         </button>
       </div>
       <p v-if="!navGroups.length" class="empty-state">没有匹配的设置。</p>
@@ -639,6 +635,13 @@ onMounted(() => {
         </section>
       </template>
 
+      <!-- 技能（内联管理，与其余设置一致，不再跳页） -->
+      <template v-else-if="active === 'skills'">
+        <div class="skills-inline">
+          <SkillsView />
+        </div>
+      </template>
+
       <!-- 关于 -->
       <template v-else-if="active === 'about'">
         <section class="s-section">
@@ -685,6 +688,11 @@ onMounted(() => {
 .nav-item:hover { background: var(--bg-hover); }
 .nav-item[aria-current] { background: var(--accent-soft); color: var(--accent); font-weight: 650; }
 .nav-ext { margin-left: auto; color: var(--text-dim); }
+/* inline skills management: neutralize the nested page scroll/page frame so
+   it flows inside the settings panel like every other section */
+.skills-inline { min-width: 0; }
+.skills-inline :deep(.page-scroll) { height: auto; overflow: visible; padding: 0; }
+.skills-inline :deep(.page-content) { max-width: none; margin: 0; padding: 0; }
 .set-content { max-width: 60rem; }
 .set-fields { margin: 0; border: 0; min-inline-size: 0; padding: 0; }
 .set-content > .notice { margin-bottom: .75rem; }

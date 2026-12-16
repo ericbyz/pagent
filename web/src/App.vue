@@ -433,7 +433,7 @@ onBeforeUnmount(() => {
       <AutomationsView v-else-if="tab === 'automations'" />
       <LibraryView v-else-if="tab === 'files'" />
 
-      <SettingsView v-else-if="tab === 'settings'" :initial-section="settingsSection" @changed="settingsChanged" @goto-skills="navigate('skills')" />
+      <SettingsView v-else-if="tab === 'settings'" :initial-section="settingsSection" @changed="settingsChanged" />
 
       <template v-else-if="tab === 'chat'">
         <div ref="listEl" class="list" :data-empty="chatEmpty">
