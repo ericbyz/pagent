@@ -59,11 +59,15 @@ case "$1" in
         fi
         systemctl daemon-reload 2>/dev/null || true
         systemctl enable "pagent.service" 2>/dev/null || true
-        # an active service must actually reload the new binary on upgrade
+        # an active service must actually reload the new binary on upgrade;
+        # a slow start must NOT fail the whole package install (TOS can
+        # enable the app again) — so the result is reported, not enforced
         if systemctl is-active --quiet "pagent.service"; then
-            systemctl restart "pagent.service"
+            systemctl restart "pagent.service" 2>/dev/null \
+                || echo "pagent: restart did not complete (TOS 启用可重试)"
         else
-            systemctl start "pagent.service"
+            systemctl start "pagent.service" 2>/dev/null \
+                || echo "pagent: start did not complete (TOS 启用可重试)"
         fi
         ;;
     *) ;;
