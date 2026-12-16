@@ -248,6 +248,24 @@ func (s *Store) CountByKind() (map[string]int, error) {
 	return out, rows.Err()
 }
 
+// CountFiles is the total for the same filter ListFiles uses, so the UI can
+// render a pager over big libraries.
+func (s *Store) CountFiles(kind, q string) (int, error) {
+	sql := "SELECT COUNT(*) FROM files WHERE 1=1"
+	args := []any{}
+	if kind != "" {
+		sql += " AND kind = ?"
+		args = append(args, kind)
+	}
+	if q != "" {
+		sql += " AND name LIKE ?"
+		args = append(args, "%"+q+"%")
+	}
+	var n int
+	err := s.db.QueryRow(sql, args...).Scan(&n)
+	return n, err
+}
+
 // KnownMtimes returns path → (mtime, chunk count) for incremental scans.
 func (s *Store) KnownMtimes() (map[string]int64, error) {
 	rows, err := s.db.Query("SELECT path, mtime, COUNT(*) FROM chunks GROUP BY path")

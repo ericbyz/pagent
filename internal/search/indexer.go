@@ -301,6 +301,16 @@ func (ix *Indexer) CountByKind() (map[string]int, error) {
 	return st.CountByKind()
 }
 
+// CountFiles is the filtered manifest total for the library pager.
+func (ix *Indexer) CountFiles(kind, q string) (int, error) {
+	st, done, err := ix.openStore()
+	if err != nil {
+		return 0, err
+	}
+	defer done()
+	return st.CountFiles(kind, q)
+}
+
 // Reindex kicks a background incremental scan; returns false if one is
 // already running.
 func (ix *Indexer) Reindex() bool {

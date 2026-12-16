@@ -38,11 +38,17 @@ const rootsError = ref("");
 
 const files = ref<FileRow[]>([]);
 const counts = ref<Record<string, number>>({});
+const total = ref(0);
+const page = ref(1);
+const pageSize = 100;
 const roots = ref<string[]>([]);
 const listError = ref("");
 const listLoading = ref(false);
 const kind = ref<Kind>("");
 const nameFilter = ref("");
+let filterTimer = 0;
+
+const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize)));
 
 const searchQ = ref("");
 const searching = ref(false);
@@ -64,9 +70,7 @@ const KINDS: { id: Kind; label: string }[] = [
   { id: "image", label: "libKindImage" },
 ];
 
-const filteredFiles = computed(() =>
-  files.value.filter((f) => !nameFilter.value || f.name.toLowerCase().includes(nameFilter.value.toLowerCase())),
-);
+const filteredFiles = computed(() => files.value); // filtering is server-side (paginated)
 
 function kindIcon(kind: string) {
   switch (kind) {
@@ -132,17 +136,41 @@ async function loadFiles() {
   listLoading.value = true;
   listError.value = "";
   try {
-    const resp = await request(`/api/library?kind=${kind.value}&limit=1000`);
+    const offset = (page.value - 1) * pageSize;
+    const qs = new URLSearchParams({
+      kind: kind.value, limit: String(pageSize), offset: String(offset),
+    });
+    if (nameFilter.value.trim()) qs.set("q", nameFilter.value.trim());
+    const resp = await request(`/api/library?${qs}`);
     const data = await resp.json();
     files.value = data.files ?? [];
     counts.value = data.counts ?? {};
+    total.value = data.total ?? files.value.length;
     roots.value = data.roots ?? [];
     if (data.last_error) listError.value = data.last_error;
+    if (files.value.length === 0 && page.value > 1) {
+      page.value = Math.max(1, pageCount.value); // shrank below this page
+      void loadFiles();
+    }
   } catch (e) {
     listError.value = (e as Error).message;
   } finally {
     listLoading.value = false;
   }
+}
+
+function gotoPage(p: number) {
+  if (p < 1 || p > pageCount.value || p === page.value) return;
+  page.value = p;
+  void loadFiles();
+}
+
+function onFilterInput() {
+  window.clearTimeout(filterTimer);
+  filterTimer = window.setTimeout(() => {
+    page.value = 1;
+    void loadFiles();
+  }, 300);
 }
 
 async function loadStatus() {
@@ -204,6 +232,7 @@ async function openPreview(row: FileRow) {
 
 function onKindChange(next: Kind) {
   kind.value = next;
+  page.value = 1;
   void loadFiles();
 }
 
@@ -306,7 +335,7 @@ onMounted(() => {
         </div>
 
         <div class="filter-row">
-          <input v-model="nameFilter" class="field" :placeholder="t('colName')" :aria-label="t('colName')" />
+          <input v-model="nameFilter" class="field" :placeholder="t('colName')" :aria-label="t('colName')" @input="onFilterInput" />
         </div>
 
         <p v-if="listError" class="notice" data-error="true" role="alert">{{ listError }}</p>
@@ -333,6 +362,12 @@ onMounted(() => {
             </tr>
           </tbody>
         </table>
+
+        <div v-if="total > pageSize" class="pager">
+          <button class="ghost" :disabled="page <= 1" @click="gotoPage(page - 1)">‹ {{ t("libPagePrev") }}</button>
+          <span class="pager-info">{{ (page - 1) * pageSize + 1 }}–{{ Math.min(page * pageSize, total) }} / {{ total }} {{ t("libTotalItems") }}</span>
+          <button class="ghost" :disabled="page >= pageCount" @click="gotoPage(page + 1)">{{ t("libPageNext") }} ›</button>
+        </div>
       </section>
     </div>
   </div>
@@ -396,4 +431,7 @@ onMounted(() => {
 .preview-name { flex: 1; min-width: 4rem; margin: 0; font-size: 1rem; overflow-wrap: anywhere; }
 .preview-text { display: block; width: 100%; min-height: 16rem; height: clamp(16rem, 42vh, 36rem); resize: vertical; font: .9rem/1.55 var(--mono); background: var(--canvas); }
 .preview .notice { margin-top: .65rem; }
+.pager { display: flex; align-items: center; justify-content: center; gap: .9rem; padding: .7rem 1rem .9rem; border-top: 1px solid var(--border); }
+.pager-info { color: var(--text-dim); font-size: .82rem; font-variant-numeric: tabular-nums; }
+.pager .ghost { min-height: 2rem; font-size: .82rem; }
 </style>

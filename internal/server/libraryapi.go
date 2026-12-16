@@ -242,13 +242,17 @@ func (s *Server) handleLibraryList(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	total, err := s.search.CountFiles(kind, q.Get("q"))
+	if err != nil {
+		total = len(files)
+	}
 	counts, err := s.search.CountByKind()
 	if err != nil {
 		counts = map[string]int{}
 	}
 	// surface a scan problem without failing the listing
 	status := s.search.Status()
-	resp := map[string]any{"files": files, "counts": counts, "roots": status.Roots}
+	resp := map[string]any{"files": files, "counts": counts, "total": total, "roots": status.Roots}
 	if status.LastErr != "" {
 		resp["last_error"] = status.LastErr
 	}
