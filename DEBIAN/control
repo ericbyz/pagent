@@ -11,5 +11,7 @@ Description: pagent - NAS AI assistant built on the pi agent runtime
  skill system (built-in, uploaded, git/npm), a visible tool policy engine,
  and NAS file access under user confirmation. Ships the pinned pi 1.7.0
  standalone binary (MIT, no Node.js needed) plus a static Go host; the web
- UI is embedded in the host binary. Listens on 127.0.0.1:18260 behind the
- TOS app router. Project: https://github.com/ericbyz/pagent (MIT).
+ UI is embedded in the host binary. Listens on
+ :18260 (TOS open_path); the web API authenticates via the TOS session
+ or a local admin password, and mutating requests are CSRF-protected.
+ Project: https://github.com/ericbyz/pagent (MIT).

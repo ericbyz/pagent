@@ -10,6 +10,9 @@
 const DEFAULT_HOST_URL = "http://127.0.0.1:18260";
 const POLICY_TIMEOUT_MS = 5000;
 const TOOL_TIMEOUT_MS = 60000;
+// The host mints this per spawn and hands it over through the environment;
+// loopback alone is not accepted (SEC-3).
+const BRIDGE_TOKEN = process.env.PAGENT_BRIDGE_TOKEN ?? "";
 
 export type PolicyDecision = "allow" | "confirm" | "deny";
 
@@ -81,8 +84,12 @@ export class HostClient {
 
   private async fetchWithTimeout(path: string, init: RequestInit): Promise<Response> {
     const timeout = path === "/api/bridge/policy" ? POLICY_TIMEOUT_MS : TOOL_TIMEOUT_MS;
+    const headers = { ...init.headers } as Record<string, string>;
+    if (BRIDGE_TOKEN) {
+      headers["X-Pagent-Token"] = BRIDGE_TOKEN;
+    }
     try {
-      return await fetch(`${this.baseUrl}${path}`, { ...init, signal: AbortSignal.timeout(timeout) });
+      return await fetch(`${this.baseUrl}${path}`, { ...init, headers, signal: AbortSignal.timeout(timeout) });
     } catch (err) {
       const cause = err instanceof Error ? err.message : String(err);
       throw new Error(`pagent ${path.split("?")[0]}: ${cause}`);

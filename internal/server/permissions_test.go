@@ -2,7 +2,6 @@ package server
 
 import (
 	"io"
-	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -13,10 +12,14 @@ import (
 
 func TestPresetSwitchKeepsRules(t *testing.T) {
 	s := New(config.Config{DataDir: t.TempDir(), PolicyAllow: []string{"edit"}, PolicyDeny: []string{"bash"}}, nil, nil, nil, nil)
+	tok, _ := s.newWebSession()
 	update := func(body string, status int) {
 		t.Helper()
+		req := httptest.NewRequest("PUT", "/api/policy", strings.NewReader(body))
+		req.Header.Set("Cookie", sessionCookie+"="+tok)
+		req.Header.Set(clientHeader, "web")
 		w := httptest.NewRecorder()
-		s.Handler().ServeHTTP(w, httptest.NewRequest("PUT", "/api/policy", strings.NewReader(body)))
+		s.Handler().ServeHTTP(w, req)
 		if w.Code != status {
 			t.Fatalf("policy %d: %s", w.Code, w.Body.String())
 		}
@@ -42,7 +45,7 @@ func TestTOSUsesConfiguredServer(t *testing.T) {
 		tos := fakeTOS(t, `{"code":true,"data":"`+name+`"}`)
 		t.Cleanup(tos.Close)
 		host, _, _ := newLibraryServer(t, tos.URL)
-		resp, err := http.Post(host.URL+"/api/tos/get", "application/json", strings.NewReader(`{"path":"/v2/folder/list"}`))
+		resp, err := host.Client().Post(host.URL+"/api/tos/get", "application/json", strings.NewReader(`{"path":"/v2/folder/list"}`))
 		if err != nil {
 			t.Fatal(err)
 		}

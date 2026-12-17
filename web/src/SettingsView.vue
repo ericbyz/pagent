@@ -759,7 +759,7 @@ onMounted(() => {
             </div>
             <div class="s-row">
               <div class="s-info"><div class="s-title">项目主页</div><div class="s-sub">问题反馈与文档。</div></div>
-              <a class="s-value link" href="https://github.com/ericbyz/pagent" target="_blank">ericbyz/pagent</a>
+              <a class="s-value link" href="https://github.com/ericbyz/pagent" target="_blank" rel="noopener">ericbyz/pagent</a>
             </div>
           </div>
         </section>

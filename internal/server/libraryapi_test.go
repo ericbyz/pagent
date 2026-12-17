@@ -100,6 +100,9 @@ func newLibraryServer(t *testing.T, tosURL string) (*httptest.Server, string, *n
 		filepath.Join(tmp, "embed.cfg.json"), libPath, logger))
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
+	// authenticated client, same contract as the real browser
+	tok, _ := srv.newWebSession()
+	ts.Client().Transport = authedTransport{inner: ts.Client().Transport, cookie: tok}
 	return ts, tmp, nas
 }
 
@@ -113,7 +116,7 @@ func nasfsToRoots(in []config.FSRoot) []nasfs.Root {
 
 func TestLibraryRootsUnconfigured(t *testing.T) {
 	ts, _, _ := newLibraryServer(t, "")
-	resp, err := http.Get(ts.URL + "/api/library/roots")
+	resp, err := ts.Client().Get(ts.URL + "/api/library/roots")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +142,7 @@ func TestLibraryRootsListAndSelect(t *testing.T) {
 	ts, tmp, nas := newLibraryServer(t, tos.URL)
 
 	// list: two shares, one flagged encrypted
-	resp, err := http.Get(ts.URL + "/api/library/roots")
+	resp, err := ts.Client().Get(ts.URL + "/api/library/roots")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,7 +171,7 @@ func TestLibraryRootsListAndSelect(t *testing.T) {
 		t.Fatal(err)
 	}
 	put.Header.Set("Content-Type", "application/json")
-	resp2, err := http.DefaultClient.Do(put)
+	resp2, err := ts.Client().Do(put)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +196,7 @@ func TestLibraryRootsListAndSelect(t *testing.T) {
 
 	// relative paths are refused
 	put2, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/library/roots", strings.NewReader(`{"paths":["relative/path"]}`))
-	resp3, err := http.DefaultClient.Do(put2)
+	resp3, err := ts.Client().Do(put2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,6 +226,9 @@ func TestLibraryCookiePassthrough(t *testing.T) {
 	mux.HandleFunc("/v2/login", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("X-Rsa-Token", pub)
 		w.WriteHeader(200)
+	})
+	mux.HandleFunc("/v2/login/state", func(w http.ResponseWriter, _ *http.Request) {
+		w.Write([]byte(`{"code":true,"data":{"is_login":true}}`))
 	})
 	mux.HandleFunc("/v2/folder/list", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Cookie") == "" {
@@ -256,7 +262,7 @@ func TestLibraryCookiePassthrough(t *testing.T) {
 
 	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/library/roots", nil)
 	req.Header.Set("Cookie", "TMSESSNAME=abc123; X-Csrf-Token=tok1")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := ts.Client().Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,7 +281,13 @@ func TestLibraryCookiePassthrough(t *testing.T) {
 
 func TestLibraryListEmpty(t *testing.T) {
 	ts, _, _ := newLibraryServer(t, "")
-	resp, body := get(t, ts.URL+"/api/library")
+	resp0, err0 := ts.Client().Get(ts.URL + "/api/library")
+	if err0 != nil {
+		t.Fatal(err0)
+	}
+	defer resp0.Body.Close()
+	body0, _ := io.ReadAll(resp0.Body)
+	resp, body := resp0, string(body0)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d", resp.StatusCode)
 	}
@@ -329,7 +341,7 @@ func TestIndexedLibraryRemoteAccess(t *testing.T) {
 			t.Fatal(err)
 		}
 		req.Header.Set("Cookie", "sid=test")
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := host.Client().Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}

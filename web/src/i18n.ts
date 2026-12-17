@@ -221,7 +221,7 @@ export async function setLocale(pref: string) {
   try {
     await fetch("/api/ui-prefs", {
       method: "PUT",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-Pagent-Client": "web" },
       body: JSON.stringify({ locale: pref }),
     });
   } catch { /* host offline; local pref still works */ }

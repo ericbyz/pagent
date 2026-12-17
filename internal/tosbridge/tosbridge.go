@@ -7,6 +7,8 @@ package tosbridge
 import (
 	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -63,6 +65,58 @@ func LoadConfig(path string) (Config, error) {
 	}
 	err = json.Unmarshal(data, &c)
 	return c, err
+}
+
+// ---- stored-secret sealing (SEC-6: the TOS password is not kept as
+// plaintext on disk; the key lives in DataDir/.hostkey, which the fence
+// never exposes to the agent) ----
+
+// SecretPrefix marks a sealed value. Unprefixed values are legacy
+// plaintext and still load; the next save re-seals them.
+const SecretPrefix = "enc:v1:"
+
+// SealSecret encrypts plaintext with AES-256-GCM under key.
+func SealSecret(key, plaintext []byte) (string, error) {
+	if len(key) != 32 {
+		return "", errors.New("seal key must be 32 bytes")
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return "", err
+	}
+	sealed := gcm.Seal(nonce, nonce, plaintext, nil)
+	return SecretPrefix + base64.StdEncoding.EncodeToString(sealed), nil
+}
+
+// OpenSecret reverses SealSecret; legacy plaintext passes through.
+func OpenSecret(key []byte, sealed string) ([]byte, error) {
+	if !strings.HasPrefix(sealed, SecretPrefix) {
+		return []byte(sealed), nil
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(sealed, SecretPrefix))
+	if err != nil {
+		return nil, err
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) < gcm.NonceSize() {
+		return nil, errors.New("sealed secret too short")
+	}
+	return gcm.Open(nil, raw[:gcm.NonceSize()], raw[gcm.NonceSize():], nil)
 }
 
 // Client is a logged-in TOS session, safe for one request at a time (the

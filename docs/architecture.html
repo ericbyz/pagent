@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pagent 架构图</title>
+<style>
+  :root {
+    --ink: #1a2233;
+    --muted: #5b6675;
+    --line: #d5dbe4;
+    --bg: #f4f6f9;
+    --browser: #e8f0fe;  --browser-edge: #3b74d9;
+    --host: #e6f4ec;     --host-edge: #2f9d63;
+    --pi: #fdf0e3;       --pi-edge: #d97c2b;
+    --ext: #eef0f3;      --ext-edge: #8a93a3;
+    --wire: #7c8697;
+    --mono: ui-monospace, "Cascadia Code", Consolas, "JetBrains Mono", monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 32px 16px 56px;
+    background: var(--bg); color: var(--ink);
+    font: 15px/1.55 system-ui, "Segoe UI", "Microsoft YaHei", sans-serif;
+  }
+  .wrap { max-width: 1060px; margin: 0 auto; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .sub { color: var(--muted); font-size: 13px; margin-bottom: 24px; }
+  .sub code { font-family: var(--mono); font-size: 12px; }
+
+  /* ---- layer boxes ---- */
+  .layer {
+    border: 1.5px solid var(--line); border-radius: 12px;
+    background: #fff; padding: 14px 18px 16px;
+  }
+  .layer.browser { background: var(--browser); border-color: var(--browser-edge); }
+  .layer.host    { background: var(--host);    border-color: var(--host-edge); }
+  .layer.pi      { background: var(--pi);      border-color: var(--pi-edge); }
+  .layer > .head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px; }
+  .layer > .head .name { font-weight: 700; font-size: 15.5px; }
+  .layer > .head .meta { color: var(--muted); font-size: 12.5px; font-family: var(--mono); }
+  .tag {
+    display: inline-block; padding: 1px 8px; border-radius: 20px;
+    font-size: 11.5px; border: 1px solid currentColor; white-space: nowrap;
+  }
+  .chips { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip {
+    background: rgba(255,255,255,.75); border: 1px solid var(--line);
+    border-radius: 6px; padding: 2px 9px; font-size: 12.5px;
+  }
+
+  /* ---- connectors ---- */
+  .connector { position: relative; height: 64px; display: flex; }
+  .connector .half { flex: 1; position: relative; }
+  .wire { position: absolute; left: 50%; top: 6px; bottom: 6px; width: 0; border-left: 2px solid var(--wire); }
+  .wire::after {
+    content: ""; position: absolute; left: -5px;
+    border: 5px solid transparent;
+  }
+  .wire.down::after { bottom: -1px; border-top: 7px solid var(--wire); border-bottom: 0; }
+  .wire.up::after   { top: -1px;    border-bottom: 7px solid var(--wire); border-top: 0; }
+  .wlabel {
+    position: absolute; left: 50%; top: 50%; transform: translate(12px, -50%);
+    font-size: 12px; color: var(--muted); white-space: nowrap;
+  }
+  .wlabel.leftside { transform: translate(calc(-100% - 12px), -50%); text-align: right; }
+  .wlabel b { color: var(--ink); font-weight: 600; }
+
+  /* ---- host route grid ---- */
+  .routes { margin-top: 12px; display: grid; grid-template-columns: 1fr 22px 1fr; gap: 7px 10px; align-items: center; }
+  .route {
+    background: rgba(255,255,255,.8); border: 1px solid var(--line); border-radius: 6px;
+    padding: 4px 10px; font-family: var(--mono); font-size: 12px; justify-self: end; text-align: right;
+  }
+  .module {
+    background: #fff; border: 1px solid var(--host-edge); border-radius: 6px;
+    padding: 4px 10px; font-size: 12.5px;
+  }
+  .module b { font-family: var(--mono); font-size: 12px; }
+  .module small { color: var(--muted); }
+  .ra { color: var(--wire); font-size: 13px; text-align: center; }
+  @media (max-width: 760px) {
+    .routes { grid-template-columns: 1fr; }
+    .ra { display: none; }
+    .route { justify-self: stretch; text-align: left; }
+  }
+
+  /* ---- pi internals ---- */
+  .pi-core { margin-top: 10px; font-size: 13px; color: var(--ink); }
+  .bridge {
+    margin-top: 10px; background: rgba(255,255,255,.85);
+    border: 1px dashed var(--pi-edge); border-radius: 8px; padding: 10px 14px;
+  }
+  .bridge .bname { font-family: var(--mono); font-size: 12.5px; font-weight: 700; }
+  .bridge .bmeta { color: var(--muted); font-size: 12px; }
+  .bridge ol { margin: 8px 0 0; padding-left: 22px; font-size: 13px; }
+  .bridge li { margin: 3px 0; }
+  .bridge code, .route code { font-family: var(--mono); }
+
+  /* ---- external ---- */
+  .ext-row { margin-top: 18px; display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; }
+  @media (max-width: 760px) { .ext-row { grid-template-columns: 1fr; } }
+  .ext {
+    background: var(--ext); border: 1px solid var(--ext-edge);
+    border-radius: 10px; padding: 10px 14px;
+  }
+  .ext .ename { font-weight: 700; font-size: 13.5px; }
+  .ext .edesc { font-size: 12.5px; color: var(--muted); margin-top: 2px; }
+  .ext .esrc {
+    display: inline-block; margin-top: 8px; font-size: 11.5px;
+    background: #fff; border: 1px solid var(--line); border-radius: 20px; padding: 1px 9px;
+  }
+
+  /* ---- notes ---- */
+  .notes { margin-top: 26px; border-top: 1px solid var(--line); padding-top: 14px; }
+  .notes h2 { font-size: 15px; margin: 0 0 8px; }
+  .notes ul { margin: 0; padding-left: 20px; font-size: 13px; color: var(--ink); }
+  .notes li { margin: 4px 0; }
+  .notes code { font-family: var(--mono); font-size: 12px; }
+  footer { margin-top: 22px; font-size: 12px; color: var(--muted); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>pagent 架构图</h1>
+  <div class="sub">TOS 7 NAS 自托管 AI 助手 · Go 宿主 + pi Agent 运行时（引脚 v1.7.0）· 与 <code>docs/architecture.md</code> 同步，更新于 2026-12-17（含手动索引 / 本地媒体识别 / TOS 委托读取）</div>
+
+  <!-- 1. 浏览器 -->
+  <div class="layer browser">
+    <div class="head">
+      <span class="name">浏览器</span>
+      <span class="tag">Vue 3 + Vite SPA（构建产物 go:embed 进宿主）</span>
+    </div>
+    <div class="chips">
+      <span class="chip">聊天（SSE 流式渲染）</span>
+      <span class="chip">技能</span>
+      <span class="chip">文件库</span>
+      <span class="chip">自动化</span>
+      <span class="chip">设置</span>
+    </div>
+  </div>
+
+  <!-- connector: browser <-> host -->
+  <div class="connector">
+    <div class="half">
+      <div class="wire down"></div>
+      <div class="wlabel leftside"><b>REST JSON</b>　/api/* 请求 / 应答</div>
+    </div>
+    <div class="half">
+      <div class="wire up"></div>
+      <div class="wlabel"><b>SSE</b>　/api/chat/events（pi 事件 verbatim 转发）</div>
+    </div>
+  </div>
+
+  <!-- 2. Go 宿主 -->
+  <div class="layer host">
+    <div class="head">
+      <span class="name">Go 宿主</span>
+      <span class="tag">cmd/pagent · 静态二进制（CGO_ENABLED=0）</span>
+      <span class="meta">:18260 · internal/server → internal/* 领域模块</span>
+    </div>
+    <div class="routes">
+      <div class="route">/api/chat/*（prompt · abort · sessions · ui-response）<br>/api/chat/events（SSE）</div>
+      <div class="ra">─▶</div>
+      <div class="module"><b>agent</b>　pi 子进程 RPC 监管（Manager / Session，JSONL 协议）</div>
+
+      <div class="route">/api/policy · /api/bridge/policy</div>
+      <div class="ra">─▶</div>
+      <div class="module"><b>policy</b>　预设 + allow/deny 裁决</div>
+
+      <div class="route">/api/fs/*（list · read · write · mkdir · move · remove · usage · upload/download）</div>
+      <div class="ra">─▶</div>
+      <div class="module"><b>nasfs</b>　路径围栏：workdir rw，配置根 ro/rw，library 根 ro；库内路径本地拒绝时经 TOS 文件管理委托回读</div>
+
+      <div class="route">/api/skills</div>
+      <div class="ra">─▶</div>
+      <div class="module"><b>skills</b>　内置只读层 + 用户已安装层</div>
+
+      <div class="route">/api/search · /api/search/{status,decision,stop,reindex} · /api/embed*（含 /api/embed/local）</div>
+      <div class="ra">─▶</div>
+      <div class="module"><b>search + embedcfg</b>　手动触发的 SQLite 向量索引（WAL，暴力余弦）；媒体识别（ffmpeg + 本地 ASR/视觉）</div>
+
+      <div class="route">/api/library*（含 /api/library/media）</div>
+      <div class="ra">─▶</div>
+      <div class="module"><b>library</b>　library.json 选中根（只读并入围栏）+ tos.session.json 委托会话</div>
+
+      <div class="route">/api/automations*</div>
+      <div class="ra">─▶</div>
+      <div class="module"><b>automation</b>　调度器：启动即跑 + 每分钟 tick</div>
+
+      <div class="route">/api/tos/*</div>
+      <div class="ra">─▶</div>
+      <div class="module"><b>tosbridge</b>　RSA 加密登录 + 白名单只读代理</div>
+
+      <div class="route">/api/models</div>
+      <div class="ra">─▶</div>
+      <div class="module"><b>modelcfg</b>　渲染 pi models.json（子进程拾取）</div>
+
+      <div class="route">/api/ui-prefs · /api/health · /api/version</div>
+      <div class="ra">─▶</div>
+      <div class="module">ui.json 持久化 · 健康与版本</div>
+    </div>
+  </div>
+
+  <!-- connector: host <-> pi -->
+  <div class="connector">
+    <div class="half">
+      <div class="wire down"></div>
+      <div class="wlabel leftside"><b>stdio JSONL</b>　pi RPC<br>每对话一个子进程；自动化另起短命子进程（--no-session）</div>
+    </div>
+    <div class="half">
+      <div class="wire up"></div>
+      <div class="wlabel"><b>loopback HTTP</b>　bridge 主动回调<br>策略门 · /api/fs/* · /api/search · /api/tos/get</div>
+    </div>
+  </div>
+
+  <!-- 3. pi -->
+  <div class="layer pi">
+    <div class="head">
+      <span class="name">pi Agent 运行时</span>
+      <span class="tag">UPSTREAM 引脚 v1.7.0 · 独立二进制内嵌 Bun（不依赖系统 Node）</span>
+    </div>
+    <div class="pi-core">Agent 内核：工具循环 · 会话（JSONL 树）· 压缩 · MCP · <b>直连 LLM 端点</b></div>
+    <div class="bridge">
+      <span class="bname">bridge/dist/index.js</span>
+      <span class="bmeta">　pi 扩展 · 编译后零运行时依赖 · jiti 加载</span>
+      <ol>
+        <li><b>策略门</b>：每个 <code>tool_call</code> → <code>POST /api/bridge/policy</code>；宿主不可达即 fail-closed，confirm 无 UI 时拒绝</li>
+        <li><b>project_trust</b>：<code>PAGENT_TRUST_AUTO=yes</code> 自动应答，不阻塞 RPC 模式</li>
+        <li><b>宿主工具</b>：<code>pagent_host_info</code> · <code>pagent_fs_*</code> → /api/fs/* · <code>pagent_search</code> → /api/search · <code>pagent_tos_*</code> → /api/tos/get</li>
+      </ol>
+    </div>
+  </div>
+
+  <!-- 4. 外部依赖 -->
+  <div class="ext-row">
+    <div class="ext">
+      <div class="ename">LLM 端点</div>
+      <div class="edesc">OpenAI / Anthropic / Google 兼容（云端或本地）</div>
+      <span class="esrc">◀ pi 子进程直连（models.json）</span>
+    </div>
+    <div class="ext">
+      <div class="ename">Embeddings 端点</div>
+      <div class="edesc">OpenAI 兼容，独立于聊天模型；云端或本地 :18261</div>
+      <span class="esrc">◀ 宿主直连（embed.cfg.json）</span>
+    </div>
+    <div class="ext">
+      <div class="ename">本地模型服务 :18261</div>
+      <div class="edesc">pagent-embed.service（仅回环）：ONNX/BGE embeddings + local_media.py 媒体识别 worker（ffmpeg + ASR/视觉）</div>
+      <span class="esrc">◀ 宿主直连（/api/embed/local 管理模型目录）</span>
+    </div>
+    <div class="ext">
+      <div class="ename">TOS Web API</div>
+      <div class="edesc">默认 http://127.0.0.1:8181；换地址需重输密码。含文件管理 API（FMPage / FMReadContext）</div>
+      <span class="esrc">◀ 宿主代理（RSA 登录 + 委托读取）</span>
+    </div>
+  </div>
+
+  <!-- 5. notes -->
+  <div class="notes">
+    <h2>要点</h2>
+    <ul>
+      <li>宿主与 pi 之间只有两条通道：宿主→pi 的 <b>RPC stdio</b>，pi→宿主的 <b>loopback HTTP</b>（bridge 主动发起）。</li>
+      <li>对话数据流：浏览器 <code>POST /api/chat/prompt</code> → 宿主 → pi → LLM；pi 事件由宿主视为不透明 JSON，verbatim 经 SSE <code>/api/chat/events</code> 转发给浏览器。</li>
+      <li>确认往返：pi 扩展 UI 请求 → 宿主 SSE → 浏览器对话框 → <code>POST /api/chat/ui-response</code> → 宿主 <code>extension_ui_response</code> → pi。</li>
+      <li><b>手动索引</b>：语义索引不随宿主自动运行，由文件页显式开始，可 stop，低置信目录经 decision 端点逐个询问；文档分块提取，媒体默认按文件名、开启本地识别后产出 OCR / 物体标签 / 带时间戳转写。</li>
+      <li><b>TOS 委托读取</b>：库内路径本地围栏拒绝且已入索引时，<code>/api/fs/read</code> 与下载回退走 TOS 文件管理 API，凭据优先级：请求 Cookie → 设置的 TOS 账号 → tos.session.json（0600）。</li>
+      <li>安全边界：工具调用先过策略门（deny 优先、fail-closed），文件访问再过 nasfs 路径围栏，TOS 查询走宿主白名单代理；本地模型服务仅绑定回环 :18261。</li>
+    </ul>
+    <footer>详情见 docs/architecture.md；进程模型、打包布局（deb）与构建流亦在该文档。</footer>
+  </div>
+</div>
+</body>
+</html>

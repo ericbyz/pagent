@@ -93,8 +93,8 @@ func serve(args []string) error {
 	if _, err := modelcfg.WritePiModels(cfg.AgentDir, model); err != nil {
 		logger.Warn("pi models.json not written", "err", err)
 	}
-	// point pi at the builtin skill layer (installed layer = agentDir/skills)
-	server.EnsurePiSkillsSettings(cfg.AgentDir, cfg.BuiltinSkillsDir)
+	// wire pi's settings.json: skill layers + built-in tools off (SEC-4)
+	server.EnsurePiSkillsSettings(cfg.AgentDir, cfg.BuiltinSkillsDir, cfg.InstalledSkillsDir)
 
 	// a runtime policy override (written by Settings) wins over config.json
 	if data, err := os.ReadFile(filepath.Join(cfg.DataDir, "policy.override.json")); err == nil {
@@ -112,7 +112,7 @@ func serve(args []string) error {
 
 	hostURL := cfg.HostURL()
 	manager := agent.NewManager(cfg.PiBinary, cfg.BridgePath, cfg.SessionsDir, cfg.WorkDir, cfg.AgentDir,
-		hostURL, model.DefaultModelID(), cfg.DataDir, logger)
+		hostURL, model.DefaultModelID(), cfg.DataDir, cfg.ModelPath, logger)
 	// the agent's fence covers the config roots plus the library selection
 	// (read-only), so file tools can reach everything the user picked
 	libRoots, err := library.Load(filepath.Join(cfg.DataDir, "library.json"))
@@ -123,6 +123,11 @@ func serve(args []string) error {
 	for _, p := range libRoots.Paths {
 		fenceRoots = append(fenceRoots, nasfs.Root{Path: p, Mode: "ro"})
 	}
+	// the agent reads skill instructions through the fence (built-in tools
+	// are off; SEC-4), so both skill layers must be inside, read-only
+	fenceRoots = append(fenceRoots,
+		nasfs.Root{Path: cfg.BuiltinSkillsDir, Mode: "ro"},
+		nasfs.Root{Path: cfg.InstalledSkillsDir, Mode: "ro"})
 	nas := nasfs.NewService(cfg.WorkDir, fenceRoots)
 	srv := server.New(cfg, logger, web.Dist(), manager, nas)
 
@@ -145,11 +150,13 @@ func serve(args []string) error {
 			return "", err
 		}
 		// NoSession: a scheduled prompt must not drop a JSONL into the
-		// sessions directory every run
+		// sessions directory every run. NonInteractive: a scheduled run has
+		// nobody to confirm with, so confirm-gated tools are denied (SEC-8).
 		sess, err := agent.Spawn(agent.SpawnOptions{
 			PiPath: cfg.PiBinary, BridgePath: cfg.BridgePath, SessionsDir: cfg.SessionsDir,
 			WorkDir: cfg.WorkDir, HostURL: hostURL, AgentDir: cfg.AgentDir,
 			Model: cur.DefaultModelID(), NoSession: true, DataDir: cfg.DataDir,
+			Interactive: false, ModelEnvs: modelcfg.EnvVars(cur),
 		}, logger)
 		if err != nil {
 			return "", err
@@ -163,6 +170,7 @@ func serve(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	defer ix.Stop() // Indexing requires an explicit folder selection and start.
+	manager.StartIdleReaper(ctx)
 	automation.NewScheduler(autoStore, runner).Start(ctx)
 	return srv.Run(ctx)
 }

@@ -13,6 +13,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -49,6 +50,45 @@ type Server struct {
 	// watch it so http.Server.Shutdown does not block on their open streams
 	// (Shutdown does not cancel request contexts).
 	stopCh chan struct{}
+
+	// auth state (see auth.go): local admin sessions, TOS validation cache,
+	// login rate limiting, and the TOS encryption key handle (SEC-6).
+	adminPath   string
+	webSessions map[string]time.Time
+	sessMu      sync.Mutex
+	tosCache    map[string]tosCacheEntry
+	tosMu       sync.Mutex
+	loginFails  map[string]loginFails
+	loginMu     sync.Mutex
+
+	// pendingUI tracks unanswered extension_ui_request events (the policy
+	// confirmation dialogs) so they can be replayed to reconnecting browsers
+	// and cancelled on timeout, abort or session switch (SEC-8).
+	uiMu      sync.Mutex
+	uiPending map[string]uiPending
+
+	// event hub (P1-9): one tap per live pi session feeds a sequence-
+	// numbered ring buffer; SSE clients attach to the hub so an open page
+	// neither spawns pi nor dies with an idle-reaped child.
+	evMu       sync.Mutex
+	evClients  map[chan loggedEvent]struct{}
+	eventLog   []loggedEvent
+	eventBytes int
+	eventSeq   int64
+	tapSession *agent.Session
+
+	// secretKey lazily loads/creates DataDir/.hostkey for encrypting stored
+	// TOS credentials.
+	secretKey  []byte
+	secretOnce sync.Once
+}
+
+// uiPending is one unanswered extension UI request.
+type uiPending struct {
+	Method   string
+	Title    string
+	Raw      []byte
+	Deadline time.Time
 }
 
 // New builds the handler tree. assets is the root of the built web UI
@@ -67,6 +107,12 @@ func New(cfg config.Config, logger *slog.Logger, assets fs.FS, manager *agent.Ma
 		auto:        automation.NewStore(filepath.Join(cfg.DataDir, "automations.json")),
 		embedPath:   filepath.Join(cfg.DataDir, "embed.cfg.json"),
 		uiPrefsPath: filepath.Join(cfg.DataDir, "ui.json"),
+		adminPath:   filepath.Join(cfg.DataDir, "admin.json"),
+		webSessions: map[string]time.Time{},
+		tosCache:    map[string]tosCacheEntry{},
+		loginFails:  map[string]loginFails{},
+		uiPending:   map[string]uiPending{},
+		evClients:   map[chan loggedEvent]struct{}{},
 		stopCh:      make(chan struct{}),
 	}
 
@@ -78,6 +124,10 @@ func New(cfg config.Config, logger *slog.Logger, assets fs.FS, manager *agent.Ma
 	mux.HandleFunc("GET /api/health", s.handleHealth)
 	mux.HandleFunc("GET /api/version", s.handleVersion)
 	mux.HandleFunc("POST /api/bridge/policy", s.handleBridgePolicy)
+	mux.HandleFunc("GET /api/auth", s.handleGetAuth)
+	mux.HandleFunc("POST /api/auth/login", s.handleAuthLogin)
+	mux.HandleFunc("POST /api/auth/logout", s.handleAuthLogout)
+	mux.HandleFunc("PUT /api/auth/password", s.handleAuthPassword)
 	if s.nas != nil {
 		s.registerFSRoutes(mux)
 		s.registerSkillsRoutes(mux)
@@ -98,7 +148,7 @@ func New(cfg config.Config, logger *slog.Logger, assets fs.FS, manager *agent.Ma
 	// next to a method-specific root pattern.
 	mux.Handle("/", static(assets))
 
-	s.handler = withAccessLog(mux, logger)
+	s.handler = s.authWrap(withAccessLog(mux, logger))
 	return s
 }
 
@@ -112,6 +162,7 @@ func (s *Server) Run(ctx context.Context) error {
 		Addr:              fmt.Sprintf(":%d", s.cfg.Port),
 		Handler:           s.handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second, // keep-alive idle, SSE writes exempt
 	}
 	errCh := make(chan error, 1)
 	go func() {

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -8,6 +9,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"time"
 
 	"github.com/ericbyz/pagent/internal/library"
@@ -15,13 +18,36 @@ import (
 	"github.com/ericbyz/pagent/internal/tosbridge"
 )
 
-// Only use delegated TOS access when the local fence already accepted the
-// path and the selected library contains a current index entry for it.
+// libraryReader returns a TOS client for a delegated file read: the local
+// fence must have accepted the path AND the selected library must contain a
+// current index entry for it (file-level authorization).
 func (s *Server) libraryReader(r *http.Request, path string, localErr error) (*tosbridge.Client, error) {
 	if (!errors.Is(localErr, os.ErrPermission) && !errors.Is(localErr, os.ErrNotExist)) || s.search == nil || !s.search.Indexed(path) {
 		return nil, localErr
 	}
-	if ck := r.Header.Get("Cookie"); ck != "" {
+	return s.tosReadClient(r, localErr)
+}
+
+// libraryDirReader returns a TOS client for a delegated directory listing.
+// Directories are not index entries, so the gate is directory-level: the
+// path must sit inside a library root the user explicitly selected (SEC-10).
+func (s *Server) libraryDirReader(r *http.Request, path string, localErr error) (*tosbridge.Client, error) {
+	if !errors.Is(localErr, os.ErrPermission) && !errors.Is(localErr, os.ErrNotExist) {
+		return nil, localErr
+	}
+	sel, _ := library.Load(s.libraryPath)
+	clean := filepath.ToSlash(filepath.Clean(path))
+	if !pathInRoots(clean, sel.Paths) {
+		return nil, localErr
+	}
+	return s.tosReadClient(r, localErr)
+}
+
+// tosReadClient picks the delegation credential: the browser's own TOS
+// session first, then the stored account, then the captured web session.
+func (s *Server) tosReadClient(r *http.Request, localErr error) (*tosbridge.Client, error) {
+	// forward the browser's TOS cookies (minus pagent's own session)
+	if ck := stripSessionCookie(r.Header.Get("Cookie")); ck != "" {
 		return tosbridge.NewCookieClient(s.tosBaseURL(), ck)
 	}
 	if c := s.tosClientFor(s.loadTOS()); c != nil {
@@ -38,18 +64,47 @@ func (s *Server) libraryReader(r *http.Request, path string, localErr error) (*t
 // (and later, the file browser UI). Paths come from the agent, so every
 // route resolves through the nasfs fence.
 func (s *Server) registerFSRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("POST /api/fs/list", s.fsHandler(func(svc *nasfs.Service, dec *json.Decoder) (any, error) {
+	mux.HandleFunc("POST /api/fs/list", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Path string `json:"path"`
 		}
-		if err := dec.Decode(&in); err != nil {
-			return nil, err
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&in); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+			return
 		}
-		entries, err := svc.List(in.Path)
-		return entries, err
-	}))
+		if in.Path == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing path"})
+			return
+		}
+		entries, err := s.nas.List(in.Path)
+		if err != nil {
+			// TOS-managed shares are not OS-readable by the service account;
+			// list through the delegated file-manager API under the same
+			// authorization the indexer uses (inside a selected library root)
+			client, derr := s.libraryDirReader(r, in.Path, err)
+			if derr != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			entries, err = s.fmList(r.Context(), client, in.Path)
+			if err != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+				return
+			}
+		}
+		writeJSON(w, http.StatusOK, entries)
+	})
 	mux.HandleFunc("GET /api/fs/read", s.fsHandlerGet(func(svc *nasfs.Service, r *http.Request) (any, error) {
 		path := r.URL.Query().Get("path")
+		offset, _ := strconv.ParseInt(r.URL.Query().Get("offset"), 10, 64)
+		limit, _ := strconv.ParseInt(r.URL.Query().Get("limit"), 10, 64)
+		if offset != 0 || limit != 0 {
+			content, size, err := svc.ReadRange(path, offset, limit)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"content": content, "size": size, "offset": offset}, nil
+		}
 		content, size, err := svc.Read(path)
 		if err != nil {
 			client, err := s.libraryReader(r, path, err)
@@ -162,10 +217,48 @@ func (s *Server) registerFSRoutes(mux *http.ServeMux) {
 	})
 	mux.HandleFunc("GET /api/fs/search", s.fsHandlerGet(func(svc *nasfs.Service, r *http.Request) (any, error) {
 		q := r.URL.Query()
-		hits, err := svc.Search(q.Get("path"), q.Get("query"), 50)
+		hits, err := svc.Search(r.Context(), q.Get("path"), q.Get("query"), 50)
 		return hits, err
 	}))
 }
+
+// fmList pages a TOS file-manager listing into the fence entry shape, capped
+// like the local listing so one call cannot walk an entire volume.
+func (s *Server) fmList(ctx context.Context, client *tosbridge.Client, dir string) ([]nasfs.Entry, error) {
+	out := []nasfs.Entry{}
+	for start := 0; len(out) < fsListMaxEntries; {
+		page, total, err := client.FMPage(ctx, dir, start, 200)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range page {
+			if e.Hidden {
+				continue
+			}
+			out = append(out, nasfs.Entry{
+				Name:    e.Name,
+				IsDir:   e.IsDir,
+				Size:    e.Size,
+				ModTime: e.MTime * 1000, // unix seconds → millis
+			})
+		}
+		if len(page) == 0 || start+len(page) >= total {
+			break
+		}
+		start += len(page)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].IsDir != out[j].IsDir {
+			return out[i].IsDir
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out, nil
+}
+
+// fsListMaxEntries bounds one delegated listing (matches the folder picker's
+// page size budget).
+const fsListMaxEntries = 2000
 
 // fsHandler adapts a JSON-body file operation.
 func (s *Server) fsHandler(op func(*nasfs.Service, *json.Decoder) (any, error)) http.HandlerFunc {

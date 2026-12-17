@@ -125,10 +125,18 @@ func PiModelsJSON(c Config) ([]byte, error) {
 		if context == 0 {
 			context = 128000
 		}
+		// Keys ride on the child's environment ($NAME interpolation, see
+		// pi docs/models-configuration.md) instead of the file (SEC-6).
+		// Keyless endpoints (local Ollama & friends) keep a literal empty
+		// key: an unset env var must not turn the provider unavailable.
+		apiKey := ""
+		if p.APIKey != "" {
+			apiKey = "$" + EnvVarName(i)
+		}
 		providers[fmt.Sprintf("%s-%d", providerPrefix, i)] = map[string]any{
 			"name":    p.Name,
 			"baseUrl": p.BaseURL,
-			"apiKey":  p.APIKey,
+			"apiKey":  apiKey,
 			"api":     apiOr(p.API),
 			"models": []map[string]any{{
 				"id":            p.Model,
@@ -178,10 +186,34 @@ func WritePiModels(dir string, c Config) (bool, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return false, err
 	}
-	if err := os.WriteFile(filepath.Join(dir, "models.json"), data, 0o644); err != nil {
+	// 0600: the file names the endpoints; keys live in the child env
+	// (SEC-6), but the endpoint list itself is worth protecting too.
+	path := filepath.Join(dir, "models.json")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		return false, err
+	}
+	// WriteFile keeps an existing file's mode; enforce 0600 on upgrades too
+	if err := os.Chmod(path, 0o600); err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+// EnvVarName is the env var models.json references for provider i's key.
+func EnvVarName(i int) string {
+	return fmt.Sprintf("PAGENT_MODEL_KEY_%d", i)
+}
+
+// EnvVars returns KEY=VALUE strings carrying every stored API key, ready
+// to append to a child process environment.
+func EnvVars(c Config) []string {
+	var out []string
+	for i, p := range c.Providers {
+		if p.APIKey != "" {
+			out = append(out, EnvVarName(i)+"="+p.APIKey)
+		}
+	}
+	return out
 }
 
 // SameEndpoint allows correcting a model ID without losing the stored key.

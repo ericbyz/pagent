@@ -7,13 +7,18 @@ package agent
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 )
 
 // SessionInfo describes one persisted conversation.
@@ -96,8 +101,8 @@ func scanSession(path string) (SessionInfo, bool) {
 			for _, c := range m.Message.Content {
 				if c.Type == "text" && strings.TrimSpace(c.Text) != "" {
 					t := strings.TrimSpace(c.Text)
-					if len(t) > 60 {
-						t = t[:60] + "…"
+					if runes := []rune(t); len(runes) > 60 {
+						t = string(runes[:60]) + "…" // by rune: byte cuts split CJK
 					}
 					info.Title = t
 					break
@@ -124,6 +129,44 @@ func SessionIDFromPath(path string) string {
 	return info.ID
 }
 
+// ---- parsed-file cache: the sidebar must not rescan every JSONL on every
+// call (P1-10); identity is size+mtime, so writes invalidate naturally ----
+
+type scanCacheEntry struct {
+	size, mtime int64
+	info        SessionInfo
+}
+
+var (
+	scanCacheMu sync.Mutex
+	scanCache   = map[string]scanCacheEntry{}
+)
+
+func cachedSessionInfo(path string) (SessionInfo, bool) {
+	st, err := os.Stat(path)
+	if err != nil || !st.Mode().IsRegular() {
+		scanCacheMu.Lock()
+		delete(scanCache, path)
+		scanCacheMu.Unlock()
+		return SessionInfo{}, false
+	}
+	size, mtime := st.Size(), st.ModTime().UnixNano()
+	scanCacheMu.Lock()
+	e, ok := scanCache[path]
+	scanCacheMu.Unlock()
+	if ok && e.size == size && e.mtime == mtime {
+		return e.info, true
+	}
+	info, ok2 := scanSession(path)
+	if !ok2 {
+		return SessionInfo{}, false
+	}
+	scanCacheMu.Lock()
+	scanCache[path] = scanCacheEntry{size, mtime, info}
+	scanCacheMu.Unlock()
+	return info, true
+}
+
 // ListSessions scans dir for *.jsonl conversations, newest first, marking
 // currentID (empty = the live child has no file yet, i.e. unsaved new chat).
 func ListSessions(dir, currentID string) []SessionInfo {
@@ -141,12 +184,11 @@ func ListSessions(dir, currentID string) []SessionInfo {
 			continue
 		}
 		path := filepath.Join(dir, e.Name())
-		info, ok := scanSession(path)
+		info, ok := cachedSessionInfo(path)
 		if !ok {
 			continue
 		}
-		st, err := e.Info()
-		if err == nil {
+		if st, err := e.Info(); err == nil {
 			info.Current = info.ID != "" && info.ID == currentID
 			out = append(out, dated{info, st.ModTime().UnixNano()})
 		}
@@ -157,6 +199,137 @@ func ListSessions(dir, currentID string) []SessionInfo {
 		result = append(result, d.SessionInfo)
 	}
 	return result
+}
+
+// LatestSessionPath returns the most recently modified session file in dir
+// ("" when none) — the conversation a fresh UI would be looking at.
+func LatestSessionPath(dir string) string {
+	sessions := ListSessions(dir, "")
+	if len(sessions) == 0 {
+		return ""
+	}
+	return sessions[0].Path
+}
+
+// validSessionPath is the shared rule for session-path parameters: a
+// .jsonl file directly inside the sessions directory (SEC-5).
+func validSessionPath(dir, path string) error {
+	clean := filepath.Clean(path)
+	if !strings.HasSuffix(clean, ".jsonl") || filepath.Dir(clean) != filepath.Clean(dir) {
+		return errors.New("invalid session path")
+	}
+	return nil
+}
+
+// RenameSessionFile renames a persisted conversation without loading it
+// (P1-10): pi stores the display name as a session_info entry in the JSONL
+// (docs/session-format.md), so appending one lands exactly like an
+// interactive rename — and the live child stays on its conversation.
+// The entry must chain to the file's current leaf: pi treats a null
+// parentId as a new root and would show the renamed conversation as empty.
+func RenameSessionFile(dir, path, name string) error {
+	if err := validSessionPath(dir, path); err != nil {
+		return err
+	}
+	info, ok := cachedSessionInfo(path)
+	if !ok || info.ID == "" {
+		return errors.New("not a session file")
+	}
+	parent := lastEntryID(path)
+	if parent == "" {
+		return errors.New("session has no entries to chain the rename to")
+	}
+	var rnd [4]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return err
+	}
+	entry, err := json.Marshal(map[string]any{
+		"type":      "session_info",
+		"id":        hex.EncodeToString(rnd[:]),
+		"parentId":  parent,
+		"timestamp": time.Now().UTC().Format("2006-01-02T15:04:05.000Z"),
+		"name":      name,
+	})
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return fmt.Errorf("open session: %w", err)
+	}
+	defer f.Close()
+	_, err = f.Write(append(entry, '\n'))
+	return err
+}
+
+// lastEntryID returns the id of the final tree entry in the file ("" when
+// none). The session header's id is skipped: it names the conversation, not
+// a tree node.
+func lastEntryID(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(io.LimitReader(f, 64<<20))
+	sc.Buffer(make([]byte, 64*1024), 8*1024*1024)
+	last := ""
+	for sc.Scan() {
+		line := sc.Bytes()
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+		var probe struct {
+			ID   string `json:"id"`
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(line, &probe) != nil || probe.Type == "session" || probe.ID == "" {
+			continue
+		}
+		last = probe.ID
+	}
+	return last
+}
+
+// SessionMessage is one displayable message projected out of a session
+// file, matching the shape of pi's RPC get_messages data (role + content).
+type SessionMessage struct {
+	Role    string          `json:"role"`
+	Content json.RawMessage `json:"content"`
+}
+
+// ReadSessionMessages returns the messages of a session file in stored
+// order, projected the same way the web client consumes RPC history.
+func ReadSessionMessages(path string, maxMessages int) ([]SessionMessage, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(io.LimitReader(f, 64<<20))
+	sc.Buffer(make([]byte, 64*1024), 8*1024*1024)
+	var out []SessionMessage
+	for sc.Scan() {
+		line := sc.Bytes()
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+		var probe struct {
+			Type    string `json:"type"`
+			Message struct {
+				Role    string          `json:"role"`
+				Content json.RawMessage `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(line, &probe) != nil || probe.Type != "message" {
+			continue
+		}
+		out = append(out, SessionMessage{Role: probe.Message.Role, Content: probe.Message.Content})
+		if maxMessages > 0 && len(out) >= maxMessages {
+			break
+		}
+	}
+	return out, sc.Err()
 }
 
 // CurrentSessionID asks the live child for its session id (empty when it

@@ -18,9 +18,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/ericbyz/pagent/internal/modelcfg"
 )
 
 const (
@@ -56,6 +60,10 @@ type Session struct {
 	Done chan struct{}
 	err  error
 
+	// bridgeRelease unregisters this child's bridge token; set for real
+	// spawns only (test sessions via newSession have no token).
+	bridgeRelease func()
+
 	stderrMu sync.Mutex
 	stderr   []string
 
@@ -73,6 +81,14 @@ type SpawnOptions struct {
 	Model       string // "provider/model" pin; empty lets pi pick its default
 	NoSession   bool   // fire-and-forget runs: leave no session files behind
 	DataDir     string // host state dir; reads ui.json for the reply language
+	// Interactive is true for the chat session: policy confirmations may
+	// surface in the web UI. Non-interactive runs (automations, run-now)
+	// must deny confirmations instead of blocking forever (SEC-8).
+	Interactive bool
+	// ModelEnvs are extra child env vars, typically PAGENT_MODEL_KEY_<i>=…
+	// so models.json can reference keys via $ENV instead of storing them
+	// on disk (SEC-6).
+	ModelEnvs []string
 }
 
 // ReadUILocale returns the language preference archived by the web UI:
@@ -142,13 +158,21 @@ func Spawn(o SpawnOptions, logger *slog.Logger) (*Session, error) {
 	}
 	cmd := exec.CommandContext(runCtx, o.PiPath, args...)
 	cmd.Dir = o.WorkDir
+	bridgeToken, releaseToken := NewBridgeToken()
 	cmd.Env = append(os.Environ(),
 		"PI_CODING_AGENT_DIR="+o.AgentDir,
 		"PAGENT_HOST_URL="+o.HostURL,
 		"PAGENT_TRUST_AUTO=yes",
 		"PAGENT_ROOT_DIR="+o.WorkDir,
-		"PI_OFFLINE=1", // no update checks or catalog refresh from pi.dev
+		"PI_OFFLINE=1",                     // no update checks or catalog refresh from pi.dev
+		"PAGENT_BRIDGE_TOKEN="+bridgeToken, // loopback alone is not auth (SEC-3)
 	)
+	if !o.Interactive {
+		// confirm-gated tools must be denied outright in fire-and-forget
+		// runs: nobody is around to answer the dialog (SEC-8)
+		cmd.Env = append(cmd.Env, "PAGENT_INTERACTIVE=0")
+	}
+	cmd.Env = append(cmd.Env, o.ModelEnvs...)
 	if instr := localeInstruction(ReadUILocale(o.DataDir)); instr != "" {
 		cmd.Env = append(cmd.Env, "PAGENT_LOCALE_INSTRUCTION="+instr)
 	}
@@ -170,12 +194,13 @@ func Spawn(o SpawnOptions, logger *slog.Logger) (*Session, error) {
 	}
 
 	s := &Session{
-		pending:   map[string]chan json.RawMessage{},
-		subs:      map[chan []byte]struct{}{},
-		Done:      make(chan struct{}),
-		fin:       make(chan struct{}),
-		runCancel: cancel,
-		logger:    logger,
+		pending:       map[string]chan json.RawMessage{},
+		subs:          map[chan []byte]struct{}{},
+		Done:          make(chan struct{}),
+		fin:           make(chan struct{}),
+		runCancel:     cancel,
+		bridgeRelease: releaseToken,
+		logger:        logger,
 	}
 	s.cmd, s.stdin = cmd, stdin
 
@@ -382,6 +407,9 @@ func (s *Session) StderrTail() string {
 // Close terminates the child.
 func (s *Session) Close() {
 	s.finOnce.Do(func() { close(s.fin) })
+	if s.bridgeRelease != nil {
+		s.bridgeRelease()
+	}
 	s.pendMu.Lock()
 	if s.closed {
 		s.pendMu.Unlock()
@@ -516,10 +544,16 @@ type Manager struct {
 	hostURL      string
 	defaultModel string
 	dataDir      string
+	modelPath    string // chat provider config; its keys become child env vars
+	// resumePath is the persisted conversation the next spawn should load
+	// (set after an idle reap or when history is served from disk; P1-9).
+	resumePath string
+	// lastActivity drives the idle reaper; only user-driven work touches it.
+	lastActivity atomic.Int64
 	logger       *slog.Logger
 }
 
-func NewManager(piPath, bridgePath, sessionsDir, workDir, agentDir, hostURL, defaultModel, dataDir string, logger *slog.Logger) *Manager {
+func NewManager(piPath, bridgePath, sessionsDir, workDir, agentDir, hostURL, defaultModel, dataDir, modelPath string, logger *slog.Logger) *Manager {
 	return &Manager{
 		piPath:       piPath,
 		bridgePath:   bridgePath,
@@ -529,6 +563,7 @@ func NewManager(piPath, bridgePath, sessionsDir, workDir, agentDir, hostURL, def
 		hostURL:      hostURL,
 		defaultModel: defaultModel,
 		dataDir:      dataDir,
+		modelPath:    modelPath,
 		logger:       logger,
 	}
 }
@@ -539,6 +574,78 @@ func (m *Manager) SetDefaultModel(model string) {
 	m.mu.Lock()
 	m.defaultModel = model
 	m.mu.Unlock()
+}
+
+// Touch records user-driven activity for the idle reaper (P1-9): prompts,
+// UI answers and streamed events keep the child alive; an open-but-unused
+// browser tab does not.
+func (m *Manager) Touch() { m.lastActivity.Store(time.Now().UnixNano()) }
+
+// SetResumePath points the next spawn at an existing conversation (used by
+// the history endpoint when no child is running, and by the idle reaper).
+// Empty clears it (explicit new chat).
+func (m *Manager) SetResumePath(path string) {
+	m.mu.Lock()
+	m.resumePath = path
+	m.mu.Unlock()
+}
+
+// StartIdleReaper closes the chat child after inactivity (P1-9): sessions
+// persist as JSONL trees, so the next prompt respawns and switches back to
+// the conversation it closed. PAGENT_IDLE_REAP sets the idle minutes
+// (default 15; 0 disables).
+func (m *Manager) StartIdleReaper(ctx context.Context) {
+	mins := 15
+	if v := os.Getenv("PAGENT_IDLE_REAP"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			mins = n
+		}
+	}
+	if mins <= 0 {
+		m.logger.Info("idle reap disabled (PAGENT_IDLE_REAP=0)")
+		return
+	}
+	idle := time.Duration(mins) * time.Minute
+	m.logger.Info("idle reap enabled", "minutes", mins)
+	go func() {
+		t := time.NewTicker(time.Minute)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				m.reapIfIdle(idle)
+			}
+		}
+	}()
+}
+
+func (m *Manager) reapIfIdle(idle time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.session == nil {
+		return
+	}
+	if last := time.Unix(0, m.lastActivity.Load()); !last.IsZero() && time.Since(last) < idle {
+		return
+	}
+	// resolve the persisted file to resume; a wedged child answers
+	// nothing, so bound the round trip and reap anyway
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	id := m.session.CurrentSessionID(ctx)
+	cancel()
+	if id != "" {
+		for _, info := range ListSessions(m.sessionsDir, "") {
+			if info.ID == id {
+				m.resumePath = info.Path
+				break
+			}
+		}
+	}
+	m.session.Close()
+	m.session = nil
+	m.logger.Info("idle reap: chat child closed", "will_resume", m.resumePath != "")
 }
 
 // ListSessions scans the session directory for persisted conversations.
@@ -557,12 +664,21 @@ func (m *Manager) CurrentID() string {
 	return s.CurrentSessionID(nil)
 }
 
-// SwitchTo loads another persisted conversation into the live child.
+// SwitchTo loads another persisted conversation into the live child. The
+// path must be a session file inside the sessions directory (SEC-5), the
+// same rule RemoveSession enforces.
 func (m *Manager) SwitchTo(path string) error {
+	clean := filepath.Clean(path)
+	if !strings.HasSuffix(clean, ".jsonl") || filepath.Dir(clean) != filepath.Clean(m.sessionsDir) {
+		return errors.New("invalid session path")
+	}
 	s, err := m.Get()
 	if err != nil {
 		return err
 	}
+	m.mu.Lock()
+	m.resumePath = "" // an explicit user switch overrides any pending resume
+	m.mu.Unlock()
 	return s.SwitchTo(nil, path)
 }
 
@@ -613,18 +729,17 @@ func (m *Manager) RenameSession(name string) error {
 	return s.RenameSession(nil, name)
 }
 
-// RenameSessionPath renames a persisted conversation. Renaming one that is
-// not currently loaded switches the live child to it first, because pi's
-// set_session_name applies to the loaded session.
+// RenameSessionPath renames a persisted conversation. pi's set_session_name
+// applies to the loaded session only; renaming any other conversation goes
+// by appending a session_info entry to its file, so the user's view stays
+// on the live conversation instead of jumping (P1-10).
 func (m *Manager) RenameSessionPath(path, name string) error {
 	cur := m.CurrentID()
 	target := SessionIDFromPath(path)
-	if cur == "" || target == "" || cur != target {
-		if err := m.SwitchTo(path); err != nil {
-			return err
-		}
+	if cur != "" && target != "" && cur == target {
+		return m.RenameSession(name)
 	}
-	return m.RenameSession(name)
+	return RenameSessionFile(m.sessionsDir, path, name)
 }
 
 // RemoveSession deletes a persisted conversation; if it is the live one the
@@ -632,6 +747,9 @@ func (m *Manager) RenameSessionPath(path, name string) error {
 func (m *Manager) RemoveSession(path string) error {
 	m.mu.Lock()
 	current := m.session
+	if filepath.Clean(m.resumePath) == filepath.Clean(path) {
+		m.resumePath = ""
+	}
 	m.mu.Unlock()
 	if current != nil {
 		if id := current.CurrentSessionID(nil); id != "" {
@@ -666,9 +784,22 @@ func (m *Manager) Get() (*Session, error) {
 		AgentDir:    m.agentDir,
 		Model:       m.defaultModel,
 		DataDir:     m.dataDir,
+		Interactive: true,
+		ModelEnvs:   m.modelEnvs(),
 	}, m.logger)
 	if err != nil {
 		return nil, err
+	}
+	// continue the conversation a reap or a history-served UI was looking
+	// at, instead of silently starting a fresh one (P1-9)
+	if m.resumePath != "" {
+		p := m.resumePath
+		m.resumePath = ""
+		if _, err := os.Stat(p); err == nil {
+			if err := s.SwitchTo(nil, p); err != nil {
+				m.logger.Warn("resume switch failed", "path", p, "err", err)
+			}
+		}
 	}
 	m.session = s
 	return s, nil
@@ -708,3 +839,18 @@ func (m *Manager) Restart() {
 
 // BridgeSourceName is the compiled extension file the deb ships.
 var BridgeSourceName = filepath.Base("index.js")
+
+// modelEnvs renders the stored provider API keys as child env vars so
+// models.json can reference them via $ENV instead of storing plaintext
+// keys on disk (SEC-6). Best effort: an unreadable config spawns with no
+// keys, matching the pre-$ENV behavior.
+func (m *Manager) modelEnvs() []string {
+	if m.modelPath == "" {
+		return nil
+	}
+	cfg, err := modelcfg.Load(m.modelPath)
+	if err != nil {
+		return nil
+	}
+	return modelcfg.EnvVars(cfg)
+}

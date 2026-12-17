@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 
 import { chat, clearChat, handleEvent, loadHistory, addUserMessage } from "./chat";
 import { initI18n, t } from "./i18n";
-import { jsonRequest, request } from "./api";
+import { jsonRequest, request, setUnauthorizedHandler } from "./api";
 import brand from "../../images/icons/pagent.svg";
 import SkillsView from "./SkillsView.vue";
 import SettingsView from "./SettingsView.vue";
@@ -186,6 +186,53 @@ async function scrollBottom() {
   listEl.value?.scrollTo({ top: listEl.value.scrollHeight });
 }
 
+// ---- auth (SEC-1: the API requires a TOS session or the admin password;
+// this layer only appears when the server answers 401) ----
+const authNeeded = ref(false);
+const authPasswordSet = ref(false);
+const authPassword = ref("");
+const authError = ref("");
+const authBusy = ref(false);
+
+async function checkAuth(): Promise<boolean> {
+  try {
+    const meta = await fetch("/api/auth").then((r) => r.json());
+    authPasswordSet.value = !!meta.password_set;
+    const probe = await fetch("/api/chat/sessions");
+    authNeeded.value = probe.status === 401;
+    return !authNeeded.value;
+  } catch {
+    authNeeded.value = true; // offline: show the layer rather than a dead UI
+    return false;
+  }
+}
+
+async function authLogin() {
+  if (authBusy.value || !authPassword.value) return;
+  authBusy.value = true;
+  authError.value = "";
+  try {
+    const r = await fetch("/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Pagent-Client": "web" },
+      body: JSON.stringify({ password: authPassword.value }),
+    });
+    if (r.ok) {
+      authNeeded.value = false;
+      authPassword.value = "";
+      connect();
+    } else {
+      const body = await r.json().catch(() => null);
+      authError.value = body?.error || "登录失败";
+    }
+  } catch (e) {
+    authError.value = (e as Error).message;
+  } finally {
+    authBusy.value = false;
+  }
+}
+setUnauthorizedHandler(() => { authNeeded.value = true; });
+
 function connect() {
   window.clearTimeout(reconnect);
   es?.close();
@@ -223,6 +270,8 @@ async function send(preset?: string) {
   void scrollBottom();
   try {
     await jsonRequest("/api/chat/prompt", "POST", { message: text });
+    // the first prompt spawns the child; fetch its model list for the picker
+    if (!availableModels.length) window.setTimeout(() => void refreshAvailableModels(), 1500);
   } catch (e) {
     chat.providerError = (e as Error).message;
     chat.streaming = false;
@@ -363,6 +412,7 @@ async function settingsChanged(section: string) {
 onMounted(async () => {
   void initI18n();
   void loadPolicy();
+  if (!(await checkAuth())) return;
   await refreshConfigured();
   if (!notConfigured.value) await loadHistory();
   connect();
@@ -423,6 +473,25 @@ onBeforeUnmount(() => {
           <span class="conn" :data-on="chat.connected" role="status">{{ chat.connected ? t("online") : notConfigured === null ? t("connecting") : t("offline") }}</span>
         </div>
       </header>
+
+      <div v-if="authNeeded" class="auth-layer" role="dialog" aria-modal="true">
+        <div class="auth-card">
+          <img :src="brand" alt="" class="auth-icon" />
+          <h2>需要登录 · Sign in</h2>
+          <p v-if="authPasswordSet" class="auth-hint">输入 pagent 管理密码，或先登录 TOS 后刷新本页。</p>
+          <p v-else class="auth-hint">尚未设置管理密码：请先登录 TOS 桌面后刷新本页；或在 NAS 上通过本机回环地址设置密码（curl 见文档）。</p>
+          <form v-if="authPasswordSet" class="auth-form" @submit.prevent="authLogin">
+            <input v-model="authPassword" type="password" autocomplete="current-password"
+              :aria-label="'密码 / password'" placeholder="管理密码" />
+            <button type="submit" :disabled="authBusy || !authPassword">登录</button>
+          </form>
+          <p v-if="authError" class="auth-error">{{ authError }}</p>
+          <div class="auth-actions">
+            <button type="button" @click="checkAuth()">重试 · Retry</button>
+            <a href="javascript:void 0" @click="location.reload()">刷新页面</a>
+          </div>
+        </div>
+      </div>
 
       <div v-if="sessionError" class="notice session-error" data-error="true" role="alert">
         {{ sessionError }}
@@ -705,5 +774,33 @@ onBeforeUnmount(() => {
 .mode-chip:hover { background: var(--bg-hover); }
 .mode-chip[aria-pressed="true"] { color: var(--accent); background: var(--accent-soft); font-weight: 650; }
 .mode-hint { color: var(--text-dim); font-size: .78rem; }
+
+
+/* auth layer */
+.auth-layer {
+  position: fixed; inset: 0; z-index: 60;
+  background: rgba(10, 14, 20, .55);
+  display: flex; align-items: center; justify-content: center;
+}
+.auth-card {
+  background: var(--panel, #fff); color: inherit;
+  border: 1px solid var(--line, #d5dbe4); border-radius: 12px;
+  padding: 1.4rem 1.6rem; width: min(24rem, 92vw);
+  display: flex; flex-direction: column; gap: .6rem;
+}
+.auth-icon { width: 2.2rem; height: 2.2rem; }
+.auth-card h2 { margin: 0; font-size: 1.05rem; }
+.auth-hint { margin: 0; font-size: .82rem; opacity: .8; }
+.auth-form { display: flex; gap: .5rem; }
+.auth-form input {
+  flex: 1; padding: .45rem .6rem; border: 1px solid var(--line, #d5dbe4);
+  border-radius: 8px; background: transparent; color: inherit;
+}
+.auth-form button, .auth-actions button {
+  padding: .45rem .9rem; border-radius: 8px; cursor: pointer;
+  border: 1px solid var(--line, #d5dbe4); background: transparent; color: inherit;
+}
+.auth-error { margin: 0; font-size: .8rem; color: #c0392b; }
+.auth-actions { display: flex; gap: .9rem; align-items: center; font-size: .82rem; }
 
 </style>

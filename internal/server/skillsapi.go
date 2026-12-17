@@ -67,16 +67,17 @@ func (s *Server) handleSkillsRemove(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-// ensurePiSkillsSettings writes pi's settings.json on first run so pi picks
-// up the builtin layer (the installed layer lives in the agent dir already).
-// EnsurePiSkillsSettings writes pi settings.json on first run so the agent
-// sees the builtin skill layer. Safe to call on every start.
-func EnsurePiSkillsSettings(agentDir, builtinDir string) {
+// EnsurePiSkillsSettings keeps pi's settings.json pointed at both skill
+// layers with built-in tools off (P1-6: the installed layer lives under
+// DataDir, not the agent dir, so it must be listed explicitly; SEC-4).
+// Existing settings are merged on every start, so upgrades repair the file.
+func EnsurePiSkillsSettings(agentDir, builtinDir, installedDir string) {
 	settings := filepath.Join(agentDir, "settings.json")
-	if _, err := os.Stat(settings); err == nil {
-		return // keep user settings
+	var existing []byte
+	if data, err := os.ReadFile(settings); err == nil {
+		existing = data
 	}
-	data, err := skills.SettingsJSON(builtinDir)
+	data, err := skills.SettingsJSON(builtinDir, installedDir, existing)
 	if err != nil {
 		return
 	}

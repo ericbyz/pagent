@@ -47,13 +47,26 @@ export function nasTools(host: HostClient): ToolSpec[] {
       name: "pagent_fs_read",
       label: "read file",
       description:
-        "Read a text file (up to 1 MiB) from the fenced NAS roots. Returns the full " +
-        "content. For larger files report the size error instead of retrying.",
-      parameters: schema({ path: str("Absolute file path") }, ["path"]),
+        "Read a text file from the fenced NAS roots. Returns up to 1 MiB per call. " +
+        "For larger files pass offset/limit (byte window) to page through; the " +
+        "response size field is the full file size.",
+      parameters: schema(
+        {
+          path: str("Absolute file path"),
+          offset: { type: "number", description: "Byte offset to start reading from (default 0)" },
+          limit: { type: "number", description: "Max bytes to return in this call (max 1 MiB)" },
+        },
+        ["path"],
+      ),
       run: async (h, i) => {
-        const r = await h.fsGet<{ content: string; size: number }>("read", {
-          path: String(i.path),
-        });
+        const q: Record<string, string> = { path: String(i.path) };
+        if (i.offset != null) {
+          q.offset = String(i.offset);
+        }
+        if (i.limit != null) {
+          q.limit = String(i.limit);
+        }
+        const r = await h.fsGet<{ content: string; size: number }>("read", q);
         return r.content;
       },
     },

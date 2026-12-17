@@ -1,9 +1,12 @@
 package server
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -21,7 +24,40 @@ func (s *Server) loadTOS() tosbridge.Config {
 	if err != nil {
 		return tosbridge.Config{}
 	}
+	if cfg.Password != "" {
+		if key := s.hostKey(); key != nil {
+			if pt, err := tosbridge.OpenSecret(key, cfg.Password); err == nil {
+				cfg.Password = string(pt)
+			} else {
+				cfg.Password = "" // corrupted seal: credentials must be re-entered
+			}
+		} else if strings.HasPrefix(cfg.Password, tosbridge.SecretPrefix) {
+			cfg.Password = ""
+		}
+	}
 	return cfg
+}
+
+// hostKey lazily loads or creates the local secret-sealing key. It never
+// leaves the data tree and the file fence never exposes it to the agent
+// (the workdir is a sibling, not an ancestor, of .hostkey).
+func (s *Server) hostKey() []byte {
+	s.secretOnce.Do(func() {
+		path := filepath.Join(s.cfg.DataDir, ".hostkey")
+		if b, err := os.ReadFile(path); err == nil && len(b) == 32 {
+			s.secretKey = b
+			return
+		}
+		b := make([]byte, 32)
+		if _, err := rand.Read(b); err != nil {
+			return
+		}
+		if err := os.WriteFile(path, b, 0o600); err != nil {
+			return
+		}
+		s.secretKey = b
+	})
+	return s.secretKey
 }
 
 // tosBaseURL returns the TOS web API address to talk to: the stored
@@ -106,6 +142,16 @@ func (s *Server) handleTOSPutConfig(w http.ResponseWriter, r *http.Request) {
 		BaseURL:  in.BaseURL,
 		Username: in.Username,
 		Password: in.Password,
+	}
+	// seal the password before it touches disk (SEC-6); legacy plaintext
+	// files are re-sealed by this save
+	if key := s.hostKey(); key != nil && out.Password != "" {
+		sealed, err := tosbridge.SealSecret(key, []byte(out.Password))
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		out.Password = sealed
 	}
 	if err := tosbridge.SaveConfig(s.tosPath, out); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})

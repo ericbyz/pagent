@@ -328,11 +328,18 @@ type taskFile struct {
 // Estimate unknown text sizes in chunks. Replace estimates with the actual
 // chunk count immediately after extraction, including for compressed PDFs.
 func (f taskFile) work(modelOK bool) int64 {
-	if !modelOK || f.Kind != KindDocument || f.Size > maxTextBytes || strings.EqualFold(filepath.Ext(f.Path), ".pdf") {
+	if !modelOK || f.Kind != KindDocument {
 		return 1
 	}
+	if strings.EqualFold(filepath.Ext(f.Path), ".pdf") || isOfficeExt(f.Path) {
+		return 1 // extracted size unknown before reading
+	}
+	sz := f.Size
+	if sz > maxTextBytes {
+		sz = maxTextBytes // only the first MiB is embedded
+	}
 	const typicalBytes = 3 * (chunkSize - chunkOverlap)
-	return max(int64(1), (f.Size+typicalBytes-1)/typicalBytes)
+	return max(int64(1), (sz+typicalBytes-1)/typicalBytes)
 }
 
 func (ix *Indexer) process(ctx context.Context, paths []string, opts MediaOptions) error {

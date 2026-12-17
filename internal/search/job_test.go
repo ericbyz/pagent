@@ -82,7 +82,7 @@ func TestExplicitScopeAndStop(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForScan(t, ix, 3)
-	if s := ix.Status(); s.Files != 3 {
+	if s := ix.Status(); s.Files != 4 {
 		t.Fatalf("pruned unrelated siblings: %+v", s)
 	}
 }

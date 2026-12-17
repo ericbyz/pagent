@@ -2,9 +2,11 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -22,11 +24,28 @@ func (s *Server) SetLibraryPath(path string) { s.libraryPath = path }
 // (data/tos.session.json). Called by cmd/pagent before Run.
 func (s *Server) SetSessionPath(path string) { s.sessionPath = path }
 
+// stripSessionCookie removes pagent's own session cookie from a Cookie
+// header: only TOS's own cookies belong in delegated captures and forwards.
+func stripSessionCookie(header string) string {
+	if header == "" {
+		return ""
+	}
+	var keep []string
+	for _, part := range strings.Split(header, ";") {
+		name := strings.TrimSpace(strings.SplitN(part, "=", 2)[0])
+		if name == sessionCookie || name == "" {
+			continue
+		}
+		keep = append(keep, strings.TrimSpace(part))
+	}
+	return strings.Join(keep, "; ")
+}
+
 // captureSession stores the browser's TOS session cookies so background
 // scans can walk TOS-managed volumes as the logged-in user. Only persisted
 // after a verified-working passthrough (the shares listed fine).
 func (s *Server) captureSession(r *http.Request) {
-	ck := r.Header.Get("Cookie")
+	ck := stripSessionCookie(r.Header.Get("Cookie"))
 	if ck == "" {
 		return
 	}
@@ -69,41 +88,44 @@ type tosShare struct {
 	Selected  bool   `json:"selected"`
 }
 
-// tosClientForRequest prefers the browser's own TOS session (cookie
-// passthrough — cookies are host-scoped, so a user logged into the TOS web
-// UI carries their session to pagent) and falls back to the stored account.
-func (s *Server) tosClientForRequest(r *http.Request) (tosbridge.ClientAPI, bool) {
-	if ck := r.Header.Get("Cookie"); ck != "" {
+// fetchSharesForRequest lists TOS shares, trying the browser session first
+// and falling back to the stored account: a stale browser cookie (or a
+// curl client with none) must not block validation and listing. The bool
+// reports whether the browser session itself served the request, so the
+// caller only delegates sessions that actually work.
+func (s *Server) fetchSharesForRequest(r *http.Request) ([]tosShare, bool, error) {
+	if ck := stripSessionCookie(r.Header.Get("Cookie")); ck != "" {
 		if c, err := tosbridge.NewCookieClient(s.tosBaseURL(), ck); err == nil {
-			return c, true
+			shares, err := fetchTosShares(c)
+			if err == nil {
+				return shares, true, nil
+			}
 		}
 	}
 	cfg := s.loadTOS()
 	if !cfg.Valid() {
-		return nil, false
+		return nil, false, errors.New("TOS bridge unconfigured")
 	}
-	return s.tosClientFor(cfg), true
+	c := s.tosClientFor(cfg)
+	if c == nil {
+		return nil, false, errors.New("TOS client unavailable")
+	}
+	shares, err := fetchTosShares(c)
+	return shares, false, err
 }
 
 // handleLibraryGetRoots lists the TOS shared folders with the current
 // selection flags, acting as the logged-in user when possible.
 func (s *Server) handleLibraryGetRoots(w http.ResponseWriter, r *http.Request) {
-	client, ok := s.tosClientForRequest(r)
-	if !ok {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"configured": false,
-			"shares":     []tosShare{},
-			"error":      "tos-bridge-unconfigured",
-		})
-		return
-	}
-	shares, err := fetchTosShares(client)
+	shares, viaCookie, err := s.fetchSharesForRequest(r)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
-	// verified-working TOS session: delegate it to background scans
-	s.captureSession(r)
+	// verified-working browser TOS session: delegate it to background scans
+	if viaCookie {
+		s.captureSession(r)
+	}
 	sel, err := library.Load(s.libraryPath)
 	if err != nil {
 		sel = library.Roots{}
@@ -182,6 +204,12 @@ func (s *Server) handleLibraryPutRoots(w http.ResponseWriter, r *http.Request) {
 		seen[p] = true
 		clean = append(clean, p)
 	}
+	// SEC-11: the fence must only grow along TOS-managed shares, never
+	// toward system trees or pagent's own state directory.
+	if err := s.validateLibraryRoots(r, clean); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
 	if err := library.Save(s.libraryPath, library.Roots{Paths: clean}); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -193,18 +221,58 @@ func (s *Server) handleLibraryPutRoots(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "reindexing": false})
 }
 
+// validateLibraryRoots checks that every selected path is a TOS-managed
+// shared folder (SEC-11). Set PAGENT_ALLOW_ANY_LIBRARY_ROOT=1 to bypass for
+// development on a machine with no TOS appliance.
+func (s *Server) validateLibraryRoots(r *http.Request, paths []string) error {
+	if os.Getenv("PAGENT_ALLOW_ANY_LIBRARY_ROOT") == "1" {
+		return nil
+	}
+	dataDir := filepath.ToSlash(filepath.Clean(s.cfg.DataDir)) + "/"
+	for _, p := range paths {
+		if p == "/" || strings.HasPrefix(p, dataDir) ||
+			strings.HasPrefix(p, "/etc/") || strings.HasPrefix(p, "/usr/") ||
+			strings.HasPrefix(p, "/var/") || strings.HasPrefix(p, "/boot/") ||
+			strings.HasPrefix(p, "/proc/") || strings.HasPrefix(p, "/sys/") {
+			return fmt.Errorf("拒绝加入资料库（系统或应用目录）: %s", p)
+		}
+	}
+	shares, _, err := s.fetchSharesForRequest(r)
+	if err != nil {
+		return fmt.Errorf("无法校验共享目录（获取 TOS 共享列表失败）: %w", err)
+	}
+	allowed := map[string]bool{}
+	for _, sh := range shares {
+		allowed[filepath.ToSlash(filepath.Clean(sh.Path))] = true
+	}
+	for _, p := range paths {
+		if !allowed[p] {
+			return fmt.Errorf("目录不在 TOS 共享列表中: %s", p)
+		}
+	}
+	return nil
+}
+
 // syncFence rebuilds the agent file fence: config roots + the library
-// selection (read-only), so pagent_fs_read/download can serve library files.
+// selection + the skill directories (read-only), so pagent_fs_read and the
+// on-demand skill loading can reach them (SEC-4: built-in tools are off,
+// the fence is the only file access the agent has).
 func (s *Server) syncFence(libPaths []string) {
 	if s.nas == nil {
 		return
 	}
-	roots := make([]nasfs.Root, 0, len(s.cfg.FSRoots)+len(libPaths))
+	roots := make([]nasfs.Root, 0, len(s.cfg.FSRoots)+len(libPaths)+2)
 	for _, r := range s.cfg.FSRoots {
 		roots = append(roots, nasfs.Root{Path: r.Path, Mode: r.Mode})
 	}
 	for _, p := range libPaths {
 		roots = append(roots, nasfs.Root{Path: p, Mode: "ro"})
+	}
+	if s.cfg.BuiltinSkillsDir != "" {
+		roots = append(roots, nasfs.Root{Path: s.cfg.BuiltinSkillsDir, Mode: "ro"})
+	}
+	if s.cfg.InstalledSkillsDir != "" {
+		roots = append(roots, nasfs.Root{Path: s.cfg.InstalledSkillsDir, Mode: "ro"})
 	}
 	s.nas.SetRoots(roots)
 }

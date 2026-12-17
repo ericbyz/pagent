@@ -40,6 +40,11 @@ SystemCallArchitectures=native
 # /home and the storage volume stay read-only for indexing and agent reads
 ReadWritePaths=/usr/local/pagent/data
 
+# plan.md risk control (低配 ARM): a pi child idles at ~100 MB; the idle
+# reaper closes unused ones and this caps the worst case (host + child +
+# indexer).
+MemoryMax=1G
+
 LimitNOFILE=65536
 
 [Install]

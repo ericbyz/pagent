@@ -86,11 +86,14 @@ func (s *Server) handleAutomationsRun(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
-	// NoSession: a run-now must not create a conversation in the sidebar
+	// NoSession: a run-now must not create a conversation in the sidebar.
+	// Interactive=false: nobody answers confirmations in a fire-and-forget
+	// run, so confirm-gated tools are denied outright (SEC-8).
 	sess, err := agent.Spawn(agent.SpawnOptions{
 		PiPath: s.cfg.PiBinary, BridgePath: s.cfg.BridgePath, SessionsDir: s.cfg.SessionsDir,
 		WorkDir: s.cfg.WorkDir, HostURL: s.cfg.HostURL(), AgentDir: s.cfg.AgentDir,
 		Model: cur.DefaultModelID(), NoSession: true, DataDir: s.cfg.DataDir,
+		Interactive: false, ModelEnvs: modelcfg.EnvVars(cur),
 	}, slog.Default())
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})

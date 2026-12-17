@@ -1,5 +1,8 @@
 #!/bin/bash
 # TOS bridge e2e: real TOS on-device login + whitelisted reads.
+# Credentials come from the environment (SEC-7: never commit them).
+: "${TOS_USER:?set TOS_USER}"
+: "${TOS_PASS:?set TOS_PASS}"
 exec > /tmp/tos-e2e.log 2>&1
 set -x
 
@@ -9,7 +12,7 @@ echo "SERVICE: $(systemctl is-active pagent)"
 
 echo "PUT_TOS_CONFIG:"
 curl -s -X PUT http://127.0.0.1:18260/api/tos/config -H 'Content-Type: application/json' \
-  -d '{"enabled":true,"base_url":"http://127.0.0.1:8181","username":"qaq","password":"Admin123"}'
+  -d "{\"enabled\":true,\"base_url\":\"http://127.0.0.1:8181\",\"username\":\"$TOS_USER\",\"password\":\"$TOS_PASS\"}"
 echo
 
 echo "GET_CONFIG (password must not echo):"

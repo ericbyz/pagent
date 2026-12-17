@@ -1,12 +1,15 @@
 package search
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 
 	"log/slog"
 	"net/http"
@@ -36,7 +39,9 @@ const (
 
 // kindExts maps the recognized extensions to a kind (two-column table:
 // ext then kind). Extensions not listed are never indexed; ".pdf" is a
-// document whose text needs extraction.
+// document whose text needs extraction. ".docx"/".pptx"/".xlsx"/".epub"
+// are zip containers whose text officeText() extracts; ".ts" stays
+// TypeScript so camera MPEG-TS uses ".mts"/".m2ts".
 const kindExts = `
 	.md document      .txt document    .log document    .csv document
 	.json document    .yaml document   .yml document    .toml document
@@ -47,8 +52,13 @@ const kindExts = `
 	.c document       .h document      .cpp document    .hpp document
 	.rs document      .php document    .rb document     .swift document
 	.kt document      .cs document     .xml document    .pdf document
+	.docx document    .pptx document   .xlsx document   .epub document
+	.srt document     .ass document    .vtt document    .sub document
+	.eml document     .rst document    .tex document    .nfo document
 	.mp3 audio   .wav audio   .flac audio  .m4a audio  .aac audio  .ogg audio  .opus audio  .wma audio
+	.amr audio   .aiff audio  .aif audio   .m4b audio  .mka audio
 	.mp4 video   .mkv video   .avi video   .mov video  .webm video .wmv video  .flv video  .m4v video
+	.3gp video   .mts video   .m2ts video  .ogv video  .vob video  .f4v video  .rm video   .rmvb video
 	.jpg image   .jpeg image  .png image   .gif image  .webp image .bmp image  .heic image .heif image
 	.tiff image  .tif image
 `
@@ -73,9 +83,18 @@ var skipDirs = map[string]bool{
 }
 
 const (
-	maxTextBytes = 1 << 20  // skip text files over 1 MiB
+	maxTextBytes = 1 << 20  // embed the first 1 MiB of a plain-text file
+	maxTextScan  = 16 << 20 // plain-text files up to 16 MiB get partial indexing
 	maxPDFBytes  = 64 << 20 // text-based PDFs up to 64 MiB
-	chunkSize    = 480      // characters per chunk
+	// zip-based office/epub containers: raw size cap and extracted-text cap.
+	// Compression means a small-looking docx can unpack a lot of text, so the
+	// extraction result is capped instead of the file size alone.
+	maxOfficeBytes = 64 << 20
+	maxOfficeText  = 2 << 20
+	// TODO(settings): maxTextBytes / maxTextScan / maxOfficeText and the
+	// media duration cap in local_media.py should become user-facing limits
+	// on the settings page instead of compile-time constants.
+	chunkSize    = 480 // characters per chunk
 	chunkOverlap = 64
 	embedBatch   = 16
 )
@@ -464,6 +483,121 @@ func pdfTextData(data []byte) (txt string) {
 	return buf.String()
 }
 
+// officeExts are zip-based document containers that officeText() reads.
+var officeExts = map[string]bool{
+	".docx": true, ".pptx": true, ".xlsx": true, ".epub": true,
+}
+
+func isOfficeExt(path string) bool {
+	return officeExts[strings.ToLower(filepath.Ext(path))]
+}
+
+// xmlText strips markup from one container part and appends the character
+// data to buf, breaking after block elements so chunks keep sentence
+// boundaries. Strict mode is off so EPUB HTML entities (&nbsp; ...) decode;
+// malformed parts yield whatever parsed before the error, never a failure.
+// xlsx shared-string cells (<c t="s"><v>N</v></c>) carry only an index into
+// sharedStrings.xml, which officeText already includes, so their <v> text is
+// skipped to keep raw cell numbers out of the index.
+func xmlText(buf *bytes.Buffer, data []byte) {
+	dec := xml.NewDecoder(bytes.NewReader(data))
+	dec.Strict = false
+	dec.AutoClose = xml.HTMLAutoClose
+	dec.Entity = xml.HTMLEntity
+	breaker := func(local string) {
+		switch strings.ToLower(local) {
+		case "p", "div", "br", "hr", "li", "tr", "title",
+			"h1", "h2", "h3", "h4", "h5", "h6":
+			buf.WriteString("\n")
+		}
+	}
+	skip := 0 // nesting depth inside an xlsx shared-string <c> cell
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return
+		}
+		switch t := tok.(type) {
+		case xml.CharData:
+			if skip == 0 {
+				buf.Write(t)
+			}
+		case xml.StartElement:
+			if skip > 0 {
+				skip++
+				continue
+			}
+			if strings.EqualFold(t.Name.Local, "c") {
+				for _, a := range t.Attr {
+					if strings.EqualFold(a.Name.Local, "t") && a.Value == "s" {
+						skip = 1
+					}
+				}
+			}
+			if skip == 0 {
+				breaker(t.Name.Local)
+			}
+		case xml.EndElement:
+			if skip > 0 {
+				skip--
+				continue
+			}
+			breaker(t.Name.Local)
+		}
+	}
+}
+
+// officeText pulls the text of one zip-based document (OOXML or EPUB): it
+// keeps only the content parts of the container, strips markup and caps the
+// result at maxOfficeText. Encrypted or malformed archives return "".
+func officeText(ext string, data []byte) string {
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return ""
+	}
+	keep := func(name string) bool {
+		l := strings.ToLower(name)
+		switch strings.ToLower(ext) {
+		case ".docx":
+			return l == "word/document.xml" || l == "word/footnotes.xml" ||
+				l == "word/endnotes.xml" || l == "word/comments.xml"
+		case ".pptx":
+			return (strings.HasPrefix(l, "ppt/slides/") ||
+				strings.HasPrefix(l, "ppt/notesslides/")) &&
+				strings.HasSuffix(l, ".xml") && !strings.Contains(l, "_rels/")
+		case ".xlsx":
+			return l == "xl/sharedstrings.xml" ||
+				(strings.HasPrefix(l, "xl/worksheets/") && strings.HasSuffix(l, ".xml"))
+		case ".epub":
+			return !strings.HasPrefix(l, "meta-inf/") &&
+				(strings.HasSuffix(l, ".xhtml") || strings.HasSuffix(l, ".html") ||
+					strings.HasSuffix(l, ".htm"))
+		}
+		return false
+	}
+	var buf bytes.Buffer
+	for _, f := range zr.File {
+		if !keep(f.Name) || f.UncompressedSize64 > uint64(maxOfficeText) {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			continue
+		}
+		part, err := io.ReadAll(io.LimitReader(rc, maxOfficeText+1))
+		rc.Close()
+		if err != nil || len(part) > maxOfficeText {
+			continue
+		}
+		xmlText(&buf, part)
+		if buf.Len() > maxOfficeText {
+			buf.Truncate(maxOfficeText)
+			break
+		}
+	}
+	return buf.String()
+}
+
 // fileChunks extracts the embeddable text of one local file: document bodies
 // (plain text or PDF text layer) or the bare name for media kinds.
 func fileChunks(ctx context.Context, path, kind, name string, size int64, client *tosbridge.Client) ([]string, error) {
@@ -485,8 +619,21 @@ func fileChunks(ctx context.Context, path, kind, name string, size int64, client
 				chunks = chunkText(txt)
 			}
 		}
+	case kind == KindDocument && isOfficeExt(path):
+		if size <= maxOfficeBytes {
+			data, err := read(maxOfficeBytes)
+			if err != nil {
+				return nil, err
+			}
+			if txt := officeText(filepath.Ext(path), data); txt != "" {
+				chunks = chunkText(txt)
+			}
+		}
 	case kind == KindDocument:
-		if size <= maxTextBytes {
+		// plain text: embed the first maxTextBytes even when the file is
+		// larger, so multi-megabyte books stay searchable instead of being
+		// reduced to their file name.
+		if size <= maxTextScan {
 			data, err := read(maxTextBytes)
 			if err != nil {
 				return nil, err

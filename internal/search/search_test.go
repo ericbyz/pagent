@@ -105,7 +105,7 @@ func TestHybridLongDocument(t *testing.T) {
 func TestClassify(t *testing.T) {
 	cases := map[string]string{
 		"notes.md": KindDocument, "REPORT.PDF": KindDocument, "song.MP3": KindAudio,
-		"movie.mkv": KindVideo, "photo.heic": KindImage, "data.xlsx": "",
+		"movie.mkv": KindVideo, "photo.heic": KindImage, "data.xlsx": KindDocument,
 		".pdf": KindDocument,
 	}
 	for name, want := range cases {
@@ -143,12 +143,12 @@ func writeTree(t *testing.T) string {
 		t.Fatal(err)
 	}
 	files := map[string]string{
-		"meeting-notes.md":         "# Meeting\nThe backup retention policy is 30 days.",
-		"sub/季度报告.txt":             "Q3 revenue grew 12% quarter over quarter.",
-		"年度总结会议录音.mp3":             "fake-audio-bytes",
-		"holiday-photo.jpg":        "fake-image-bytes",
-		"ignored-spreadsheet.xlsx": "fake-xlsx-bytes",
-		"sub/.hidden.txt":          "secret",
+		"meeting-notes.md":  "# Meeting\nThe backup retention policy is 30 days.",
+		"sub/季度报告.txt":      "Q3 revenue grew 12% quarter over quarter.",
+		"年度总结会议录音.mp3":      "fake-audio-bytes",
+		"holiday-photo.jpg": "fake-image-bytes",
+		"spreadsheet.xlsx":  "fake-xlsx-bytes",
+		"sub/.hidden.txt":   "secret",
 	}
 	for name, body := range files {
 		if err := os.WriteFile(filepath.Join(root, name), []byte(body), 0o644); err != nil {
@@ -211,7 +211,7 @@ func TestScanManifestWithoutModel(t *testing.T) {
 		t.Fatalf("unindexed hits %v: %v", hits, err)
 	}
 	counts := ix.Status().Kinds
-	if counts[KindDocument] != 2 || counts[KindAudio] != 1 || counts[KindImage] != 1 {
+	if counts[KindDocument] != 3 || counts[KindAudio] != 1 || counts[KindImage] != 1 {
 		t.Errorf("counts = %v", counts)
 	}
 }
@@ -280,8 +280,8 @@ func TestScanViaTosSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	sessPath := filepath.Join(tmp, "tos.session.json")
-	sess, _ := json.Marshal(library.Session{Cookie: "TMSESSNAME=x", Base: tos.URL})
-	if err := os.WriteFile(sessPath, sess, 0o600); err != nil {
+	// SaveSession stamps CapturedAt; LoadSession ignores stale captures.
+	if err := library.SaveSession(sessPath, library.Session{Cookie: "TMSESSNAME=x", Base: tos.URL}); err != nil {
 		t.Fatal(err)
 	}
 

@@ -253,7 +253,7 @@ export function handleEvent(raw: string) {
       chat.streaming = false;
       break;
     case "extension_ui_request": {
-      if (["confirm", "select", "input"].includes(ev.method)) {
+      if (["confirm", "select", "input"].includes(ev.method) && !chat.uiRequests.some((u) => u.id === ev.id)) {
         chat.uiRequests.push({
           id: ev.id,
           method: ev.method,

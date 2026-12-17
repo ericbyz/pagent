@@ -228,9 +228,37 @@ func fileSize(p string) int64 {
 	return st.Size()
 }
 
-// SettingsJSON renders pi settings with both skill directories attached.
-func SettingsJSON(builtinDir string) ([]byte, error) {
-	return json.MarshalIndent(map[string]any{
-		"skills": []string{builtinDir},
-	}, "", "  ")
+// SettingsJSON renders pi settings with both skill directories attached and
+// built-in tools disabled (SEC-4 in docs/review-2026-12-17.md: the model
+// reaches files only through the fenced pagent tools, so skill instructions
+// are read via pagent_fs_read). Existing settings are merged, not replaced.
+func SettingsJSON(builtinDir, installedDir string, existing []byte) ([]byte, error) {
+	doc := map[string]any{}
+	if len(existing) > 0 {
+		if err := json.Unmarshal(existing, &doc); err != nil {
+			return nil, fmt.Errorf("parse existing settings.json: %w", err)
+		}
+		if doc == nil {
+			doc = map[string]any{}
+		}
+	}
+	merged := []string{}
+	seen := map[string]bool{}
+	if cur, ok := doc["skills"].([]any); ok {
+		for _, v := range cur {
+			if s, ok := v.(string); ok && s != "" && !seen[s] {
+				seen[s] = true
+				merged = append(merged, s)
+			}
+		}
+	}
+	for _, d := range []string{builtinDir, installedDir} {
+		if d != "" && !seen[d] {
+			seen[d] = true
+			merged = append(merged, d)
+		}
+	}
+	doc["skills"] = merged
+	doc["defaultTools"] = []string{}
+	return json.MarshalIndent(doc, "", "  ")
 }

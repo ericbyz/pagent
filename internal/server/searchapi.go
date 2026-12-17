@@ -7,10 +7,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/ericbyz/pagent/internal/embedcfg"
+	"github.com/ericbyz/pagent/internal/library"
 	"github.com/ericbyz/pagent/internal/search"
 )
 
@@ -241,11 +244,34 @@ func (s *Server) handleSearchReindex(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": "请选择 1 到 128 个文件夹"})
 		return
 	}
+	// SEC-11: indexing stays inside the library selection.
+	if os.Getenv("PAGENT_ALLOW_ANY_LIBRARY_ROOT") != "1" {
+		sel, _ := library.Load(s.libraryPath)
+		for _, p := range in.Paths {
+			if !pathInRoots(filepath.ToSlash(filepath.Clean(p)), sel.Paths) {
+				writeJSON(w, 400, map[string]string{"error": "目录不在资料库选择范围内: " + p})
+				return
+			}
+		}
+	}
 	if err := s.search.StartWithMedia(in.Paths, in.MediaOptions); err != nil {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, 202, map[string]bool{"started": true})
+}
+
+// pathInRoots reports whether p equals or sits under one of the roots.
+func pathInRoots(p string, roots []string) bool {
+	if p == "" || p == "/" {
+		return false
+	}
+	for _, r := range roots {
+		if p == r || strings.HasPrefix(p, strings.TrimRight(r, "/")+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 func atoiDefault(s string, def int) int {

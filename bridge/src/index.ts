@@ -32,6 +32,11 @@ export default function pagentBridge(pi: ExtensionAPI) {
   // about where file-touching tools can act.
   const rootDir = process.env.PAGENT_ROOT_DIR ?? process.cwd();
   const trustAuto = process.env.PAGENT_TRUST_AUTO === "yes";
+  // Fire-and-forget runs (automations, run-now) set this to 0: nobody is
+  // around to answer a confirmation, so confirm-gated calls are denied
+  // outright instead of hanging the run for minutes (SEC-8).
+  const interactive = process.env.PAGENT_INTERACTIVE !== "0";
+  const CONFIRM_TIMEOUT_MS = 120_000;
 
   // -- 1. policy gate ------------------------------------------------------
 
@@ -56,13 +61,24 @@ export default function pagentBridge(pi: ExtensionAPI) {
     if (!ctx.hasUI) {
       return { block: true, reason: "confirmation required but no UI available" };
     }
+    if (!interactive) {
+      return {
+        block: true,
+        reason: "confirmation required but this run is non-interactive (scheduled); denied",
+      };
+    }
     const summary = describeCall(event.toolName, event.input);
-    const ok = await ctx.ui.confirm(
-      "pagent: confirm tool call",
-      `${summary}\n\n${verdict.reason ?? "Requested by the agent."}`,
-    );
+    const ok = await Promise.race([
+      ctx.ui.confirm(
+        "pagent: confirm tool call",
+        `${summary}\n\n${verdict.reason ?? "Requested by the agent."}`,
+      ),
+      // a closed browser tab must not wedge the turn forever; the host
+      // cancels the same deadline (SEC-8)
+      new Promise<false>((resolve) => setTimeout(() => resolve(false), CONFIRM_TIMEOUT_MS)),
+    ]);
     if (!ok) {
-      return { block: true, reason: "denied by user in pagent" };
+      return { block: true, reason: "denied by user in pagent (or confirmation timed out)" };
     }
     return undefined;
   });

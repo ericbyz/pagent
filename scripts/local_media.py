@@ -14,8 +14,11 @@ os.environ.update(OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS=str(THREADS),
 import numpy as np
 
 # Exclude playlists and external protocols. Input is a private staging file.
+# amr/3gp/aiff/rm cover phone recordings, audiobooks and RealMedia; the
+# mov/matroska/mpegts/mpeg/ogg containers already cover m4b/mka/mts/ogv/vob.
 INPUT = ["-protocol_whitelist", "file", "-format_whitelist",
          "mov,matroska,webm,avi,mpeg,mpegts,flv,asf,wav,mp3,flac,aac,ogg,"
+         "amr,3gp,aiff,rm,"
          "image2,png_pipe,jpeg_pipe,webp_pipe,bmp_pipe,tiff_pipe,gif"]
 FFMPEG = ["/usr/bin/ffmpeg", "-nostdin", "-loglevel", "error", "-threads", str(THREADS)]
 
@@ -86,7 +89,9 @@ def vision(path, video, duration):
         raw = subprocess.check_output(args + ["-i", path, "-frames:v", "1",
             "-vf", "scale=w='min(1280,iw)':h='min(1280,ih)':force_original_aspect_ratio=decrease",
             "-threads", "1", "-f", "image2pipe", "-vcodec", "png", "-"], timeout=60)
-        if not raw and i:
+        # audio-only containers classified as video (e.g. .3gp recordings)
+        # produce no frames at any position, so skip empty output everywhere.
+        if not raw:
             progress(stage, i + 1, len(frames))
             continue
         image = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
@@ -117,7 +122,13 @@ def extract(kind, path):
         ["-show_entries", "format=duration:stream=codec_type", "-of", "json", path], timeout=30)
     info = json.loads(probe)
     duration = float(info["format"]["duration"])
-    if not 0 < duration <= 3600:
+    # Pure audio already streams in 25s segments, so audiobooks longer than
+    # one hour are safe; video keeps the 1h cap because frame extraction
+    # memory grows with the timeline.
+    # TODO(settings): expose both caps from the pagent media settings page
+    # instead of this constant (PAGENT_MEDIA_MAX_HOURS_AUDIO / _VIDEO).
+    max_seconds = 6 * 3600 if kind == "audio" else 3600
+    if not 0 < duration <= max_seconds:
         raise ValueError("duration outside supported range")
     output = []
     if kind == "video":
