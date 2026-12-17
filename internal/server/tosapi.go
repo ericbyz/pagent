@@ -3,28 +3,18 @@ package server
 import (
 	"encoding/json"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 
 	"github.com/ericbyz/pagent/internal/tosbridge"
 )
 
-// Read-only TOS API prefixes the bridge may touch. Everything else is
-// refused until a future release adds admission-managed write actions
-// (mirroring Terai's admission.json idea, but visible in our config).
-var tosAllowPrefixes = []string{
-	"/v2/app/list",
-	"/v2/storage/",
-	"/v2/folder/list", // shared folders (library page picker)
-	"/v2/desktop/init",
-	"/v2/login/state",
-	"/v2/system/",
+type tosSession struct {
+	mu     sync.Mutex
+	cfg    tosbridge.Config
+	client *tosbridge.Client
 }
-
-var (
-	tosMu     sync.Mutex
-	tosClient *tosbridge.Client
-	tosLoaded bool
-)
 
 func (s *Server) loadTOS() tosbridge.Config {
 	cfg, err := tosbridge.LoadConfig(s.tosPath)
@@ -49,17 +39,17 @@ func (s *Server) tosClientFor(cfg tosbridge.Config) *tosbridge.Client {
 	if !cfg.Valid() {
 		return nil
 	}
-	tosMu.Lock()
-	defer tosMu.Unlock()
-	if !tosLoaded || tosClient == nil {
+	s.tos.mu.Lock()
+	defer s.tos.mu.Unlock()
+	if s.tos.client == nil || s.tos.cfg != cfg {
 		c, err := tosbridge.NewClient(cfg.BaseURL, cfg.Username, cfg.Password)
 		if err != nil {
 			return nil
 		}
-		tosClient = c
-		tosLoaded = true
+		s.tos.client = c
+		s.tos.cfg = cfg
 	}
-	return tosClient
+	return s.tos.client
 }
 
 // registerTOSRoutes exposes TOS config + the whitelisted read proxy.
@@ -90,9 +80,23 @@ func (s *Server) handleTOSPutConfig(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
 		return
 	}
+	s.tos.mu.Lock()
+	defer s.tos.mu.Unlock()
 	cfg := s.loadTOS()
+	in.BaseURL = strings.TrimRight(strings.TrimSpace(in.BaseURL), "/")
 	if in.BaseURL == "" {
-		in.BaseURL = "http://127.0.0.1:8181"
+		in.BaseURL = cfg.BaseURL
+	}
+	if in.Enabled || in.BaseURL != "" {
+		u, err := url.Parse(in.BaseURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			writeJSON(w, 400, map[string]string{"error": "请填写有效的 TOS HTTP(S) 地址"})
+			return
+		}
+		if in.Password == "" && cfg.Password != "" && strings.TrimRight(cfg.BaseURL, "/") != in.BaseURL {
+			writeJSON(w, 400, map[string]string{"error": "修改 TOS 地址时请重新输入密码"})
+			return
+		}
 	}
 	if in.Password == "" {
 		in.Password = cfg.Password
@@ -107,11 +111,8 @@ func (s *Server) handleTOSPutConfig(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	// reset the cached client so new credentials take effect immediately
-	tosMu.Lock()
-	tosClient = nil
-	tosLoaded = false
-	tosMu.Unlock()
+	s.tos.client = nil
+	s.tos.cfg = tosbridge.Config{}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -124,16 +125,11 @@ func (s *Server) handleTOSGet(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
 		return
 	}
-	allowed := false
-	for _, p := range tosAllowPrefixes {
-		if in.Path == p || (len(in.Path) > len(p) && in.Path[:len(p)] == p) {
-			allowed = true
-			break
-		}
-	}
-	if !allowed {
+	switch in.Path {
+	case "/v2/app/list", "/v2/storage/list/volume", "/v2/desktop/init", "/v2/folder/list", "/v2/login/state":
+	default:
 		writeJSON(w, http.StatusForbidden, map[string]string{
-			"error": "path not in the TOS read allowlist (app list, storage, desktop init, system)"})
+			"error": "path not in the TOS read allowlist"})
 		return
 	}
 	cfg := s.loadTOS()

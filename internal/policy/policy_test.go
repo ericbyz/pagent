@@ -31,27 +31,26 @@ func TestReadOnlyPresetDeniesMutatingTools(t *testing.T) {
 	}
 }
 
-func TestFullPresetAutoConfirmsWrites(t *testing.T) {
-	// auto mode: reads run free, writes and deletions ask once
-	e := New(Full, nil, []string{"bash"})
-	if got := e.Decide("write", nil).Decision; got != Confirm {
-		t.Errorf("Decide(write) = %v, want confirm", got)
-	}
-	if got := e.Decide("pagent_fs_remove", nil).Decision; got != Confirm {
-		t.Errorf("Decide(pagent_fs_remove) = %v, want confirm", got)
-	}
-	if got := e.Decide("pagent_fs_read", nil).Decision; got != Allow {
-		t.Errorf("Decide(pagent_fs_read) = %v, want allow", got)
-	}
-	if got := e.Decide("bash", nil).Decision; got != Deny {
-		t.Errorf("Decide(bash) = %v, want deny (deny list wins)", got)
-	}
-}
-
-func TestAllowListOverridesPreset(t *testing.T) {
-	e := New(ReadOnly, []string{"pagent_host_info"}, nil)
-	if got := e.Decide("pagent_host_info", nil).Decision; got != Allow {
-		t.Errorf("Decide(pagent_host_info) = %v, want allow via overrides", got)
+func TestModeMatrix(t *testing.T) {
+	for _, mode := range []Preset{Full, Balanced, ReadOnly} {
+		e := New(mode, []string{"edit", "blocked"}, []string{"blocked"})
+		for _, name := range readTools {
+			if e.Decide(name, nil).Decision != Allow {
+				t.Errorf("%s blocked %s", mode, name)
+			}
+		}
+		for _, name := range []string{"write", "bash", "pagent_fs_remove", "pagent_fs_write", "pagent_fs_read_extra", "pagent_tos_update", "unknown", "edit", "blocked"} {
+			want := Confirm
+			if mode == Full || name == "edit" {
+				want = Allow
+			}
+			if mode == ReadOnly || name == "blocked" {
+				want = Deny
+			}
+			if got := e.Decide(name, map[string]any{"command": "ls"}).Decision; got != want {
+				t.Errorf("%s %s: got %s, want %s", mode, name, got, want)
+			}
+		}
 	}
 }
 

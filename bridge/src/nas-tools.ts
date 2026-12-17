@@ -112,7 +112,7 @@ export function nasTools(host: HostClient): ToolSpec[] {
       description:
         "Delete a file or an EMPTY directory inside a writable root. Non-empty " +
         "directories are refused: delete their files individually so every " +
-        "removal is confirmed. Destructive — expect user confirmation.",
+        "removal is confirmed. Destructive operation.",
       parameters: schema({ path: str("Absolute path to delete") }, ["path"]),
       run: async (h, i) => {
         await h.fs("remove", { path: String(i.path) });

@@ -134,7 +134,7 @@ async function refreshAvailableModels() {
   }
 }
 
-const policyMode = ref<"read-only" | "balanced" | "full">("full");
+const policyMode = ref<"read-only" | "balanced" | "full">("balanced");
 const POLICY_MODES = [
   { mode: "full", label: "modeAuto" },
   { mode: "balanced", label: "modeConfirm" },

@@ -38,8 +38,14 @@ func (s *Server) handlePutPolicy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
 		return
 	}
+	current := s.policy.Load()
+	if in.Allow == nil {
+		in.Allow = current.AllowList()
+	}
+	if in.Deny == nil {
+		in.Deny = current.DenyList()
+	}
 	engine := policy.New(policy.Preset(in.Preset), in.Allow, in.Deny)
-	s.policy.Store(engine)
 
 	override := struct {
 		PolicyPreset string   `json:"policy_preset"`
@@ -56,14 +62,18 @@ func (s *Server) handlePutPolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path := filepath.Join(s.cfg.DataDir, "policy.override.json")
-	if err := os.WriteFile(path, append(data, '\n'), 0o644); err != nil {
+	if err := os.WriteFile(path+".tmp", append(data, '\n'), 0o644); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	if err := os.Rename(path+".tmp", path); err != nil {
+		os.Remove(path + ".tmp")
+		writeJSON(w, 500, map[string]string{"error": err.Error()})
+		return
+	}
+	s.policy.Store(engine)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":     true,
 		"preset": string(engine.Preset()),
 	})
 }
-
-var _ = sync.Mutex{}

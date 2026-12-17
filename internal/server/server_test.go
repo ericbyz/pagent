@@ -86,8 +86,8 @@ func TestBridgePolicyEndpoint(t *testing.T) {
 		want   string
 	}{
 		{"read tool allowed", `{"tool":"read","input":{"path":"/Volume1/x"}}`, 200, `{"decision":"allow"}` + "\n"},
-		{"bash read-only command allowed", `{"tool":"bash","input":{"command":"ls"}}`, 200, `{"decision":"allow"}` + "\n"},
-		{"bash mutating command confirmed", `{"tool":"bash","input":{"command":"rm -rf /tmp/x"}}`, 200, `{"decision":"confirm","reason":"preset balanced confirms mutating tools"}` + "\n"},
+		{"bash requires confirmation", `{"tool":"bash","input":{"command":"ls"}}`, 200, `{"decision":"confirm","reason":"preset balanced requires confirmation for this tool"}` + "\n"},
+		{"bash mutating command confirmed", `{"tool":"bash","input":{"command":"rm -rf /tmp/x"}}`, 200, `{"decision":"confirm","reason":"preset balanced requires confirmation for this tool"}` + "\n"},
 		{"host info is read-only", `{"tool":"pagent_host_info","input":{}}`, 200, `{"decision":"allow"}` + "\n"},
 		{"missing tool is 400", `{"input":{}}`, 400, `{"error":"missing tool"}` + "\n"},
 		{"bad json is 400", `not json`, 400, `{"error":"invalid JSON body"}` + "\n"},

@@ -6,6 +6,7 @@ package tosbridge
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -16,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -86,6 +88,10 @@ type ClientAPI interface {
 // typically reached at http://127.0.0.1:8181 on the NAS itself.
 func NewClient(base, user, pwd string) (*Client, error) {
 	base = strings.TrimRight(base, "/")
+	u, err := url.Parse(base)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return nil, errors.New("invalid TOS base URL")
+	}
 	return &Client{
 		base:    base,
 		user:    user,
@@ -166,13 +172,13 @@ func (c *Client) Login() error {
 	// 2. ask for the RSA public key
 	req := mustRequest("POST", c.url("/v2/login"), []byte("{}"))
 	req.Header.Set("Content-Type", "application/json")
-	resp, raw, err := c.do(req)
+	resp, _, err := c.do(req)
 	if err != nil {
 		return fmt.Errorf("rsa request: %w", err)
 	}
 	tok := resp.Header.Get("X-Rsa-Token")
 	if tok == "" {
-		return fmt.Errorf("no X-Rsa-Token (status %d): %.120s", resp.StatusCode, raw)
+		return fmt.Errorf("no X-Rsa-Token (status %d)", resp.StatusCode)
 	}
 	pemBytes, err := base64.StdEncoding.DecodeString(tok)
 	if err != nil {
@@ -207,7 +213,11 @@ func (c *Client) Login() error {
 		return err
 	}
 	if resp2.StatusCode != 200 {
-		return fmt.Errorf("login status %d: %.160s", resp2.StatusCode, raw2)
+		return fmt.Errorf("login status %d", resp2.StatusCode)
+	}
+	var login struct{ Code json.RawMessage }
+	if json.Unmarshal(raw2, &login) != nil || string(login.Code) == "false" {
+		return errors.New("TOS login rejected; check address and credentials")
 	}
 	c.loggedIn = true
 	return nil
@@ -220,43 +230,62 @@ func (c *Client) Get(path string) (json.RawMessage, error) {
 	if !strings.HasPrefix(path, "/v2/") {
 		return nil, errors.New("only /v2/ paths are allowed")
 	}
-	raw, err := c.get(path)
-	if err != nil {
-		return nil, err
-	}
-	// expired session: TOS answers 401/403 — retry once after re-login
-	if isAuthFailure(raw) && c.pwd != "" {
-		c.loggedIn = false
-		if err := c.Login(); err != nil {
-			return nil, fmt.Errorf("re-login: %w", err)
-		}
-		return c.get(path)
-	}
-	return json.RawMessage(raw), nil
+	return c.getContext(context.Background(), path)
 }
 
-func (c *Client) get(path string) (json.RawMessage, error) {
+func (c *Client) getContext(ctx context.Context, path string) (json.RawMessage, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.loggedIn {
-		if err := c.Login(); err != nil {
+	for attempt := 0; attempt < 2; attempt++ {
+		if !c.loggedIn {
+			if err := c.Login(); err != nil {
+				return nil, err
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.url(path), nil)
+		if err != nil {
 			return nil, err
 		}
+		resp, raw, err := c.do(req)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode == 401 || resp.StatusCode == 403 || isAuthFailure(raw) {
+			if c.pwd == "" {
+				return nil, errors.New("TOS session expired")
+			}
+			c.loggedIn = false
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("TOS GET %s: HTTP %d", req.URL.Path, resp.StatusCode)
+		}
+		var reply struct {
+			Code json.RawMessage
+			Msg  string
+		}
+		if json.Unmarshal(raw, &reply) != nil {
+			return nil, errors.New("invalid TOS JSON response; check TOS address")
+		}
+		if string(reply.Code) == "false" {
+			return nil, fmt.Errorf("TOS GET %s refused: %.200s", req.URL.Path, reply.Msg)
+		}
+		return raw, nil
 	}
-	req := mustRequest("GET", c.url(path), nil)
-	_, raw, err := c.do(req)
-	if err != nil {
-		return nil, err
-	}
-	return json.RawMessage(raw), nil
+	return nil, errors.New("TOS authentication failed after re-login")
 }
 
 func isAuthFailure(raw json.RawMessage) bool {
-	s := string(raw)
-	return strings.Contains(s, `"is_login":false`) ||
-		strings.Contains(s, `"code":401`) ||
-		strings.Contains(s, "not logged in") ||
-		strings.Contains(s, `"code":403`)
+	var envelope struct {
+		Login *bool `json:"is_login"`
+		Code  json.RawMessage
+		Msg   string
+	}
+	if json.Unmarshal(raw, &envelope) != nil {
+		return false
+	}
+	return (envelope.Login != nil && !*envelope.Login) || string(envelope.Code) == "401" ||
+		string(envelope.Code) == "403" || strings.Contains(envelope.Msg, "not logged in")
 }
 
 func mustRequest(method, url string, body []byte) *http.Request {

@@ -110,7 +110,7 @@ func serve(args []string) error {
 		}
 	}
 
-	hostURL := fmt.Sprintf("http://127.0.0.1:%d", cfg.Port)
+	hostURL := cfg.HostURL()
 	manager := agent.NewManager(cfg.PiBinary, cfg.BridgePath, cfg.SessionsDir, cfg.WorkDir, cfg.AgentDir,
 		hostURL, model.DefaultModelID(), cfg.DataDir, logger)
 	// the agent's fence covers the config roots plus the library selection

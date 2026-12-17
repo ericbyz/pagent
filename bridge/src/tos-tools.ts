@@ -1,7 +1,4 @@
-// Read-only TOS system tools. Every call proxies through the host, which
-// enforces the allowlist (/v2/app/list, /v2/storage/, /v2/desktop/init,
-// /v2/system/) and owns the TOS credentials. Experimental: disabled unless
-// the user fills in their TOS account in Settings.
+// Read-only TOS system tools. The host owns the endpoint allowlist and credentials.
 import type { HostClient } from "./host-client.js";
 
 type Schema = Record<string, unknown>;
@@ -44,3 +41,24 @@ export function tosTools(): TOSSpec[] {
 }
 
 export const tosEmptyParams: Schema = { type: "object", properties: {}, required: [] };
+
+// TOS includes the online store and long release notes in the app response.
+// Keep the installed inventory complete and the tool result valid JSON.
+export function formatTOSResult(name: string, raw: Record<string, unknown>): string {
+  if (raw.code === false || raw.is_login === false) {
+    throw new Error(String(raw.msg || "TOS rejected the request; check account settings"));
+  }
+  if (name === "pagent_tos_apps") {
+    const data = raw.data as { install_list?: Record<string, Record<string, unknown>> } | undefined;
+    if (data?.install_list) {
+      const installed = Object.entries(data.install_list).map(([key, app]) => ({
+        id: app.id ?? key,
+        name: app.name,
+        version: app.local_version || app.version,
+        is_running: app.is_running,
+      }));
+      return JSON.stringify({ installed });
+    }
+  }
+  return JSON.stringify(raw);
+}

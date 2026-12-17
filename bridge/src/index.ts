@@ -18,7 +18,7 @@ import type { TSchema } from "typebox";
 
 import { HostClient, type PolicyVerdict } from "./host-client.js";
 import { asSchema, nasTools } from "./nas-tools.js";
-import { tosEmptyParams, tosTools } from "./tos-tools.js";
+import { formatTOSResult, tosEmptyParams, tosTools } from "./tos-tools.js";
 
 // The bridge is shipped as plain compiled JS without node_modules (pi loads
 // it with jiti). Type imports are erased by tsc, and the one tool schema is
@@ -72,12 +72,13 @@ export default function pagentBridge(pi: ExtensionAPI) {
   // The web UI archives a language preference (auto/zh-CN/en); the host
   // passes the resolved instruction via env. Appended through
   // before_agent_start so the model answers in the user's language.
-  const localeInstruction = process.env.PAGENT_LOCALE_INSTRUCTION ?? "";
-  if (localeInstruction) {
-    pi.on("before_agent_start", (event) => {
-      return { systemPrompt: `${event.systemPrompt}\n\n${localeInstruction}` };
-    });
-  }
+  const localeInstruction = [
+    process.env.PAGENT_LOCALE_INSTRUCTION,
+    "Use pagent_tos_apps, pagent_tos_storage and pagent_tos_desktop for TOS system queries. The host manages endpoints and login. Never guess API addresses or retry with shell requests.",
+  ].filter(Boolean).join("\n");
+  pi.on("before_agent_start", (event) => ({
+    systemPrompt: `${event.systemPrompt}\n\n${localeInstruction}`,
+  }));
 
   // -- 2. project trust ----------------------------------------------------
 
@@ -133,7 +134,7 @@ export default function pagentBridge(pi: ExtensionAPI) {
       parameters: asSchema(tool.parameters),
       annotations: tool.name.startsWith("pagent_fs_remove")
         ? { readOnlyHint: false, destructiveHint: true }
-        : { readOnlyHint: tool.name.endsWith("_read") || tool.name.endsWith("_list") || tool.name.endsWith("_usage") },
+        : { readOnlyHint: tool.name.endsWith("_read") || tool.name.endsWith("_list") || tool.name.endsWith("_usage") || tool.name.endsWith("_search") },
       async execute(_toolCallId, params) {
         try {
           const text = await tool.run(host, params as Record<string, unknown>);
@@ -222,7 +223,7 @@ export default function pagentBridge(pi: ExtensionAPI) {
       async execute() {
         try {
           const raw = await host.tosGet(tool.path);
-          const text = JSON.stringify(raw).slice(0, 12000);
+          const text = formatTOSResult(tool.name, raw);
           return { content: [{ type: "text", text }], details: undefined };
         } catch (err) {
           return {

@@ -32,8 +32,10 @@ pi 不预装 Node（独立二进制内嵌 Bun）；宿主与 pi 之间只有两�
 - `confirm`：pi 内对话框确认（有 UI 时）；无 UI 一律拒绝（fail-closed）
 - `deny`：拒绝并附原因
 
-预设：`read-only`（只读放行）/ `balanced`（默认，变更需确认）/ `full`
-（除 deny 清单全放行）。宿主不可达同样 fail-closed。
+预设：`read-only`（仅放行明确的读取工具，禁用 shell）/ `balanced`（默认，读取和允许清单免确认，其余逐次确认）/ `full`
+（除 deny 清单全放行）。拒绝清单在所有模式下优先。宿主不可达时阻止工具执行。
+
+桥接进程通过 PAGENT_HOST_URL 回调 Go 服务，默认使用本机和实际监听端口。分离部署时设置为桥接进程可访问的可信 PAgent 地址。系统查询由 Go 服务转发到设置中的 TOS 地址，换地址需要重新输入密码。
 
 ## 打包布局（deb）
 

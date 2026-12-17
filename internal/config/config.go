@@ -18,7 +18,7 @@ type Config struct {
 	Port int `json:"port"`
 	// DataDir is the writable state directory.
 	DataDir string `json:"data_dir"`
-	// PolicyPreset is one of "read-only", "balanced", "full" (default).
+	// PolicyPreset is one of "read-only", "balanced" (default), "full".
 	// "full" is the auto mode: tools run without confirmation dialogs.
 	PolicyPreset string `json:"policy_preset,omitempty"`
 	// PolicyAllow / PolicyDeny are exact tool-name overrides applied on top
@@ -163,7 +163,7 @@ func Load(path string) (Config, error) {
 	if cfg.PolicyPreset == "" {
 		// auto mode by default: no confirmation dialogs unless the user
 		// switches presets in Settings (deny-list always wins)
-		cfg.PolicyPreset = "full"
+		cfg.PolicyPreset = "balanced"
 	}
 	if cfg.TOSConfigPath == "" {
 		cfg.TOSConfigPath = cfg.DataDir + "/tos.cfg.json"
@@ -189,4 +189,12 @@ func (c Config) EnsureDirs() error {
 		}
 	}
 	return nil
+}
+
+// HostURL is the bridge callback, independent of the TOS account endpoint.
+func (c Config) HostURL() string {
+	if base := os.Getenv("PAGENT_HOST_URL"); base != "" {
+		return base
+	}
+	return fmt.Sprintf("http://127.0.0.1:%d", c.Port)
 }

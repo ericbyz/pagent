@@ -127,3 +127,17 @@ func TestConfigPathRoundTrip(t *testing.T) {
 }
 
 func isWindows() bool { return os.PathSeparator == '\\' }
+
+func TestGetRejectsTOSFailures(t *testing.T) {
+	for _, reply := range []string{`{"code":false,"msg":"denied"}`, `{"is_login": false}`, "<html>login</html>"} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(reply)) }))
+		c, err := NewCookieClient(srv.URL, "sid=test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Get("/v2/app/list"); err == nil {
+			t.Errorf("accepted %s", reply)
+		}
+		srv.Close()
+	}
+}

@@ -162,13 +162,14 @@ function removeProvider(i: number) {
 }
 
 // ---- TOS ----
-const tos = ref({ enabled: false, base_url: "http://127.0.0.1:8181", username: "", password: "", password_set: false });
+const suggestedTOS = `http://${location.hostname}:8181`;
+const tos = ref({ enabled: false, base_url: suggestedTOS, username: "", password: "", password_set: false });
 async function loadTOS() {
   try {
     const resp = await fetch("/api/tos/config");
     if (resp.ok) {
       const t = await resp.json();
-      tos.value = { ...t, password: "" };
+      tos.value = { ...t, base_url: t.base_url || suggestedTOS, password: "" };
       ready.value.tos = true;
     }
   } catch {
@@ -455,7 +456,7 @@ onMounted(() => {
                 <input class="field" aria-label="Base URL" v-model="p.base_url" placeholder="https://api.deepseek.com/v1" />
               </div>
               <div class="s-row">
-                <div class="s-info"><div class="s-title">API 密钥</div><div class="s-sub">{{ p.key_set ? "已保存，留空沿用。" : "保存在 NAS 本地。" }}</div></div>
+                <div class="s-info"><div class="s-title">API 密钥</div><div class="s-sub">{{ p.key_set ? "已保存，留空沿用。更换地址需重新输入。" : "保存在 NAS 本地。" }}</div></div>
                 <input class="field" aria-label="API 密钥" v-model="p.api_key" type="password" :placeholder="p.key_set ? '(已存储)' : 'sk-…'" />
               </div>
               <div class="s-row">
@@ -515,16 +516,16 @@ onMounted(() => {
             </div>
             <template v-if="tos.enabled">
               <div class="s-row">
-                <div class="s-info"><div class="s-title">TOS 用户名</div><div class="s-sub">用于登录本机 TOS 接口。</div></div>
+                <div class="s-info"><div class="s-title">TOS 用户名</div><div class="s-sub">用于登录指定的 TOS 接口。</div></div>
                 <input class="field" aria-label="TOS 用户名" v-model="tos.username" placeholder="admin" />
               </div>
               <div class="s-row">
-                <div class="s-info"><div class="s-title">TOS 密码</div><div class="s-sub">{{ tos.password_set ? "已保存，留空沿用。" : "保存在 NAS 本地。" }}</div></div>
+                <div class="s-info"><div class="s-title">TOS 密码</div><div class="s-sub">{{ tos.password_set ? "已保存，留空沿用。更换地址需重新输入。" : "保存在 NAS 本地。" }}</div></div>
                 <input class="field" aria-label="TOS 密码" v-model="tos.password" type="password" :placeholder="tos.password_set ? '(已存储)' : '…'" />
               </div>
               <div class="s-row">
-                <div class="s-info"><div class="s-title">TOS 地址</div><div class="s-sub">通常保持默认本机地址。</div></div>
-                <input class="field" aria-label="TOS 地址" v-model="tos.base_url" placeholder="http://127.0.0.1:8181" />
+                <div class="s-info"><div class="s-title">TOS 地址</div><div class="s-sub">填写 NAS 服务端能访问的 TOS 地址和端口。</div></div>
+                <input class="field" aria-label="TOS 地址" v-model="tos.base_url" :placeholder="suggestedTOS" />
               </div>
             </template>
           </div>
@@ -540,7 +541,7 @@ onMounted(() => {
             <div class="s-row">
               <div class="s-info">
                 <div class="s-title">策略级别</div>
-                <div class="s-sub">自动：读取直接执行，写入和删除先确认。确认：写入和未知工具先询问。只读：仅允许读取。</div>
+                <div class="s-sub">自动：直接执行，包括写入、删除和命令。确认：读取直接执行，其他工具逐次询问。只读：仅开放已知读取工具，禁用命令。</div>
               </div>
               <p-select
                 :model-value="policyForm.preset"
@@ -554,7 +555,7 @@ onMounted(() => {
               />
             </div>
             <div class="s-row">
-              <div class="s-info"><div class="s-title">允许清单</div><div class="s-sub">逗号分隔的工具名，始终放行。</div></div>
+              <div class="s-info"><div class="s-title">允许清单</div><div class="s-sub">仅在确认模式下免询问，工具名用逗号分隔。</div></div>
               <input class="field" aria-label="允许清单" v-model="policyForm.allow" placeholder="pagent_host_info" />
             </div>
             <div class="s-row">

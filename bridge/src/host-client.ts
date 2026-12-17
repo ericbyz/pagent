@@ -8,7 +8,8 @@
  */
 
 const DEFAULT_HOST_URL = "http://127.0.0.1:18260";
-const TIMEOUT_MS = 5000;
+const POLICY_TIMEOUT_MS = 5000;
+const TOOL_TIMEOUT_MS = 60000;
 
 export type PolicyDecision = "allow" | "confirm" | "deny";
 
@@ -79,18 +80,20 @@ export class HostClient {
   }
 
   private async fetchWithTimeout(path: string, init: RequestInit): Promise<Response> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+    const timeout = path === "/api/bridge/policy" ? POLICY_TIMEOUT_MS : TOOL_TIMEOUT_MS;
     try {
-      return await fetch(`${this.baseUrl}${path}`, { ...init, signal: controller.signal });
-    } finally {
-      clearTimeout(timer);
+      return await fetch(`${this.baseUrl}${path}`, { ...init, signal: AbortSignal.timeout(timeout) });
+    } catch (err) {
+      const cause = err instanceof Error ? err.message : String(err);
+      throw new Error(`pagent ${path.split("?")[0]}: ${cause}`);
     }
   }
 
   private async parse<T>(resp: Response): Promise<T> {
     if (!resp.ok) {
-      throw new Error(`host ${resp.status} on ${resp.url}`);
+      const body = await resp.json().catch(() => null) as { error?: unknown } | null;
+      const detail = typeof body?.error === "string" ? body.error.slice(0, 512) : resp.statusText;
+      throw new Error(`${new URL(resp.url).pathname} (HTTP ${resp.status}): ${detail}`);
     }
     return (await resp.json()) as T;
   }
