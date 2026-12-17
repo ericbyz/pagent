@@ -118,12 +118,27 @@
   .notes li { margin: 4px 0; }
   .notes code { font-family: var(--mono); font-size: 12px; }
   footer { margin-top: 22px; font-size: 12px; color: var(--muted); }
+
+  /* ---- model & index tech ---- */
+  .layer.index { margin-top: 18px; background: #f3f0fb; border-color: #7a5fd0; }
+  .idx-flow {
+    margin-top: 10px; background: rgba(255,255,255,.85);
+    border: 1px solid var(--line); border-radius: 8px;
+    padding: 10px 14px; font-family: var(--mono); font-size: 11.5px;
+    line-height: 1.55; white-space: pre; overflow-x: auto;
+  }
+  .idx-grid { margin-top: 10px; display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px; }
+  .idx-card { background: rgba(255,255,255,.85); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; font-size: 12.5px; }
+  .idx-card .t { font-weight: 700; font-size: 12.5px; margin-bottom: 4px; }
+  .idx-card ul { margin: 0; padding-left: 18px; }
+  .idx-card li { margin: 2px 0; }
+  .idx-card code { font-family: var(--mono); font-size: 11.5px; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <h1>pagent 架构图</h1>
-  <div class="sub">TOS 7 NAS 自托管 AI 助手 · Go 宿主 + pi Agent 运行时（引脚 v1.7.0）· 与 <code>docs/architecture.md</code> 同步，更新于 2026-12-17（含手动索引 / 本地媒体识别 / TOS 委托读取）</div>
+  <div class="sub">TOS 7 NAS 自托管 AI 助手 · Go 宿主 + pi Agent 运行时（引脚 v1.7.0）· 与 <code>docs/architecture.md</code> 同步，更新于 2026-12-17（含鉴权/CSRF、事件中枢与空闲回收、TOS 委托 list、凭据密封）</div>
 
   <!-- 1. 浏览器 -->
   <div class="layer browser">
@@ -132,11 +147,12 @@
       <span class="tag">Vue 3 + Vite SPA（构建产物 go:embed 进宿主）</span>
     </div>
     <div class="chips">
-      <span class="chip">聊天（SSE 流式渲染）</span>
+      <span class="chip">聊天（SSE 带序号流式渲染）</span>
       <span class="chip">技能</span>
       <span class="chip">文件库</span>
       <span class="chip">自动化</span>
       <span class="chip">设置</span>
+      <span class="chip">401 登录层</span>
     </div>
   </div>
 
@@ -144,11 +160,11 @@
   <div class="connector">
     <div class="half">
       <div class="wire down"></div>
-      <div class="wlabel leftside"><b>REST JSON</b>　/api/* 请求 / 应答</div>
+      <div class="wlabel leftside"><b>REST JSON</b>　/api/* + X-Pagent-Client 头<br>（除 health/登录外全部经鉴权中间件）</div>
     </div>
     <div class="half">
       <div class="wire up"></div>
-      <div class="wlabel"><b>SSE</b>　/api/chat/events（pi 事件 verbatim 转发）</div>
+      <div class="wlabel"><b>SSE</b>　/api/chat/events（id: 序号，<br>重连带 Last-Event-ID 补发缺口）</div>
     </div>
   </div>
 
@@ -157,20 +173,24 @@
     <div class="head">
       <span class="name">Go 宿主</span>
       <span class="tag">cmd/pagent · 静态二进制（CGO_ENABLED=0）</span>
-      <span class="meta">:18260 · internal/server → internal/* 领域模块</span>
+      <span class="meta">:18260 · MemoryMax=1G · internal/server → internal/* 领域模块</span>
     </div>
     <div class="routes">
-      <div class="route">/api/chat/*（prompt · abort · sessions · ui-response）<br>/api/chat/events（SSE）</div>
+      <div class="route">鉴权 / CSRF 中间件（auth.go）<br>管理口令 Cookie · TOS 会话校验 · X-Pagent-Client · bridge token</div>
       <div class="ra">─▶</div>
-      <div class="module"><b>agent</b>　pi 子进程 RPC 监管（Manager / Session，JSONL 协议）</div>
+      <div class="module"><b>server/auth</b>　/ api/auth/*（login · logout · password）· PBKDF2 口令 · 登录限速</div>
+
+      <div class="route">/api/chat/*（prompt · abort · sessions · ui-response）<br>/api/chat/events（SSE 事件中枢）· /api/chat/history</div>
+      <div class="ra">─▶</div>
+      <div class="module"><b>agent</b>　pi 子进程 RPC 监管（Manager / Session，JSONL 协议）· 事件环形缓冲（1000 条 / 1MiB）· 空闲 15 分钟回收 + switch_session 续接 · 无子进程时 history 直读磁盘</div>
 
       <div class="route">/api/policy · /api/bridge/policy</div>
       <div class="ra">─▶</div>
-      <div class="module"><b>policy</b>　预设 + allow/deny 裁决</div>
+      <div class="module"><b>policy</b>　预设 + allow/deny 裁决 · confirm 2 分钟超时 · 非交互拒绝</div>
 
-      <div class="route">/api/fs/*（list · read · write · mkdir · move · remove · usage · upload/download）</div>
+      <div class="route">/api/fs/*（list · read · write · mkdir · move · remove · usage · upload/download · search）</div>
       <div class="ra">─▶</div>
-      <div class="module"><b>nasfs</b>　路径围栏：workdir rw，配置根 ro/rw，library 根 ro；库内路径本地拒绝时经 TOS 文件管理委托回读</div>
+      <div class="module"><b>nasfs</b>　路径围栏：workdir rw，配置根 ro/rw，library 根 ro，技能目录 ro；符号链接安全 · Move 源可写 · read 分页 · Search 预算；无 OS 权限时委托 TOS 文件管理（list 目录级 / read 文件级）</div>
 
       <div class="route">/api/skills</div>
       <div class="ra">─▶</div>
@@ -178,11 +198,11 @@
 
       <div class="route">/api/search · /api/search/{status,decision,stop,reindex} · /api/embed*（含 /api/embed/local）</div>
       <div class="ra">─▶</div>
-      <div class="module"><b>search + embedcfg</b>　手动触发的 SQLite 向量索引（WAL，暴力余弦）；媒体识别（ffmpeg + 本地 ASR/视觉）</div>
+      <div class="module"><b>search + embedcfg</b>　手动触发的 SQLite 向量索引（WAL，暴力余弦混合检索）；嵌入模型（本地 :18261 / 云端）+ 媒体识别（ffmpeg + ASR/OCR/视觉）</div>
 
       <div class="route">/api/library*（含 /api/library/media）</div>
       <div class="ra">─▶</div>
-      <div class="module"><b>library</b>　library.json 选中根（只读并入围栏）+ tos.session.json 委托会话</div>
+      <div class="module"><b>library</b>　library.json 选中根（只读并入围栏；必须来自 TOS 共享列表）+ tos.session.json 委托会话（0600，12h TTL）</div>
 
       <div class="route">/api/automations*</div>
       <div class="ra">─▶</div>
@@ -190,11 +210,11 @@
 
       <div class="route">/api/tos/*</div>
       <div class="ra">─▶</div>
-      <div class="module"><b>tosbridge</b>　RSA 加密登录 + 白名单只读代理</div>
+      <div class="module"><b>tosbridge</b>　RSA 加密登录 + 白名单只读代理 + 文件管理委托（FMPage / FMRead）· 口令 AES-GCM 密封（.hostkey）· 委托会话 12h TTL</div>
 
       <div class="route">/api/models</div>
       <div class="ra">─▶</div>
-      <div class="module"><b>modelcfg</b>　渲染 pi models.json（子进程拾取）</div>
+      <div class="module"><b>modelcfg</b>　渲染 pi models.json（0600；apiKey 用 $PAGENT_MODEL_KEY_&lt;i&gt; 环境变量）</div>
 
       <div class="route">/api/ui-prefs · /api/health · /api/version</div>
       <div class="ra">─▶</div>
@@ -206,11 +226,11 @@
   <div class="connector">
     <div class="half">
       <div class="wire down"></div>
-      <div class="wlabel leftside"><b>stdio JSONL</b>　pi RPC<br>每对话一个子进程；自动化另起短命子进程（--no-session）</div>
+      <div class="wlabel leftside"><b>stdio JSONL</b>　pi RPC<br>每对话一个子进程；自动化另起短命子进程（--no-session，非交互）<br>Env: PAGENT_BRIDGE_TOKEN · PAGENT_MODEL_KEY_&lt;i&gt; · PAGENT_INTERACTIVE=0</div>
     </div>
     <div class="half">
       <div class="wire up"></div>
-      <div class="wlabel"><b>loopback HTTP</b>　bridge 主动回调<br>策略门 · /api/fs/* · /api/search · /api/tos/get</div>
+      <div class="wlabel"><b>loopback HTTP</b>　bridge 主动回调（带 X-Pagent-Token，<br>仅覆盖桥接端点前缀）<br>策略门 · /api/fs/* · /api/search · /api/tos/get</div>
     </div>
   </div>
 
@@ -220,14 +240,14 @@
       <span class="name">pi Agent 运行时</span>
       <span class="tag">UPSTREAM 引脚 v1.7.0 · 独立二进制内嵌 Bun（不依赖系统 Node）</span>
     </div>
-    <div class="pi-core">Agent 内核：工具循环 · 会话（JSONL 树）· 压缩 · MCP · <b>直连 LLM 端点</b></div>
+    <div class="pi-core">Agent 内核：工具循环 · 会话（JSONL 树）· 压缩 · MCP · <b>直连 LLM 端点</b>　｜　<b>settings defaultTools: [] 关闭全部内建工具</b></div>
     <div class="bridge">
       <span class="bname">bridge/dist/index.js</span>
       <span class="bmeta">　pi 扩展 · 编译后零运行时依赖 · jiti 加载</span>
       <ol>
-        <li><b>策略门</b>：每个 <code>tool_call</code> → <code>POST /api/bridge/policy</code>；宿主不可达即 fail-closed，confirm 无 UI 时拒绝</li>
+        <li><b>策略门</b>：每个 <code>tool_call</code> → <code>POST /api/bridge/policy</code>（带 token）；宿主不可达即 fail-closed；confirm 弹窗 2 分钟超时；非交互（PAGENT_INTERACTIVE=0）直接拒绝</li>
         <li><b>project_trust</b>：<code>PAGENT_TRUST_AUTO=yes</code> 自动应答，不阻塞 RPC 模式</li>
-        <li><b>宿主工具</b>：<code>pagent_host_info</code> · <code>pagent_fs_*</code> → /api/fs/* · <code>pagent_search</code> → /api/search · <code>pagent_tos_*</code> → /api/tos/get</li>
+        <li><b>宿主工具</b>：<code>pagent_host_info</code> · <code>pagent_fs_*</code>（read 支持 offset/limit）→ /api/fs/* · <code>pagent_search</code> → /api/search · <code>pagent_tos_*</code> → /api/tos/get</li>
       </ol>
     </div>
   </div>
@@ -251,8 +271,56 @@
     </div>
     <div class="ext">
       <div class="ename">TOS Web API</div>
-      <div class="edesc">默认 http://127.0.0.1:8181；换地址需重输密码。含文件管理 API（FMPage / FMReadContext）</div>
-      <span class="esrc">◀ 宿主代理（RSA 登录 + 委托读取）</span>
+      <div class="edesc">默认 http://127.0.0.1:8181；换地址需重输密码。含文件管理 API（FMPage / FMReadContext）+ /v2/login/state 会话校验</div>
+      <span class="esrc">◀ 宿主代理（RSA 登录 + 委托 list/read）</span>
+    </div>
+  </div>
+
+  <!-- 4b. 模型与索引技术 -->
+  <div class="layer index">
+    <div class="head">
+      <span class="name">模型与索引技术（AI library 语义检索）</span>
+      <span class="tag">internal/search + embedcfg + scripts/local_embed.py / local_media.py</span>
+    </div>
+    <div class="idx-flow">手动选择目录（≤128，资料库根内）→ 发现（2000/页，≥10000 项询问 skip/slow/continue）
+  → 分类 document / audio / video / image → 增量（mtime + 模型指纹）→ 抽取 → 分块（480 runes，重叠 64）→ 嵌入（批 16）
+  → SQLite data/search.db（WAL，modernc 纯 Go）：
+       chunks(path,mtime,pos,text,vec float32 LE) · files(清单) · file_models(model) · media_text(原始转写)
+  → 混合检索 hybridIn：① 正文精确子串 0.95+0.05·cos ② 文件名 0.90 ③ 语义 cos(×0.89)
+     每文件留最佳段落，top-k 默认 12 / ≤50；无 embeddings 时退化为 ①+②（关键词 + 文件名）</div>
+    <div class="idx-grid">
+      <div class="idx-card">
+        <div class="t">Embedding 模型（本地 :18261 / 云端 OpenAI 兼容）</div>
+        <ul>
+          <li><code>bge-small-zh-v1.5</code> 中文 512 维 · ≈24.4 MB</li>
+          <li><code>bge-small-en-v1.5</code> 英文 384 维 · ≈34.7 MB</li>
+          <li><code>paraphrase-multilingual-MiniLM-L12-v2</code> 多语言 384 维 · ≈135.4 MB</li>
+          <li>pagent-embed.service：DynamicUser · 仅回环 · MemoryMax=640M / CPUQuota=170%</li>
+          <li>ONNX Runtime CPU · 截断 512 · BGE=CLS / MULTI=mean · L2 归一化 · 批 4（MULTI 批 1）· 单请求 ≤16 条</li>
+          <li>下载：ModelScope 优先 → HuggingFace；字节长度 + SHA-256 校验后原子安装</li>
+          <li>模型指纹 <code>sha256(base_url\0model)</code>：向量不混用；<code>embed.cfg.json</code> 0600</li>
+        </ul>
+      </div>
+      <div class="idx-card">
+        <div class="t">媒体识别（local_media.py，worker 子进程）</div>
+        <ul>
+          <li>暂存私有副本 ≤1 GiB · ffmpeg 白名单协议 · 45 分钟超时</li>
+          <li>音轨：25 秒分段 16kHz → <b>SenseVoice INT8</b>（auto/ITN）→ <code>[mm:ss 语音]</code></li>
+          <li>图片/视频帧：OCR <b>RapidOCR PP-OCRv6 Small / v4</b>（≥0.55）→ <code>[文字]</code>；<b>MobileNet V2</b> top-3（≥12%）→ <code>[画面推测]</code></li>
+          <li>视频均匀 ≤24 帧（间隔 ≥30s；&lt;30s 取中间帧）；音频 ≤6h / 视频 ≤1h</li>
+          <li>默认仅文件名；需本地向量模型 + 已装媒体模型；空转写保留文件名索引</li>
+        </ul>
+      </div>
+      <div class="idx-card">
+        <div class="t">抽取限制与任务控制</div>
+        <ul>
+          <li>纯文本：≤16 MiB 扫描 / 嵌入前 1 MiB；PDF：≤64 MiB 文字层；OOXML+EPUB：≤64 MiB 包 / ≤2 MiB 文本</li>
+          <li>分块 480 runes / 重叠 64；嵌入批 16；分页 2000；深度 ≤64；大目录阈值 10000（slow=1s/页）</li>
+          <li><code>POST /api/search/reindex</code>（1..128 路径）· <code>stop</code> · <code>decision</code> · <code>GET /api/search</code> · <code>status</code></li>
+          <li>手动触发不自动跑；同模型且 mtime 未变跳过；<code>refresh_media</code> 强制重跑媒体</li>
+          <li>实测 ~1000 块：首条正确 10/10、中位 41ms；停止再启跳过 111/120</li>
+        </ul>
+      </div>
     </div>
   </div>
 
@@ -260,12 +328,14 @@
   <div class="notes">
     <h2>要点</h2>
     <ul>
-      <li>宿主与 pi 之间只有两条通道：宿主→pi 的 <b>RPC stdio</b>，pi→宿主的 <b>loopback HTTP</b>（bridge 主动发起）。</li>
-      <li>对话数据流：浏览器 <code>POST /api/chat/prompt</code> → 宿主 → pi → LLM；pi 事件由宿主视为不透明 JSON，verbatim 经 SSE <code>/api/chat/events</code> 转发给浏览器。</li>
-      <li>确认往返：pi 扩展 UI 请求 → 宿主 SSE → 浏览器对话框 → <code>POST /api/chat/ui-response</code> → 宿主 <code>extension_ui_response</code> → pi。</li>
+      <li>宿主与 pi 之间只有两条通道：宿主→pi 的 <b>RPC stdio</b>，pi→宿主的 <b>loopback HTTP</b>（bridge 主动发起，带每子进程随机 <code>X-Pagent-Token</code>）。</li>
+      <li><b>鉴权边界</b>：除 <code>/api/health</code>、登录端点与 SPA 壳外，所有 <code>/api/*</code> 须通过 TOS 会话校验（<code>/v2/login/state</code> 缓存）或本地管理口令（<code>data/admin.json</code> PBKDF2）；变更请求须带 <code>X-Pagent-Client</code> 头并同源（CSRF）。</li>
+      <li>对话数据流：浏览器 <code>POST /api/chat/prompt</code> → 宿主 → pi → LLM；pi 事件进入宿主事件中枢（带序号环形缓冲），verbatim 经 SSE <code>/api/chat/events</code> 下发；重连带 <code>Last-Event-ID</code> 补发缺口。</li>
+      <li><b>生命周期</b>：打开页面（events/history/models）不拉起 pi；首个 prompt 拉起并自动 <code>switch_session</code> 续接上次对话；15 分钟无活动回收（<code>PAGENT_IDLE_REAP</code>）；<code>/api/chat/history</code> 无子进程时直读最新会话文件。</li>
+      <li>确认往返：pi 扩展 UI 请求 → 宿主 SSE → 浏览器对话框（2 分钟服务端超时即拒）→ <code>POST /api/chat/ui-response</code> → <code>extension_ui_response</code> → pi；未决确认在重连时重放，切会话/中止即取消。</li>
       <li><b>手动索引</b>：语义索引不随宿主自动运行，由文件页显式开始，可 stop，低置信目录经 decision 端点逐个询问；文档分块提取，媒体默认按文件名、开启本地识别后产出 OCR / 物体标签 / 带时间戳转写。</li>
-      <li><b>TOS 委托读取</b>：库内路径本地围栏拒绝且已入索引时，<code>/api/fs/read</code> 与下载回退走 TOS 文件管理 API，凭据优先级：请求 Cookie → 设置的 TOS 账号 → tos.session.json（0600）。</li>
-      <li>安全边界：工具调用先过策略门（deny 优先、fail-closed），文件访问再过 nasfs 路径围栏，TOS 查询走宿主白名单代理；本地模型服务仅绑定回环 :18261。</li>
+      <li><b>TOS 委托访问</b>：本地围栏拒绝（服务账号无 OS 权限）时回退 TOS 文件管理 API——<code>/api/fs/read</code> 与下载须已入索引（文件级），<code>/api/fs/list</code> 须在资料库根内（目录级）；凭据优先级：请求 Cookie → 设置的 TOS 账号 → tos.session.json（0600，12h TTL）。</li>
+      <li>安全边界：pi 内建工具全部关闭（<code>defaultTools: []</code>），工具调用先过策略门（deny 优先、fail-closed、非交互拒绝 confirm），文件访问再过 nasfs 路径围栏（符号链接安全、Move 源可写、Search 预算），TOS 查询走宿主白名单代理；口令/密钥密封存储（<code>.hostkey</code> AES-GCM、models.json <code>$ENV</code> + 0600）；本地模型服务仅绑定回环 :18261。</li>
     </ul>
     <footer>详情见 docs/architecture.md；进程模型、打包布局（deb）与构建流亦在该文档。</footer>
   </div>

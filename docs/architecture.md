@@ -5,42 +5,56 @@
 ```
                      ┌──────────────────── 浏览器 ────────────────────┐
                      │ Vue 3 + Vite SPA（构建产物 go:embed 进宿主）     │
-                     │ 聊天 / 技能 / 文件库 / 自动化 / 设置             │
+                     │ 聊天 / 技能 / 文件库 / 自动化 / 设置 / 登录层     │
                      └──────┬──────────────────────────┬──────────────┘
-              REST JSON     │                          │ SSE（pi 事件 verbatim 转发）
+                            │ REST JSON                │ SSE（事件带序号，
+                            │ + X-Pagent-Client 头      │ 重连带 Last-Event-ID）
                             ▼                          ▼
+┌──────────── 鉴权 / CSRF 中间件（internal/server/auth.go）───────────────┐
+│ 本地管理口令会话 Cookie（PBKDF2）· TOS 会话 Cookie 校验（/v2/login/state）│
+│ 变更请求须同源 + 自定义头 · bridge 每子进程随机 token（仅限桥接端点前缀） │
+└───────────────────────────────┬────────────────────────────────────────┘
+                                ▼
 ┌──────────────────────────── :18260 Go 宿主（cmd/pagent）───────────────────────────┐
 │ internal/server（HTTP API）                    internal/（领域模块）                 │
+│  ├─ /api/auth/*（login/logout/password）────► 管理口令与网页会话                     │
 │  ├─ /api/chat/*（prompt/abort/sessions） ────► agent：pi 子进程 RPC 监管            │
-│  │    /api/chat/events（SSE）                    （Manager/Session，JSONL 协议）     │
+│  │    /api/chat/events（SSE 事件中枢）           （Manager/Session，JSONL 协议）     │
+│  │    /api/chat/history（无子进程直读磁盘）      事件环形缓冲 + 空闲回收 + 续接       │
 │  ├─ /api/policy + /api/bridge/policy ────────► policy：预设 + allow/deny 裁决       │
 │  ├─ /api/fs/*（list/read/write/…）───────────► nasfs：路径围栏（workdir rw，        │
-│  │                                               配置根 ro/rw，library 根 ro）      │
+│  │                                              配置根 ro/rw，library 根 ro，        │
+│  │                                              符号链接安全；无 OS 权限时委托 TOS） │
 │  ├─ /api/skills ─────────────────────────────► skills：内置层 + 已安装层            │
 │  ├─ /api/search + /api/embed* ───────────────► search：SQLite 向量索引 + embedcfg   │
 │  ├─ /api/library* ───────────────────────────► library：library.json 选中根         │
 │  ├─ /api/automations* ───────────────────────► automation：每分钟 tick 调度器       │
 │  ├─ /api/tos/* ──────────────────────────────► tosbridge：RSA 登录 + 白名单代理     │
+│  │                                              + 文件管理委托（list/read）          │
 │  ├─ /api/models ─────────────────────────────► modelcfg：渲染 pi models.json        │
 │  └─ /api/ui-prefs · /api/health · /api/version                                    │
 └──────┬──────────────────────────────────────────────────────────┬──────────────────┘
        │ stdio JSONL（pi RPC，每个对话一个子进程；                  │ loopback HTTP
-       │ 自动化任务另起短命子进程，--no-session）                    │（bridge 主动回调）
+       │ 自动化任务另起短命子进程，--no-session）                    │（bridge 主动回调，
+       │ 空闲 15 分钟回收，下次 prompt 自动 switch_session 续接      │ 带 X-Pagent-Token）
        ▼                                                          │
 ┌──────────────── pi（UPSTREAM 引脚 v1.7.0，独立二进制内嵌 Bun）────┴───────────────┐
 │ Agent 内核：工具循环 / 会话 JSONL 树 / 压缩 / MCP（pi 直连 LLM 端点）               │
+│ 内建工具全部关闭（settings defaultTools: []），仅暴露 bridge 注册的围栏化工具       │
 │ └─ bridge/dist/index.js（pi 扩展，编译后 JS、零运行时依赖，jiti 加载）              │
-│      1. 策略门：tool_call → POST /api/bridge/policy（宿主不可达即 fail-closed）    │
+│      1. 策略门：tool_call → POST /api/bridge/policy；宿主不可达即 fail-closed；     │
+│         confirm 弹窗 2 分钟超时；非交互运行（PAGENT_INTERACTIVE=0）直接拒绝         │
 │      2. project_trust：PAGENT_TRUST_AUTO=yes 自动应答，不阻塞 RPC                 │
 │      3. 宿主工具：pagent_host_info · pagent_fs_* → /api/fs/*                      │
 │                   pagent_search → /api/search · pagent_tos_* → /api/tos/get       │
 └───────────────────────────────────────────────────────────────────────────────────┘
 
 外部依赖：
-  LLM 端点（OpenAI / Anthropic / Google 兼容）  ← pi 子进程直连（models.json）
+  LLM 端点（OpenAI / Anthropic / Google 兼容）  ← pi 子进程直连（models.json；
+                                                  apiKey 经 $PAGENT_MODEL_KEY_<i> 环境变量）
   Embeddings 端点（OpenAI 兼容，独立于聊天模型）← 宿主直连（embed.cfg.json）：
       云端服务，或本地模型栈（pagent-embed.service，仅回环 :18261）
-  TOS Web API（默认 http://127.0.0.1:8181）    ← 宿主代理（RSA 登录 + 文件管理委托读取）
+  TOS Web API（默认 http://127.0.0.1:8181）    ← 宿主代理（RSA 登录 + 文件管理委托）
 ```
 
 宿主与 pi 之间只有两条通道：宿主→pi 的 RPC stdio，pi→宿主的 loopback HTTP
@@ -50,52 +64,64 @@
 
 | 组件 | 形态 | 职责 |
 |---|---|---|
-| 宿主 `bin/pagent` | Go 1.26 静态二进制（CGO_ENABLED=0，web 经 go:embed） | HTTP API、策略引擎、路径围栏、技能/会话/自动化管理、pi 子进程监管、语义索引、TOS 代理 |
+| 宿主 `bin/pagent` | Go 1.26 静态二进制（CGO_ENABLED=0，web 经 go:embed） | HTTP API、鉴权与 CSRF、策略引擎、路径围栏、技能/会话/自动化管理、pi 子进程监管与空闲回收、事件中枢、语义索引、TOS 代理与委托 |
 | pi 运行时 `pi/` | 上游引脚的独立二进制 + 附属资源（verbatim + sha256） | Agent 内核：工具循环、会话（JSONL 树）、压缩、MCP；直连 LLM 端点 |
 | bridge `bridge/` | 编译后的零依赖 JS（pi 扩展，tsc 编译，jiti 加载） | 策略门、project_trust 应答、宿主工具（fs / 搜索 / TOS / host info）、回复语言注入 |
-| web `web/` | Vue 3 + Vite SPA | 聊天（SSE verbatim 渲染）、技能、文件库、自动化、设置 |
+| web `web/` | Vue 3 + Vite SPA | 聊天（SSE 带序号流式渲染）、技能、文件库、自动化、设置、401 登录层 |
 | 内置技能 `skills/builtin` | Agent Skills 目录（SKILL.md frontmatter） | 随包发布，只读层 |
 | 本地模型栈 `scripts/local_embed.py` / `local_media.py` | systemd sidecar（pagent-embed.service，仅回环 :18261）+ ffmpeg/ffprobe | ONNX embeddings（BGE）适配器；媒体识别 worker（ASR/视觉 → OCR、物体标签、带时间戳转写） |
 
-宿主侧 internal 模块：`agent`（RPC/会话文件）、`automation`、`config`、
-`embedcfg`、`library`（选中根 + tos.session.json）、`modelcfg`、`nasfs`、
-`policy`、`search`（indexer / job / media / store）、
-`server`（按域拆分的 API 文件）、`skills`、`tosbridge`（登录 + fm 文件管理）、
-`version`。
+宿主侧 internal 模块：`agent`（RPC / 会话文件 / bridge token 注册表）、
+`automation`、`config`、`embedcfg`、`library`（选中根 + tos.session.json）、
+`modelcfg`、`nasfs`、`policy`、`search`（indexer / job / media / store）、
+`server`（按域拆分的 API 文件 + auth.go 鉴权中间件）、`skills`、
+`tosbridge`（登录 + fm 文件管理）、`version`。
 
 ## 进程模型
 
 ```
-pagent serve（systemd，User=pagent，:18260）
-  ├─ HTTP：SPA + /api/*
+pagent serve（systemd，User=pagent，:18260，MemoryMax=1G）
+  ├─ HTTP：SPA + /api/*（鉴权中间件包裹；/api/health 与登录端点放行）
   ├─ 每个对话一个子进程：pi --mode rpc -e bridge/dist/index.js
   │     --session-dir <SessionsDir> --model <默认模型>
   │     Env: PI_CODING_AGENT_DIR / PAGENT_HOST_URL / PAGENT_TRUST_AUTO=yes
   │          PAGENT_ROOT_DIR / PI_OFFLINE=1 / PAGENT_LOCALE_INSTRUCTION
-  │     会话由 pi 持久化为 JSONL 树；宿主扫描首条用户消息提取标题供侧栏切换
+  │          PAGENT_BRIDGE_TOKEN（每次 spawn 随机）/
+  │          PAGENT_MODEL_KEY_<i>（provider API key）/
+  │          PAGENT_INTERACTIVE=0（仅自动化/run-now 的非交互子进程）
+  │     · 空闲回收：15 分钟无用户活动关闭（PAGENT_IDLE_REAP 分钟数，0 关闭）
+  │     · 下次 prompt 自动 switch_session 回到回收时的会话
+  │     · 打开页面（events/history/models）不拉起子进程
   ├─ automation scheduler（宿主内 goroutine，启动即跑 + 每分钟 tick）：
-  │     due 任务 → Spawn 短命 pi（--no-session，避免侧栏出现幽灵会话）
-  │     → PromptAndWait（5 分钟上限）→ 结果写回 automations.json
+  │     due 任务 → Spawn 短命 pi（--no-session，非交互）→ PromptAndWait
+  │     → 结果写回 automations.json
   └─ pagent-embed.service（可选 sidecar，仅回环 :18261）：
         local_embed.py（ONNX/BGE embeddings 适配器）
         + local_media.py（媒体识别 worker，ffmpeg + 本地 ASR/视觉模型）
 ```
 
 pi 事件被宿主视为不透明 JSON：请求/响应关联在 internal/agent 完成，其余
-事件 verbatim 转发到 SSE。RPC 超时 30s（bootstrap/get_state 往返）。
+事件进入宿主的事件中枢（带序号的环形缓冲，1000 条 / 1 MiB），再 verbatim
+经 SSE 下发。RPC 超时 30s（bootstrap/get_state 往返）。
 
 ## 对话数据流
 
 ```
 浏览器 ──POST /api/chat/prompt──► 宿主 ──stdin JSONL prompt──► pi ──► LLM 端点
-浏览器 ◄──SSE /api/chat/events──── 宿主 ◄──stdout JSONL 事件── pi（verbatim 转发）
-需要确认时：pi 扩展 UI 请求 ──► 宿主 SSE ──► 浏览器对话框
+浏览器 ◄──SSE /api/chat/events──── 宿主 ◄──stdout JSONL 事件── pi
+        （id: <序号>，重连带 Last-Event-ID，宿主从环形缓冲补发缺口）
+需要确认时：pi 扩展 UI 请求 ──► 宿主 SSE ──► 浏览器对话框（2 分钟超时）
             浏览器 ──POST /api/chat/ui-response──► 宿主 ──extension_ui_response──► pi
+刷新页面：GET /api/chat/history ──► 有子进程问 pi；无子进程直读最新会话文件
+            （并把该文件记为续接目标，首个 prompt 拉起后自动 switch_session）
 ```
 
-策略门是独立的旁路：每次工具调用，bridge 先回调宿主裁决（见下），裁决
-通过后 pi 才执行工具；工具对宿主能力的访问（fs/搜索/TOS）再走 loopback
-HTTP 回宿主对应 API，由围栏与白名单兜底。
+事件中枢使 SSE 连接与会话解耦：无子进程时流处于等待模式（首个 prompt 拉起
+后自动接入）；空闲回收/重启后流保持不断；未决确认对话框在任意新连接上重放。
+
+策略门是独立的旁路：每次工具调用，bridge 先回调宿主裁决（带 X-Pagent-Token，
+见下），裁决通过后 pi 才执行工具；工具对宿主能力的访问（fs/搜索/TOS）再走
+loopback HTTP 回宿主对应 API，由围栏与白名单兜底。
 
 ## 策略引擎
 
@@ -103,8 +129,9 @@ HTTP 回宿主对应 API，由围栏与白名单兜底。
 宿主按预设 + allow/deny 覆盖裁决：
 
 - `allow`：放行
-- `confirm`：pi 内对话框确认（有 UI 时，经 SSE + ui-response 往返）；
-  无 UI 一律拒绝（fail-closed）
+- `confirm`：pi 内对话框确认（有 UI 时，经 SSE + ui-response 往返，服务端
+  2 分钟超时即拒）；无 UI 一律拒绝（fail-closed）；非交互运行（自动化、
+  run-now，PAGENT_INTERACTIVE=0）一律拒绝并显式报错
 - `deny`：拒绝并附原因
 
 预设：`read-only`（仅放行明确的只读工具，禁用 shell）/ `balanced`（默认，
@@ -119,49 +146,168 @@ deny 清单在所有模式下优先；宿主不可达时阻止工具执行。运
 ### 鉴权与凭据
 
 - 所有 /api/*（health、SPA 壳与登录端点除外）必须通过鉴权：TOS 会话
-  Cookie 透传（经 /v2/login/state 校验，短缓存）或本地管理口令
-  （data/admin.json，PBKDF2，POST /api/auth/login 发会话 Cookie）。
+  Cookie 透传（经 /v2/login/state 校验，正 60s 负 15s 缓存）或本地管理
+  口令（data/admin.json，PBKDF2-SHA256，POST /api/auth/login 发会话
+  Cookie，登录限速）。
 - CSRF：变更请求须带 X-Pagent-Client 头并同源（Origin / Sec-Fetch-Site）。
 - bridge 回调须带每子进程随机 token（X-Pagent-Token，经环境变量注入，
   随会话销毁），且只覆盖 bridge 实际调用的端点前缀。
 - pi 子进程禁用全部内建工具（settings defaultTools: []），只保留围栏内
-  的 pagent_* 工具；技能目录只读入围栏供 pagent_fs_read 读取 SKILL.md。
+  的 pagent_* 工具；技能两层目录（内置 + 已安装）写进 settings.json 并
+  只读入围栏，供 pagent_fs_read 读取 SKILL.md。
 - models.json 以 0600 存储，apiKey 用 $PAGENT_MODEL_KEY_<i> 环境变量
-  引用，密钥不落盘；TOS 口令以 data/.hostkey 派生的 AES-GCM 密封存储；
-  tos.session.json 委托会话 12 小时过期。
-- 确认对话框：2 分钟服务端超时即拒；未决请求重连重放、切会话/中止即取消；
-  非交互执行（自动化）一律拒绝确认（PAGENT_INTERACTIVE=0）。
+  引用（无 key 端点保留空字面值），密钥不落盘；TOS 口令以 data/.hostkey
+  派生的 AES-256-GCM 密封存储（旧明文读取兼容、下次保存升级）；委托
+  会话 tos.session.json 0600 + 12 小时 TTL，捕获/转发时剥离 pagent 自身
+  Cookie。
 
 ## 文件访问围栏（nasfs）
 
 - 托管 workdir：读写
 - config.json 的 FS roots：ro / rw
-- library 页选中的共享根：只读（spawn 时并入围栏）
-- 其余路径一律拒绝；bridge 的 pagent_fs_* 工具只是 /api/fs/* 的薄封装，
-  围栏与策略引擎在宿主侧强制执行
+- library 页选中的共享根：只读（并入围栏）
+- 技能两层目录：只读（agent 通过 pagent_fs_read 读 SKILL.md）
+- 其余路径一律拒绝；路径经符号链接解析后仍须在根内；Move 要求源与
+  目标均可写；Search 带 ctx、文件数（4000）与字节（64 MiB）预算
+- `pagent_fs_read` 支持 offset/limit 分页（每次 ≤1 MiB）
+- bridge 的 pagent_fs_* 工具只是 /api/fs/* 的薄封装，围栏与策略引擎在
+  宿主侧强制执行
 
-## 语义索引（AI library）
+## 模型与索引技术（AI library / 语义检索）
 
-用户在文件页选中共享根（library.json）并**手动开始**索引：索引不随宿主
-启动自动运行，任务由显式触发，可中途 stop，低置信目录经 decision 端点
-逐个询问是否纳入。文件按扩展名分类（document / audio / video / image /
-other）：document 为纯文本 + 文本型 PDF，分块提取；媒体默认只按文件名
-匹配——开启本地媒体识别后，媒体文件（≤1 GiB，45 分钟上限）经 ffmpeg
-抽取交给本地 ASR/视觉模型，产出 OCR 文本、物体标签与带时间戳的转写并
-入索引（`/api/library/media` 可取原始转写全文）。
+### 全链路
 
-Embeddings 端点独立于聊天模型（聊天模型通常没有 embeddings API）：
-可为云端 OpenAI 兼容服务，也可用本地模型栈——pagent-embed.service 在
-:18261 提供回环 ONNX/BGE 适配器，`/api/embed/local` 负责模型目录查询
-与下载（经 `scripts/embed_catalog.py`）。向量存 SQLite（search.db，
-modernc 纯 Go 驱动，CGO=0 兼容，WAL + busy_timeout），查询为暴力余弦
-——NAS 个人量级数万块，单查询亚秒。
+```
+                     ┌──────────── 文件来源 ─────────────┐
+                     │ 本地磁盘（os.ReadDir）· TOS 共享根  │
+                     │ （委托会话 → fileManage 分页）       │
+                     └────────────────┬──────────────────┘
+                                      ▼ 手动选择目录（≤128 个，资料库根内）
+┌──────────────────────────── 索引器（internal/search）────────────────────────────┐
+│ 1. 发现：目录分页 2000/页 · 跳过 .git/node_modules/@eaDir 等 · 不跟符号链接      │
+│    · ≥10000 项目的目录暂停等待 decision：skip / slow(1s/页) / continue           │
+│ 2. 分类：按扩展名 → document / audio / video / image（未列出扩展名不索引）       │
+│ 3. 增量：mtime + 模型指纹比对，未变且同模型则跳过（Skipped）                       │
+│ 4. 抽取：document → 纯文本/PDF 文字层/OOXML+EPUB 文本                            │
+│           media → 可选本地识别（ASR + OCR + 物体标签，见下）                      │
+│ 5. 分块：按 rune 滑窗 480 字符 / 重叠 64，批 16 调 embeddings 端点               │
+│ 6. 入库：SQLite（WAL · modernc 纯 Go），每文件一个事务原子替换                    │
+└───────────────────────────────┬────────────────────────────────────────────────┘
+                                ▼
+┌───────────────────────── 存储（data/search.db）─────────────────────────┐
+│ chunks(path, mtime, pos, text, vec float32 LE blob)                     │
+│ files(path, name, kind, size, mtime)      ← 资料库清单 / 分页浏览        │
+│ file_models(path, model)                  ← 模型指纹，换模型不混用       │
+│ media_text(path, mtime, text)             ← 媒体识别原始转写             │
+└───────────────────────────────┬─────────────────────────────────────────┘
+                                ▼ 查询
+┌──────────────────────── 混合检索（hybridIn）──────────────────────────┐
+│ ① 正文精确子串（CJK 去标点归一化，≥4 汉字）   score = 0.95 + 0.05·cos   │
+│ ② 文件名子串                                  score = 0.90            │
+│ ③ 语义（暴力余弦，全量 chunks 扫描）           score = cos（有 query 时 ×0.89）│
+│ → 每文件只留最佳段落，取 top-k（默认 12，≤50）                           │
+│ → 无 embeddings 配置/失败时退化为 ①+②（关键词 + 文件名）                 │
+└──────────────────────────────────────────────────────────────────────────┘
+```
+
+### Embedding 模型
+
+| 模型 | 语言/维度 | 文件（同目录） | 体积 | 下载 |
+|---|---|---|---|---|
+| `bge-small-zh-v1.5` | 中文（512 维） | `model_quantized.onnx` + `tokenizer.json` | ≈24.4 MB | ModelScope 优先 → HuggingFace 兜底 |
+| `bge-small-en-v1.5` | 英文（384 维） | 同上 | ≈34.7 MB | 同上 |
+| `paraphrase-multilingual-MiniLM-L12-v2` | 多语言（384 维） | 同上 | ≈135.4 MB | 同上 |
+
+- 本地推理：`pagent-embed.service`（systemd，DynamicUser，StateDirectory，
+  仅 `127.0.0.1:18261`，MemoryMax=640M / CPUQuota=170% / Nice=10）。
+  `scripts/local_embed.py` 是回环 OpenAI-compatible `/v1/embeddings` 与
+  `/catalog` 适配器：ONNX Runtime CPU（intra_op 2 线程；MULTI 批量 1，其余
+  批量 4）；tokenizer 截断 512；BGE 取 CLS、MULTI 取 mean pooling；输出
+  L2 归一化。单请求 ≤16 条 / ≤256 KiB。
+- 模型目录 `data/embed.cfg.json`（0600；base_url + model，可空 key）；
+  模型指纹 = `sha256(base_url\0model)`，向量按指纹绑定，不同模型/端点
+  的向量不混算（旧向量仍可做关键词检索）。
+- 下载与安装：`/api/embed/local` → `scripts/embed_catalog.py`，ModelScope
+  优先、HuggingFace 兜底；按 pinned 字节长度 + SHA-256 流式校验，临时目录
+  原子改名；磁盘余量 < 模型大小 + 64 MiB 拒绝。已安装目录
+  `/var/lib/pagent-embed/<model>/`（BGE-zh 兼容按当前目录查找）。
+
+### 媒体识别流水线（local_media.py，每文件一个 worker 子进程）
+
+```
+媒体文件（已入资料库） ─► 暂存私有临时副本（≤1 GiB，大小校验）
+   ├─ image ─► 单帧：OCR（置信 ≥0.55）+ MobileNetV2 标签
+   ├─ video ─► ffmpeg 均匀抽帧（≤24 帧，间隔 ≥30s；<30s 取中间帧；缩放 ≤1280px）
+   │            ├─ OCR 去重 ────► [mm:ss 文字] …（单段 ≤6000 字）
+   │            └─ 标签 top-3（概率 ≥12%）► [mm:ss 画面推测] …
+   └─ 音轨 ──► ffmpeg 16kHz 单声道，25 秒分段（静音阈值 0.005 跳过）
+                └─ SenseVoice（sherpa-onnx，int8，auto 语言，ITN）
+                     ──► [mm:ss 语音] …
+最终文本（换行拼接）→ chunkText → 嵌入 → chunks + media_text
+```
+
+- 模型清单（`/api/search/status` 的 `media_models`，按文件存在且非空判定
+  installed）：`SenseVoice INT8`（`model.int8.onnx` + `tokens.txt`，语音）、
+  `PP-OCRv6 Small`（`ocr/det.onnx`、`ocr/rec.onnx`、`ocr/keys.txt`，图片/帧
+  文字）、`PP-OCRv4`（rapidocr_onnxruntime 内置备用）、`MobileNet V2`
+  （`mobilenet.onnx` + `labels.txt`，物体标签）。
+- 约束：单文件 ≤1 GiB，45 分钟超时；音频 ≤6 小时，视频 ≤1 小时；ffmpeg
+  仅白名单协议（`file`）与格式；`PAGENT_MEDIA_LOW_CPU=1` 单线程 + nice 10。
+- 媒体默认只按文件名索引；开启本地媒体识别（需先安装列表中的模型且
+  embeddings 指向本地 `:18261`）才会产出上述带时间戳文本。空转写仍保留
+  文件名索引。原始转写存 `media_text`，经 `/api/library/media` 取回全文；
+  标签与转写为模型估计（bridge 系统提示要求模型如实声明）。
+- 模型文件 `/opt/pagent-media/`（目录含检测逻辑 `media.go` 的
+  `mediaAvailable` 与 `modelInventory`）；`/opt/pagent-embed/runtime` 为
+  Python 3.10 + onnxruntime/numpy/tokenizers 运行时。
+
+### 抽取限制与参数（编译期常量，TODO(settings) 计划进设置页）
+
+| 项 | 值 |
+|---|---|
+| 纯文本文档 | 文件 ≤16 MiB 才扫描，嵌入前 1 MiB |
+| PDF | ≤64 MiB，取文字层（扫描版 PDF 无文字层 → 仅清单；可走媒体 OCR 路径） |
+| OOXML（docx/pptx/xlsx）+ EPUB | 容器 ≤64 MiB，抽取文本 ≤2 MiB（zip part 白名单 + `xmlText` 去标签） |
+| 分块 | 480 runes / 重叠 64，按 rune 边界切 |
+| 嵌入批 | 16 条/批 |
+| 目录分页 | 2000 项/页；TOS 翻页间隔 100ms，slow 模式 1s；大目录阈值 10000 项；递归深度 ≤64 |
+| 清单 | `files` 表按 kind / 名称子串 / 根过滤，mtime 降序分页（Web 100/页）；`indexedFile` 判定 chunk 存在且 mtime 一致 |
+
+### 任务控制与 API
+
+| 端点 | 作用 |
+|---|---|
+| `POST /api/search/reindex` | 开始索引：`{paths[1..128], media, low_cpu, refresh_media}`；路径须在资料库根内，不能同时选父/子目录；一次只跑一个任务 |
+| `POST /api/search/stop` | 停止（取消 ctx，保留已写入；只清空本次选中路径内消失的文件） |
+| `POST /api/search/decision` | 大目录（≥10000 项）询问应答：`skip` / `slow` / `continue` |
+| `GET /api/search?q=&limit=&root=&kind=` | 混合检索（limit 默认 12，≤50） |
+| `GET /api/search/status` | files/chunks/running/last_error/roots/kinds/progress/media_ready/model_configured/media_models |
+| `GET /api/library` · `/api/library/folders` · `/api/library/media` | 浏览清单（分页/计数）、目录选择器（只列子目录）、媒体转写全文 |
+| `GET/PUT /api/embed` · `GET/POST /api/embed/local` | embeddings 配置；本地模型目录/下载 |
+| bridge `pagent_search` | → `/api/search?q=&limit=`，返回 JSON 行 `{id,path,passage,match,excerpt}`（最多 50） |
+
+- 索引不随宿主启动自动运行（`main.go` 不再 `ix.Start`）；参数变更/换模型
+  只保存配置并停止当前任务，不自动重扫。
+- 增量语义：同路径再次触发时，mtime 未变且 `file_models` 为当前模型指纹
+  的文件计 Skipped；`refresh_media` 强制重跑非 document 媒体。
+- 状态机：`discovering → indexing → complete/stopped/failed`，大目录暂停
+  `waiting`，停止中 `stopping`。
+
+### 实测与已知取舍（docs/rag-31.md / 设备记录）
+
+- 31 上约 1000 块：隔离题库首条正确 4/4；真实文档唯一短语 10/10、中位
+  41ms。TestAI 120 个文件：首次全量 → 停止再启跳过 111、零失败；媒体
+  抽样命中（中文语义、OCR、语音、画面标签）；标签/扫描件乱码属模型误差。
+- 取舍：暴力余弦全表扫描（无向量扩展、CGO=0）；无自动定时/文件监听索引；
+  未对扫描版 PDF 做版面级 OCR（走图片/帧 OCR 或仅清单）；换 embedding
+  模型后需手动重扫旧文件；片段按字符分块，段落号不代表 PDF 页码。
 
 ## 自动化
 
 任务持久化为 automations.json（name/interval_m/prompt/enabled）。调度器
 随宿主启动、每分钟 tick；执行时以当前默认模型另起短命 pi 子进程，
-`--no-session` 且不落会话文件，最终助手回复作为运行结果存回任务。
+`--no-session` 且不落会话文件，非交互（confirm 一律拒绝），最终助手回复
+作为运行结果存回任务。
 
 ## TOS 集成
 
@@ -171,13 +317,23 @@ X-Rsa-Token → RSA 加密密码 → 登录 → 携带轮换 CSRF token 请求�
 pagent_tos_apps / pagent_tos_storage / pagent_tos_desktop 都经由它），
 换 TOS 地址需重新输入密码。
 
-**文件管理委托读取（fm.go）**：共享卷由 TOS 平台管理时，服务账号可能
-没有文件系统权限。`/api/fs/read` 与下载在本地围栏拒绝（权限/不存在）
-且路径已入索引时，回退走 TOS 文件管理 API（FMPage 分页列目录 /
-FMReadContext 读取），凭据按优先级取：请求转发的浏览器 Cookie → 设置
-的 TOS 账号 → tos.session.json（打开文件页时捕获的浏览器会话，0600，
-是凭据）。后台索引扫描同样以用户身份进行，避免给服务账号开文件系统
-授权。
+**文件管理委托访问（fm.go）**：共享卷由 TOS 平台管理时，服务账号可能
+没有文件系统权限。委托回退在本地围栏拒绝（权限/不存在）时触发：
+- `/api/fs/read`、`/api/fs/download`：路径须已入索引（文件级门槛）
+- `/api/fs/list`：路径须在资料库根内（目录级门槛）
+均走 TOS 文件管理 API（FMPage 分页 / FMReadContext 读取），凭据按优先级
+取：请求转发的浏览器 Cookie → 设置的 TOS 账号 → tos.session.json（打开
+文件页时捕获的浏览器会话，0600，12 小时过期）。后台索引扫描同样以用户
+身份进行，避免给服务账号开文件系统授权。
+
+## 会话管理
+
+- 会话由 pi 持久化为 JSONL 树；宿主扫描首条用户消息提取标题（按 rune
+  截断），列表按 (size, mtime) 缓存，侧栏不重扫未变文件。
+- 当前会话切走/改名走 pi RPC（switch_session / set_session_name）；非
+  当前会话改名直接向其 JSONL 追加链到当前叶子的 `session_info` 条目，
+  不切换活跃子进程。
+- 会话路径参数（切换/删除/改名）统一限制在 sessions 目录内的 .jsonl。
 
 ## 打包布局（deb）
 
@@ -190,12 +346,13 @@ FMReadContext 读取），凭据按优先级取：请求转发的浏览器 Cooki
 /etc/pagent/config.json             首装种子（postinst，640）
 /usr/local/pagent/data              状态目录（sessions、已装技能、pi-home、
                                     library.json / search.db / automations.json /
-                                    ui.json / tos.session.json / embed.cfg.json …）
+                                    ui.json / tos.session.json / embed.cfg.json /
+                                    admin.json / .hostkey …）
 ```
 
 systemd 单元遵循 TOS 约束：专用用户、NoNewPrivileges、ProtectSystem=strict、
 ReadWritePaths 仅状态目录；省略 Restart=/Requires=；MemoryDenyWriteExecute
-必须保持 false（Bun 运行时需要 JIT）。
+必须保持 false（Bun 运行时需要 JIT）；MemoryMax=1G（低配 ARM 兜底）。
 
 构建流（scripts/build.sh）：读 UPSTREAM 引脚 → 校验版本一致（config.ini
 vs DEBIAN/control）→ 构建 web + bridge → 下载并校验 pi 双架构 → 交叉编译
