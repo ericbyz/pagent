@@ -184,10 +184,9 @@ func WritePiModels(dir string, c Config) (bool, error) {
 	return true, nil
 }
 
-// sameEndpoint reports whether two providers point at the same configured
-// endpoint (used to preserve stored API keys when the form omits them).
-// SameEndpoint reports whether two providers point at the same configured
-// endpoint (used to preserve stored API keys when the form omits them).
+// SameEndpoint allows correcting a model ID without losing the stored key.
+// Never carry a key across a change of URL or API protocol.
 func (p Provider) SameEndpoint(other Provider) bool {
-	return p.BaseURL == other.BaseURL && p.Model == other.Model
+	return p.BaseURL == other.BaseURL && p.API == other.API &&
+		(p.Model == other.Model || p.Name == other.Name)
 }

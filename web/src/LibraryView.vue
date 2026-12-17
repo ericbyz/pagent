@@ -3,6 +3,8 @@ import { computed, onMounted, ref } from "vue";
 
 import { request } from "./api";
 import { t } from "./i18n";
+import CopyText from "./CopyText.vue";
+import LibraryIndex from "./LibraryIndex.vue";
 import UiIcon from "./UiIcon.vue";
 
 interface Share {
@@ -22,6 +24,8 @@ interface FileRow {
 }
 
 interface Hit {
+  part?: number;
+  match?: string;
   path: string;
   score: number;
   text: string;
@@ -42,6 +46,31 @@ const total = ref(0);
 const page = ref(1);
 const pageSize = 100;
 const roots = ref<string[]>([]);
+const activeRoot = ref<string | null>(null);
+let listId = 0;
+let searchId = 0;
+function resetResults() {
+  window.clearTimeout(filterTimer);
+  ++searchId;
+  ++previewRequest;
+  hits.value = null;
+  preview.value = null;
+  searching.value = false;
+  searchError.value = "";
+  searchQ.value = "";
+  nameFilter.value = "";
+  files.value = [];
+  page.value = 1;
+}
+function enterRoot(root: string | null) {
+  resetResults();
+  activeRoot.value = root;
+  showPicker.value = false;
+  kind.value = "";
+  counts.value = {};
+  total.value = 0;
+  void loadFiles();
+}
 const listError = ref("");
 const listLoading = ref(false);
 const kind = ref<Kind>("");
@@ -56,7 +85,7 @@ const hits = ref<Hit[] | null>(null);
 const searchError = ref("");
 
 const status = ref<{ chunks: number; running: boolean; model_configured: boolean } | null>(null);
-const reindexing = ref(false);
+
 const preview = ref<FileRow | null>(null);
 const previewText = ref("");
 const previewLoading = ref(false);
@@ -99,7 +128,7 @@ function downloadUrl(path: string) {
 async function loadRoots() {
   tosReady.value = null;
   try {
-    const resp = await fetch("/api/library/roots");
+    const resp = await request("/api/library/roots");
     const data = await resp.json();
     shares.value = data.shares ?? [];
     tosReady.value = Boolean(data.configured);
@@ -120,9 +149,8 @@ async function saveRoots() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ paths: [...selected.value] }),
     });
-    showPicker.value = false;
+    enterRoot(null);
     void loadStatus();
-    void loadFiles();
   } catch (e) {
     rootsError.value = (e as Error).message;
   } finally {
@@ -133,16 +161,23 @@ async function saveRoots() {
 const showPicker = ref(false);
 
 async function loadFiles() {
+  const id = ++listId;
   listLoading.value = true;
   listError.value = "";
   try {
+    if (activeRoot.value === null) {
+      const data = await (await request("/api/search/status")).json();
+      if (id === listId) roots.value = data.roots ?? [];
+      return;
+    }
     const offset = (page.value - 1) * pageSize;
     const qs = new URLSearchParams({
-      kind: kind.value, limit: String(pageSize), offset: String(offset),
+      root: activeRoot.value || "", kind: kind.value, limit: String(pageSize), offset: String(offset),
     });
     if (nameFilter.value.trim()) qs.set("q", nameFilter.value.trim());
     const resp = await request(`/api/library?${qs}`);
     const data = await resp.json();
+    if (id !== listId) return;
     files.value = data.files ?? [];
     counts.value = data.counts ?? {};
     total.value = data.total ?? files.value.length;
@@ -153,9 +188,9 @@ async function loadFiles() {
       void loadFiles();
     }
   } catch (e) {
-    listError.value = (e as Error).message;
+    if (id === listId) listError.value = (e as Error).message;
   } finally {
-    listLoading.value = false;
+    if (id === listId) listLoading.value = false;
   }
 }
 
@@ -183,54 +218,57 @@ async function loadStatus() {
 async function runSearch() {
   const query = searchQ.value.trim();
   if (!query || searching.value) return;
+  const id = ++searchId;
   searching.value = true;
   searchError.value = "";
   preview.value = null;
   hits.value = null;
   try {
-    const resp = await request("/api/search?q=" + encodeURIComponent(query) + "&limit=20");
-    hits.value = (await resp.json()) ?? [];
+    const qs = new URLSearchParams({q:query, limit:"20", root:activeRoot.value || "", kind:kind.value});
+    const resp = await request("/api/search?" + qs);
+    const data = await resp.json();
+    if (id === searchId) hits.value = data ?? [];
   } catch (e) {
-    searchError.value = (e as Error).message;
+    if (id === searchId) searchError.value = (e as Error).message;
   } finally {
-    searching.value = false;
+    if (id === searchId) searching.value = false;
   }
 }
 
-async function reindex() {
-  if (reindexing.value) return;
-  reindexing.value = true;
-  try {
-    await request("/api/search/reindex", { method: "POST" });
-  } catch (e) {
-    listError.value = (e as Error).message;
-  } finally {
-    reindexing.value = false;
-    void loadStatus();
-  }
+const excerpt = ref("");
+let previewRequest = 0;
+function isMedia(path: string) {
+  return /\.(mp3|wav|flac|m4a|aac|ogg|opus|wma|mp4|mkv|avi|mov|webm|wmv|flv|m4v|jpg|jpeg|png|gif|webp|bmp|heic|heif|tiff|tif)$/i.test(path);
 }
-
-async function openPreview(row: FileRow) {
+async function openPreview(row: FileRow, fallback = "") {
+  const id = ++previewRequest;
+  excerpt.value = fallback;
   preview.value = row;
   previewText.value = "";
   previewError.value = "";
   const isText = row.kind === "document" && !row.name.toLowerCase().endsWith(".pdf");
-  if (!isText) {
+  const media = isMedia(row.path);
+  if (!isText && !media) {
     previewError.value = t("libPreviewFail");
     return;
   }
   previewLoading.value = true;
   try {
-    const resp = await request("/api/fs/read?path=" + encodeURIComponent(row.path));
-    previewText.value = (await resp.json()).content ?? "";
+    const route = media ? "/api/library/media" : "/api/fs/read";
+    const resp = await request(route + "?path=" + encodeURIComponent(row.path));
+    const data = await resp.json();
+    if (id !== previewRequest) return;
+    previewText.value = data.content ?? "";
+    if (media && !previewText.value) previewError.value = t("mediaEmpty");
   } catch (e) {
-    previewError.value = (e as Error).message;
+    if (id === previewRequest) previewError.value = (e as Error).message;
   } finally {
-    previewLoading.value = false;
+    if (id === previewRequest) previewLoading.value = false;
   }
 }
 
 function onKindChange(next: Kind) {
+  resetResults();
   kind.value = next;
   page.value = 1;
   void loadFiles();
@@ -246,61 +284,14 @@ onMounted(() => {
 <template>
   <div class="page-scroll">
     <div class="page-content library-page">
-      <!-- search + status -->
-      <section class="surface search-panel" :aria-label="t('semanticSearch')">
-        <form class="lib-search" @submit.prevent="runSearch">
-          <div class="search-field">
-            <UiIcon name="search" />
-            <input v-model="searchQ" class="field" :aria-label="t('semanticSearch')" :placeholder="t('searchPlaceholder')" />
+      <section class="surface file-list">
+        <div class="list-toolbar">
+          <h2 class="section-title" v-if="activeRoot === null">{{ t("libFolders") }} <span class="status-tag">{{ roots.length }}</span></h2>
+          <div v-else class="crumb">
+            <button class="ghost" @click="enterRoot(null)">← {{ t("libFolders") }}</button>
+            <strong>{{ activeRoot || t("allShares") }}</strong>
           </div>
-          <button class="primary" :disabled="searching || !searchQ.trim()">{{ searching ? t("searching") : t("searchBtn") }}</button>
-        </form>
-        <div class="lib-status">
-          <span class="status-chip" :data-ok="status?.model_configured ? 'true' : 'false'" :title="status?.model_configured ? '' : t('libModelHint')">
-            <UiIcon name="model" />{{ status?.model_configured ? t("libModelIndexed") : t("libModelMissing") }}
-          </span>
-          <span v-if="status" class="status-chip"><UiIcon name="layers" />{{ status.chunks }} {{ t("libChunks") }}</span>
-          <span class="status-chip" :title="roots.join('\n')"><UiIcon name="files" />{{ roots.length }} {{ t("libFolders") }}</span>
-          <button class="ghost" :disabled="reindexing || status?.running" @click="reindex">
-            <UiIcon name="refresh" />{{ status?.running || reindexing ? t("libScanning") : t("libScanNow") }}
-          </button>
-        </div>
-        <p v-if="status && !status.model_configured" class="hint">{{ t("libModelHint") }}</p>
-      </section>
-
-      <p v-if="searchError" class="notice" data-error="true" role="alert">{{ searchError }}</p>
-
-      <!-- search results -->
-      <section v-if="hits" class="surface file-list" aria-labelledby="results-label">
-        <div class="list-toolbar">
-          <h2 class="section-title">{{ t("searchResults") }} <span class="status-tag">{{ hits.length }}</span></h2>
-          <button class="ghost" @click="hits = null">{{ t("clear") }}</button>
-        </div>
-        <p v-if="!hits.length" class="empty-state"><UiIcon name="search" />{{ t("noMatch") }}</p>
-        <button v-for="(hit, index) in hits" :key="index" class="hit" :title="hit.path" @click="openPreview({ path: hit.path, name: hit.path.split(/[\\/]/).pop() || hit.path, kind: 'document', size: 0, mtime: hit.mtime })">
-          <UiIcon name="file" />
-          <span class="hit-main"><strong>{{ hit.path.split(/[\\/]/).pop() }}</strong><span>{{ hit.text }}</span></span>
-          <span class="status-tag" :title="t('relevance')">{{ (hit.score * 100).toFixed(0) }}%</span>
-        </button>
-      </section>
-
-      <!-- preview -->
-      <section v-else-if="preview" class="surface preview" :aria-label="preview.name">
-        <div class="list-toolbar">
-          <button class="ghost" @click="preview = null">← {{ t("clear") }}</button>
-          <h2 class="preview-name" :title="preview.path">{{ preview.name }}</h2>
-          <a class="ghost" :href="downloadUrl(preview.path)" :aria-label="t('libDownload')" :title="t('libDownload')"><UiIcon name="download" /></a>
-        </div>
-        <p v-if="previewError" class="notice" data-error="true" role="alert">{{ previewError }}</p>
-        <p v-else-if="previewLoading" class="empty-state" role="status">…</p>
-        <textarea v-else class="field preview-text" :value="previewText" readonly :aria-label="preview.name" spellcheck="false"></textarea>
-      </section>
-
-      <!-- library browser -->
-      <section v-else class="surface file-list" :aria-label="t('libTitle')" :aria-busy="listLoading">
-        <div class="list-toolbar">
-          <h2 class="section-title">{{ t("libTitle") }}</h2>
-          <button class="ghost outline" @click="showPicker = !showPicker; tosReady === false && loadRoots()">
+          <button class="ghost outline" @click="showPicker = !showPicker; showPicker && loadRoots()">
             <UiIcon name="files" />{{ t("libPickFolders") }}
           </button>
         </div>
@@ -326,14 +317,88 @@ onMounted(() => {
           </div>
         </div>
 
+
+        <template v-if="activeRoot === null && !showPicker">
+          <div v-if="roots.length" class="root-grid">
+            <button v-for="root in roots" :key="root" class="root-card" @click="enterRoot(root)">
+              <UiIcon name="files" />
+              <span><strong>{{ root.split('/').pop() }}</strong><small>{{ root }}</small></span>
+            </button>
+          </div>
+          <button v-if="roots.length" class="ghost all-shares" @click="enterRoot('')">{{ t("allShares") }} →</button>
+          <p v-else class="empty-state">{{ listLoading ? '…' : listError || t("libNone") }}</p>
+        </template>
+        <template v-if="activeRoot !== null">
         <!-- kind filter -->
         <div class="kind-bar" role="tablist" :aria-label="t('libTitle')">
           <button v-for="k in KINDS" :key="k.id" class="kind-chip" role="tab"
             :aria-selected="kind === k.id" @click="onKindChange(k.id)">
-            {{ t(k.label) }}<span v-if="k.id && counts[k.id]" class="count">{{ counts[k.id] }}</span>
+            {{ t(k.label) }}<span v-if="k.id" class="count">{{ counts[k.id] || 0 }}</span>
           </button>
         </div>
 
+        </template>
+      </section>
+      <LibraryIndex :overview="activeRoot === null" :key="activeRoot ?? 'home'" :roots="activeRoot ? [activeRoot] : roots" @refresh="loadStatus(); loadFiles()" @shares="hits = null; preview = null; showPicker = true; loadRoots()" />
+      <template v-if="activeRoot !== null">
+      <section class="surface search-panel" :aria-label="t('semanticSearch')">
+        <form class="lib-search" @submit.prevent="runSearch">
+          <div class="search-field">
+            <UiIcon name="search" />
+            <input v-model="searchQ" class="field" :aria-label="t('semanticSearch')" :placeholder="t('searchPlaceholder')" />
+          </div>
+          <button class="primary" :disabled="searching || !searchQ.trim()">{{ searching ? t("searching") : t("searchBtn") }}</button>
+        </form>
+        <div class="lib-status">
+          <span class="status-chip" :data-ok="status?.model_configured ? 'true' : 'false'" :title="status?.model_configured ? '' : t('libModelHint')">
+            <UiIcon name="model" />{{ status?.model_configured ? t("libModelIndexed") : t("libModelMissing") }}
+          </span>
+          <span v-if="status && !activeRoot" class="status-chip"><UiIcon name="layers" />{{ status.chunks }} {{ t("libChunks") }}</span>
+          <span v-if="!activeRoot" class="status-chip" :title="roots.join('\n')"><UiIcon name="files" />{{ roots.length }} {{ t("libFolders") }}</span>
+        </div>
+        <p v-if="status && !status.model_configured" class="hint">{{ t("libModelHint") }}</p>
+      </section>
+
+      <p v-if="searchError" class="notice" data-error="true" role="alert">{{ searchError }}</p>
+
+      <!-- search results -->
+      <section v-if="hits && !preview" class="surface file-list" aria-labelledby="results-label">
+        <div class="list-toolbar">
+          <h2 class="section-title">{{ t("searchResults") }} <span class="status-tag">{{ hits.length }}</span></h2>
+          <button class="ghost" @click="hits = null">{{ t("clear") }}</button>
+        </div>
+        <p v-if="!hits.length" class="empty-state"><UiIcon name="search" />{{ t("noMatch") }}</p>
+        <div v-for="(hit, index) in hits" :key="index" class="hit" :title="hit.path">
+          <UiIcon name="file" />
+          <span class="hit-main"><strong>{{ hit.path.split(/[\\/]/).pop() }}{{ hit.part ? ' · #' + hit.part : '' }}</strong><span>{{ hit.path }}</span><span>{{ hit.text }}</span></span>
+          <span class="status-tag" :title="t('relevance')">{{ hit.match === "filename" ? t("matchName") : hit.match === "keyword" ? t("matchText") : t("matchSemantic") }}</span>
+          <CopyText :text="hit.text" />
+          <button class="ghost" @click="openPreview({ path: hit.path, name: hit.path.split('/').pop() || hit.path, kind: 'document', size: 0, mtime: hit.mtime }, hit.match === 'filename' ? '' : hit.text)">{{ t("preview") }}</button>
+        </div>
+      </section>
+
+      <!-- preview -->
+      <section v-else-if="preview" class="surface preview" :aria-label="preview.name">
+        <div class="list-toolbar">
+          <button class="ghost" @click="preview = null">← {{ t("clear") }}</button>
+          <h2 class="preview-name" :title="preview.path">{{ preview.name }}</h2>
+          <CopyText v-if="previewText || excerpt" :text="previewText || excerpt" />
+          <a class="ghost" :href="downloadUrl(preview.path)" :aria-label="t('libDownload')" :title="t('libDownload')"><UiIcon name="download" /></a>
+        </div>
+        <template v-if="previewError && excerpt">
+          <p class="hint">{{ t("indexedExcerpt") }}</p>
+          <textarea class="field preview-text" :value="excerpt" readonly :aria-label="preview.name" />
+        </template>
+        <p v-else-if="previewError" class="notice" data-error="true" role="alert">{{ previewError }}</p>
+        <p v-else-if="previewLoading" class="empty-state" role="status">…</p>
+        <textarea v-else class="field preview-text" :value="previewText" readonly :aria-label="preview.name" spellcheck="false"></textarea>
+      </section>
+
+      <!-- library browser -->
+      <section v-else class="surface file-list" :aria-label="t('libTitle')" :aria-busy="listLoading">
+        <div class="list-toolbar">
+          <h2 class="section-title">{{ t("indexedFiles") }} <span class="status-tag">{{ total }}</span></h2>
+        </div>
         <div class="filter-row">
           <input v-model="nameFilter" class="field" :placeholder="t('colName')" :aria-label="t('colName')" @input="onFilterInput" />
         </div>
@@ -355,7 +420,7 @@ onMounted(() => {
               <td>{{ fmtTime(f.mtime) }}</td>
               <td>
                 <div class="row-actions">
-                  <button v-if="f.kind === 'document' && !f.name.toLowerCase().endsWith('.pdf')" class="icon-button" :aria-label="t('preview')" :title="t('preview')" @click="openPreview(f)"><UiIcon name="file" /></button>
+                  <button v-if="!f.name.toLowerCase().endsWith('.pdf')" class="icon-button" :aria-label="t('preview')" :title="t('preview')" @click="openPreview(f)"><UiIcon name="file" /></button>
                   <a class="icon-button" :href="downloadUrl(f.path)" :aria-label="t('libDownload')" :title="t('libDownload')"><UiIcon name="download" /></a>
                 </div>
               </td>
@@ -369,11 +434,19 @@ onMounted(() => {
           <button class="ghost" :disabled="page >= pageCount" @click="gotoPage(page + 1)">{{ t("libPageNext") }} ›</button>
         </div>
       </section>
+      </template>
     </div>
   </div>
 </template>
 
 <style scoped>
+.root-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,15rem),1fr)); gap:.65rem; padding:.2rem 1rem .8rem; }
+.root-card { display:flex; gap:.8rem; align-items:center; padding:1rem; text-align:left; color:inherit; background:var(--bg-side); border:1px solid var(--border); border-radius:.75rem; cursor:pointer; overflow-wrap:anywhere; }
+.root-card:hover { border-color:var(--accent); background:var(--accent-soft); }
+.root-card .ui-icon { color:var(--accent); width:1.6rem; height:1.6rem; flex-shrink:0; }
+.root-card small { display:block; margin-top:.3rem; color:var(--text-dim); }
+.all-shares { margin:0 1rem .75rem; }
+.crumb { display:flex; flex-wrap:wrap; align-items:center; gap:.6rem; overflow-wrap:anywhere; }
 .library-page { display: grid; align-content: start; gap: 1rem; }
 .search-panel { padding: 1rem 1.1rem; }
 .lib-search { display: flex; gap: .55rem; }
@@ -420,11 +493,12 @@ onMounted(() => {
 .file-name span { min-width: 0; overflow-wrap: anywhere; }
 .row-actions { display: flex; gap: .2rem; justify-content: flex-end; }
 .icon-button[href] { text-decoration: none; }
-.hit { display: flex; align-items: center; width: 100%; gap: .7rem; padding: .7rem 1rem; text-align: left; border-top: 1px solid var(--border); }
+.hit { display: flex; flex-wrap:wrap; align-items: center; width: 100%; gap: .7rem; padding: .7rem 1rem; text-align: left; border-top: 1px solid var(--border); }
 .hit:hover { background: var(--canvas); }
 .hit > .ui-icon { color: var(--accent); }
-.hit-main { flex: 1; min-width: 0; display: grid; gap: .15rem; }
+.hit-main { flex: 1 1 15rem; min-width: 0; display: grid; gap: .15rem; }
 .hit-main > * { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.hit-main > span:last-child { white-space:pre-wrap; overflow-wrap:anywhere; }
 .hit-main > span { color: var(--text-dim); font-size: .85rem; }
 .preview { padding: 0 .9rem .9rem; min-width: 0; }
 .preview .list-toolbar { padding-inline: 0; }

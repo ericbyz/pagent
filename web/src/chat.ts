@@ -102,6 +102,18 @@ export function addUserMessage(text: string) {
   chat.messages.push({ role: "user", text, thinking: "", tools: [] });
 }
 
+// Provider payloads can contain request headers. Show only actionable hints.
+function providerFailure(error: unknown): string {
+  const detail = typeof error === "string" ? error :
+    (error as { errorMessage?: string })?.errorMessage ?? "";
+  if (/supported API model names|model[_ ]not[_ ]found|invalid model/i.test(detail)) {
+    return "模型 ID 不受支持，请在设置中核对模型 ID。";
+  }
+  if (/\b401\b|invalid api key/i.test(detail)) return "模型认证失败，请在设置中核对 API 密钥。";
+  if (/\b429\b/.test(detail)) return "模型请求受限，请稍后重试或检查额度。";
+  return "模型调用失败，请检查接口地址、模型 ID 和密钥。";
+}
+
 /** Handle one raw pi event JSON. Unknown events are ignored. */
 export function handleEvent(raw: string) {
   let ev: any;
@@ -117,7 +129,7 @@ export function handleEvent(raw: string) {
       switch (a.type) {
         case "error":
           // provider stream failed (bad endpoint, no model, auth…)
-          chat.providerError = a.error ?? a.reason ?? "model call failed";
+          chat.providerError = providerFailure(a.error);
           break;
         case "text_start":
           upsertBlock(a.contentIndex, "text");
@@ -216,7 +228,9 @@ export function handleEvent(raw: string) {
         const failed = ev.message?.stopReason === "error";
         if (failed && !text) {
           // failed retries produce empty turns — surface one error instead
-          if (!chat.providerError) chat.providerError = "the model call failed (see Settings)";
+          if (!chat.providerError || ev.message.errorMessage) {
+            chat.providerError = providerFailure(ev.message);
+          }
         } else if (text || thinking) {
           chat.messages.push({ role: "assistant", text, thinking, tools });
         } else if (tools.length > 0) {

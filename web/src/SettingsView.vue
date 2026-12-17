@@ -1,9 +1,13 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import MediaProgress from "./MediaProgress.vue";
+const lowCPU = ref(localStorage.getItem("pagent.media.lowCPU") === "1");
+watch(lowCPU, value => localStorage.setItem("pagent.media.lowCPU", value ? "1" : "0"));
+import { computed, onMounted, ref, watch } from "vue";
 import { jsonRequest, request } from "./api";
 import { i18n, setLocale } from "./i18n";
 import PSelect from "./pSelect.vue";
-import SkillsView from "./SkillsView.vue";
+import LocalModelRow from "./LocalModelRow.vue";
+import ModelDownloads from "./ModelDownloads.vue";
 import PToggle from "./pToggle.vue";
 import UiIcon from "./UiIcon.vue";
 
@@ -23,42 +27,43 @@ const emit = defineEmits<{ changed: [section: string] }>();
 
 // ---- navigation ----
 const search = ref("");
-const active = ref(props.initialSection);
-const canSave = computed(() => ["models", "tos", "policy"].includes(active.value));
+const modelTabs = [
+  { id: "chat", label: "对话模型", terms: "聊天 大语言 llm api 默认" },
+  { id: "retrieval", label: "语义检索", terms: "语义搜索 向量 嵌入 embedding bge minilm ollama 下载" },
+  { id: "media", label: "媒体识别", terms: "图片 视频 音频 语音 文字 低负载 ocr sensevoice mobilenet" },
+] as const;
+type ModelTab = typeof modelTabs[number]["id"];
+const modelTab = ref<ModelTab>(props.initialSection === "search" ? "retrieval" : "chat");
+const active = ref(props.initialSection === "search" ? "models" : props.initialSection);
+const canSave = computed(() => active.value === "models" ? modelTab.value === "chat" : ["tos", "policy"].includes(active.value));
+const matchingTab = computed(() => {
+  const q = search.value.trim().toLowerCase();
+  return q && modelTabs.find(tab => (tab.label + " " + tab.terms).includes(q));
+});
 const ready = ref({ models: false, tos: false, policy: false });
 
 const groups = [
-    {
-      label: "基础设置",
-      items: [
-        { key: "appearance", label: "外观", icon: "sun" },
-        { key: "models", label: "模型设置", icon: "model" },
-        { key: "tos", label: "TOS 系统", icon: "display" },
-      ],
-    },
-    {
-      label: "Agent 能力",
-      items: [
-        { key: "policy", label: "安全与策略", icon: "shield" },
-        { key: "search", label: "语义搜索", icon: "search" },
-        { key: "skills", label: "技能", icon: "skills" },
-      ],
-    },
-    {
-      label: "其他",
-      items: [{ key: "about", label: "关于", icon: "info" }],
-    },
-  ] as const;
+  { label: "通用", items: [
+    { key: "appearance", label: "外观", icon: "sun" },
+    { key: "models", label: "模型管理", icon: "model" },
+  ] },
+  { label: "系统与安全", items: [
+    { key: "tos", label: "TOS 系统访问", icon: "display" },
+    { key: "policy", label: "安全与策略", icon: "shield" },
+    { key: "about", label: "关于", icon: "info" },
+  ] },
+] as const;
 
 const navGroups = computed(() => {
   const q = search.value.trim().toLowerCase();
   if (!q) return groups;
   return groups
-    .map((g) => ({ ...g, items: g.items.filter((i) => i.label.toLowerCase().includes(q)) }))
+    .map((g) => ({ ...g, items: g.items.filter((i) => i.label.toLowerCase().includes(q) || (i.key === "models" && (matchingTab.value || "模型设置".includes(q)))) }))
     .filter((g) => g.items.length > 0);
 });
 
 function navTo(item: { key: string }) {
+  if (item.key === "models" && matchingTab.value) modelTab.value = matchingTab.value.id;
   active.value = item.key;
   savedFlash.value = "";
   error.value = "";
@@ -98,7 +103,7 @@ const showPresets = ref(false);
 
 // mainstream one-click presets: color mark, display label, prefilled endpoint
 const PRESETS = [
-  { key: "deepseek",  label: "DeepSeek",       mark: "DS",  color: "#4D6BFE", base_url: "https://api.deepseek.com/v1",       api: "openai-completions",  model: "deepseek-chat" },
+  { key: "deepseek",  label: "DeepSeek",       mark: "DS",  color: "#4D6BFE", base_url: "https://api.deepseek.com/v1",       api: "openai-completions",  model: "deepseek-flash" },
   { key: "zhipu",     label: "智谱 GLM",        mark: "GLM", color: "#3859FF", base_url: "https://open.bigmodel.cn/api/paas/v4", api: "openai-completions", model: "glm-4.6" },
   { key: "kimi",      label: "Kimi 月之暗面",    mark: "K",   color: "#171D25", base_url: "https://api.moonshot.cn/v1",        api: "openai-completions",  model: "kimi-k2-0905-preview" },
   { key: "openai",    label: "OpenAI",         mark: "AI",  color: "#000000", base_url: "https://api.openai.com/v1",         api: "openai-completions",  model: "gpt-4o-mini" },
@@ -251,7 +256,6 @@ async function save() {
 
 // ---- semantic search (embedding model + index status) ----
 interface EmbedCfg { base_url: string; api_key: string; model: string }
-interface SearchStatus { files: number; chunks: number; running: boolean; last_error: string }
 
 const EMBED_PRESETS: { name: string; logo: string; color: string; base_url: string; model: string }[] = [
   { name: "SiliconFlow", logo: "S", color: "#7c3aed", base_url: "https://api.siliconflow.cn/v1", model: "BAAI/bge-m3" },
@@ -260,31 +264,117 @@ const EMBED_PRESETS: { name: string; logo: string; color: string; base_url: stri
 ];
 
 const embed = ref<EmbedCfg>({ base_url: "", api_key: "", model: "" });
-const embedKeySet = ref(false);
+const keyURL = ref("");
+const embedKeySet = computed(() => !!keyURL.value && keyURL.value === embed.value.base_url.trim());
 const embedSaving = ref(false);
 const embedFlash = ref("");
 const embedError = ref("");
-const searchStatus = ref<SearchStatus | null>(null);
-const reindexing = ref(false);
+
+const localURL = "http://127.0.0.1:18261/v1";
+const localProfiles: Record<string, [string, string, string]> = {
+  "bge-small-zh-v1.5": ["中", "中文优先", "适合中文资料、通知和工作记录"],
+  "bge-small-en-v1.5": ["EN", "英文优先", "适合英文邮件、技术文档和海外业务资料"],
+  "paraphrase-multilingual-MiniLM-L12-v2": ["多", "多语言混合", "适合跨语言检索和多语种文档，内存占用较高"],
+};
+interface LocalCatalog {
+  models: { id: string; size: number; installed: boolean }[];
+  job: { model: string; running: boolean; bytes: number; error: string };
+}
+const mediaState = ref<{
+  media_ready:boolean; running:boolean; media_models:LocalCatalog["models"];
+  progress:{media:boolean; current:string; low_cpu:boolean; media_step:{stage:string;done:number;total:number}}
+}>();
+const mediaProfiles: typeof localProfiles = {
+  "SenseVoice INT8": ["声", "语音转写", "将录音和视频中的语音转成带时间戳的文字"],
+  "PP-OCRv6 Small": ["图", "图片文字识别", "提取截图、照片和扫描件中的文字"],
+  "PP-OCRv4": ["帧", "视频文字识别", "从抽取的视频帧中识别字幕和画面文字"],
+  "MobileNet V2": ["物", "物体分类", "为图片和视频画面生成动物、物品等类别标签"],
+};
+const catalog = ref<LocalCatalog | null>(null);
+const currentLocal = ref("");
+const currentService = ref("");
+const source = ref<"local" | "custom">("local");
+const embedLoadError = ref("");
+const localError = ref("");
+const localBusy = ref("");
+const localNotice = ref("");
+
+async function refreshLocal() {
+  try {
+    const resp = await request("/api/embed/local");
+    catalog.value = await resp.json();
+    localError.value = "";
+  } catch (e) {
+    localError.value = (e as Error).message;
+  }
+}
+
+watch([active, modelTab, () => catalog.value?.job.running ?? false], ([section, tab], _, cleanup) => {
+  if (section !== "models" || tab === "chat") return;
+  let stopped = false;
+  let timer = 0;
+  const poll = async () => {
+    if (tab === "retrieval" || catalog.value?.job.running) await refreshLocal();
+    if (tab === "media" && !stopped) {
+      try {
+        const data = await (await request("/api/search/status")).json();
+        if (!stopped) mediaState.value = data;
+      } catch { if (!stopped) mediaState.value = undefined; }
+    }
+    const busy = catalog.value?.job.running || (tab === "media" && mediaState.value?.running);
+    if (!stopped) timer = window.setTimeout(poll, busy ? 1200 : 8000);
+  };
+  void poll();
+  cleanup(() => { stopped = true; clearTimeout(timer); });
+}, { immediate: true });
+
+async function useLocal(id: string, installed: boolean) {
+  localBusy.value = id;
+  localNotice.value = "";
+  embedFlash.value = "";
+  embedError.value = "";
+  try {
+    if (installed) {
+      await jsonRequest("/api/embed", "PUT", { base_url: localURL, model: id });
+      await loadEmbed();
+      localNotice.value = "已启用 " + id + "。请前往资料库选择文件夹并开始索引。";
+    } else {
+      const resp = await jsonRequest("/api/embed/local", "POST", { model: id });
+      catalog.value = await resp.json();
+      await refreshLocal();
+    }
+  } catch (e) {
+    localNotice.value = (e as Error).message;
+  } finally {
+    localBusy.value = "";
+  }
+}
 
 async function loadEmbed() {
   try {
-    const resp = await fetch("/api/embed");
-    if (!resp.ok) return;
-    const cfg = await resp.json();
-    embed.value = { base_url: cfg.base_url ?? "", api_key: "", model: cfg.model ?? "" };
-    embedKeySet.value = Boolean(cfg.key_set);
-  } catch { /* offline */ }
-  void refreshSearchStatus();
+    const cfg = await (await request("/api/embed")).json();
+    const local = cfg.base_url?.replace(/\/+$/, "") === localURL;
+    currentLocal.value = local ? cfg.model : "";
+    currentService.value = !local && cfg.model ? cfg.model : "";
+    source.value = currentService.value ? "custom" : "local";
+    embed.value = { base_url: local ? "" : cfg.base_url ?? "", api_key: "", model: currentService.value };
+    keyURL.value = !local && cfg.key_set ? cfg.base_url : "";
+    embedLoadError.value = "";
+  } catch (e) { embedLoadError.value = (e as Error).message; }
 }
 
-async function saveEmbed() {
+function disableEmbed() {
+  if (window.confirm("停用后会停止当前索引任务，清除检索服务配置，并暂停语义检索和本地媒体识别。确定停用？")) void saveEmbed(true);
+}
+
+async function saveEmbed(disable = false) {
   embedSaving.value = true;
   embedError.value = "";
   embedFlash.value = "";
   try {
-    await jsonRequest("/api/embed", "PUT", embed.value);
-    embedFlash.value = "已保存，正在后台重建索引";
+    await jsonRequest("/api/embed", "PUT", disable ? {base_url:"",model:""} : embed.value);
+    embedFlash.value = disable ? "" : "已保存。请在资料库手动开始索引。";
+    localNotice.value = disable ? "已停用语义检索。" : "";
     await loadEmbed();
   } catch (e) {
     embedError.value = (e as Error).message;
@@ -294,30 +384,9 @@ async function saveEmbed() {
 }
 
 function applyEmbedPreset(pr: { base_url: string; model: string }) {
+  if (embed.value.base_url !== pr.base_url) embed.value.api_key = "";
   embed.value.base_url = pr.base_url;
   embed.value.model = pr.model;
-}
-
-async function refreshSearchStatus() {
-  try {
-    const resp = await fetch("/api/search/status");
-    if (resp.ok) searchStatus.value = await resp.json();
-  } catch { /* offline */ }
-}
-
-async function reindex() {
-  reindexing.value = true;
-  embedError.value = "";
-  embedFlash.value = "";
-  try {
-    await request("/api/search/reindex", { method: "POST" });
-    embedFlash.value = "已触发索引重建";
-    await refreshSearchStatus();
-  } catch (e) {
-    embedError.value = (e as Error).message;
-  } finally {
-    reindexing.value = false;
-  }
 }
 
 async function loadSettings() {
@@ -355,6 +424,14 @@ onMounted(() => {
 
     <div ref="panelEl" class="set-panel page-scroll">
       <div class="page-content set-content">
+      <header v-if="active === 'models'" class="model-header">
+        <h2>模型管理</h2>
+        <nav aria-label="模型用途" class="model-tabs">
+          <button v-for="tab in modelTabs" :key="tab.id" type="button"
+            :aria-pressed="modelTab === tab.id" :disabled="saving || embedSaving || !!localBusy"
+            @click="modelTab = tab.id; savedFlash = ''; error = ''">{{ tab.label }}</button>
+        </nav>
+      </header>
       <div v-if="canSave && !sectionReady" class="notice" :role="loading ? 'status' : 'alert'" :data-error="!loading">
         {{ loading ? "正在读取配置…" : "无法读取配置" }}
         <button v-if="!loading" class="ghost" @click="loadSettings">重试</button>
@@ -412,12 +489,11 @@ onMounted(() => {
         </section>
       </template>
 
-      <!-- 模型设置 -->
-      <template v-else-if="active === 'models'">
+      <!-- 对话模型 -->
+      <template v-else-if="active === 'models' && modelTab === 'chat'">
         <section class="s-section">
-          <h2>模型设置</h2>
           <p class="s-desc">
-            配置聊天端点。新对话使用默认模型，API 密钥保存在 NAS 本地。
+            用于对话和生成回答。默认模型用于新对话，API 密钥保存在 NAS 本地。
           </p>
 
           <div class="s-card">
@@ -449,7 +525,7 @@ onMounted(() => {
               </div>
               <div class="s-row">
                 <div class="s-info"><div class="s-title">模型 ID</div><div class="s-sub">发送给 API 的模型标识。</div></div>
-                <input class="field" aria-label="模型 ID" v-model="p.model" placeholder="deepseek-chat" />
+                <input class="field" aria-label="模型 ID" v-model="p.model" placeholder="deepseek-flash" />
               </div>
               <div class="s-row">
                 <div class="s-info"><div class="s-title">Base URL</div><div class="s-sub">OpenAI 兼容端点地址。</div></div>
@@ -567,13 +643,46 @@ onMounted(() => {
       </template>
 
       <!-- 语义搜索 -->
-      <template v-else-if="active === 'search'">
-        <section class="s-section">
-          <h2>嵌入模型</h2>
-          <p class="s-desc">
-            语义搜索用一个 embedding 模型把文件内容变成向量后建索引，支持"按含义找文件"。
-            与聊天模型相互独立；推荐 SiliconFlow / 智谱 或本地 Ollama。
-          </p>
+      <template v-else-if="active === 'models' && modelTab === 'retrieval'">
+        <p class="s-desc">为资料库中的文档和媒体识别结果建立向量索引。切换模型会停止当前索引任务，切换后请在资料库重新索引。</p>
+        <p v-if="embedLoadError" class="err" role="alert">{{ embedLoadError }} <button class="ghost" @click="loadEmbed">重试</button></p>
+        <div v-else class="current-model">
+          <span>当前使用</span>
+          <strong>{{ currentLocal || currentService || "未配置" }}</strong>
+          <span v-if="currentLocal || currentService" class="status-tag">{{ currentLocal ? "NAS 本地" : "自定义服务" }}</span>
+          <button v-if="currentLocal || currentService" class="ghost" :disabled="embedSaving || !!localBusy" @click="disableEmbed">停用检索模型</button>
+        </div>
+        <div class="source-switch" role="group" aria-label="检索模型来源">
+          <button type="button" :aria-pressed="source === 'local'" @click="source = 'local'">NAS 本地</button>
+          <button type="button" :aria-pressed="source === 'custom'" @click="source = 'custom'">自定义接口</button>
+        </div>
+        <section v-if="source === 'local'" class="s-section">
+          <p class="s-desc">按资料语言选择模型。下载到 NAS 后需单独启用。向量在 NAS 上生成，云端对话仍会发送引用的片段。</p>
+          <div v-if="catalog" class="s-card">
+            <LocalModelRow v-for="m in catalog.models" :key="m.id"
+              :model="m" :profile="localProfiles[m.id]" :active="currentLocal === m.id">
+              <template #details>
+                <ModelDownloads :model="m.id" />
+                <template v-if="catalog.job.model === m.id">
+                  <progress v-if="catalog.job.running" :max="m.size" :value="catalog.job.bytes" aria-label="下载进度" />
+                  <span v-if="catalog.job.error" class="err" role="alert">{{ catalog.job.error }}</span>
+                </template>
+              </template>
+              <span v-if="catalog.job.running && catalog.job.model === m.id" class="status-tag" role="status">
+                {{ Math.floor(100 * catalog.job.bytes / m.size) }}%
+              </span>
+              <button v-else :class="m.installed ? 'primary' : 'ghost outline'" type="button"
+                :disabled="!!localBusy || embedSaving || (!m.installed && catalog.job.running)"
+                @click="useLocal(m.id, m.installed)">
+                {{ localBusy === m.id ? (m.installed ? "试运行中…" : "准备中…") : m.installed ? "启用" : catalog.job.model === m.id && catalog.job.error ? "重试下载" : "下载到 NAS" }}
+              </button>
+            </LocalModelRow>
+          </div>
+          <p v-if="localError" role="alert" class="err">{{ localError }} <button class="ghost" @click="refreshLocal">重试</button></p>
+          <p v-if="localNotice" role="status" class="s-desc">{{ localNotice }}</p>
+        </section>
+        <section v-else class="s-section">
+          <p class="s-desc">支持兼容 OpenAI Embeddings 的服务和 Ollama。索引内容和搜索词会发送至所填地址。使用自定义接口时，本地媒体识别不可用。</p>
           <div class="s-card">
             <div class="preset-grid">
               <button
@@ -594,7 +703,7 @@ onMounted(() => {
                 <div class="s-title">API Key</div>
                 <div class="s-sub">{{ embedKeySet ? "已保存密钥，留空沿用。" : "本地 Ollama 可留空。" }}</div>
               </div>
-              <input class="field" aria-label="API Key" v-model="embed.api_key" type="password" placeholder="留空沿用已存值" />
+              <input class="field" aria-label="API Key" v-model="embed.api_key" type="password" :placeholder="embedKeySet ? '留空沿用已存值' : '按服务要求填写'" />
             </div>
             <div class="s-row">
               <div class="s-info"><div class="s-title">模型</div><div class="s-sub">如 BAAI/bge-m3、embedding-3、nomic-embed-text。</div></div>
@@ -603,44 +712,35 @@ onMounted(() => {
             <div class="s-actions">
               <span v-if="embedFlash" class="flash" role="status">{{ embedFlash }}</span>
               <span v-if="embedError" class="err" role="alert">{{ embedError }}</span>
-              <button class="primary" :disabled="embedSaving" @click="saveEmbed">
-                {{ embedSaving ? "保存中…" : "保存并重建索引" }}
+              <button class="primary" :disabled="embedSaving || !!localBusy || !embed.base_url.trim() || !embed.model.trim()" @click="saveEmbed()">
+                {{ embedSaving ? "保存中…" : "启用自定义检索服务" }}
               </button>
             </div>
           </div>
         </section>
 
-        <section class="s-section">
-          <h2>索引状态</h2>
-          <p class="s-desc">后台每小时自动增量更新；也可手动重建。</p>
-          <div class="s-card">
-            <div class="s-row">
-              <div class="s-info">
-                <div class="s-title">已索引</div>
-                <div class="s-sub">
-                  {{ searchStatus ? (searchStatus.chunks + " 个文本块 / " + searchStatus.files + " 个文件") : "—" }}
-                </div>
-              </div>
-              <span class="status-tag" :data-on="searchStatus?.running">{{ !searchStatus ? "状态未知" : searchStatus.running ? "索引中…" : "空闲" }}</span>
-            </div>
-            <div class="s-row" v-if="searchStatus?.last_error">
-              <div class="s-info"><div class="s-title">上次错误</div><div class="s-sub">{{ searchStatus.last_error }}</div></div>
-            </div>
-            <div class="s-actions">
-              <button class="ghost outline" @click="refreshSearchStatus"><UiIcon name="refresh" />刷新状态</button>
-              <button class="ghost outline" :disabled="reindexing || !searchStatus || searchStatus.running" @click="reindex">
-                {{ reindexing ? "请求中…" : "手动重建索引" }}
-              </button>
-            </div>
-          </div>
-        </section>
       </template>
 
-      <!-- 技能（内联管理，与其余设置一致，不再跳页） -->
-      <template v-else-if="active === 'skills'">
-        <div class="skills-inline">
-          <SkillsView />
-        </div>
+      <template v-else-if="active === 'models' && modelTab === 'media'">
+        <section class="s-section">
+          <p class="s-desc">启用本地语义检索后，以下模型将用于媒体识别。在资料库索引时勾选“本地媒体识别”，模型会按需加载。</p>
+          <div v-if="mediaState" class="s-card">
+            <LocalModelRow v-for="m in mediaState.media_models" :key="m.id"
+              :model="m" :profile="mediaProfiles[m.id]" :active="mediaState.media_ready" />
+          </div>
+          <div class="s-card">
+            <label class="s-row"><div class="s-info"><div class="s-title">低负载识别</div>
+              <div class="s-sub">将媒体推理从双线程调整为单线程。在此浏览器下次开始索引时生效。</div></div>
+              <input type="checkbox" v-model="lowCPU" />
+            </label>
+          </div>
+          <p v-if="!mediaState" class="s-desc">暂未获取媒体状态</p>
+          <p v-else-if="!mediaState.media_ready" class="s-desc">请检查媒体组件并启用本地检索模型。<button class="ghost" @click="modelTab = 'retrieval'; source = 'local'">前往语义检索 →</button></p>
+          <template v-else-if="mediaState.running && mediaState.progress.media_step?.stage">
+            <p class="s-desc">{{ mediaState.progress.current }}</p>
+            <MediaProgress :step="mediaState.progress.media_step" :low="mediaState.progress.low_cpu" />
+          </template>
+        </section>
       </template>
 
       <!-- 关于 -->
@@ -669,7 +769,7 @@ onMounted(() => {
       <div class="save-row" v-if="canSave">
         <p v-if="savedFlash || error" class="notice" :data-error="!!error" :role="error ? 'alert' : 'status'">{{ error || savedFlash }}</p>
         <button class="primary" :disabled="saving || !sectionReady" @click="save">
-          {{ saving ? "保存中…" : "保存设置" }}
+          {{ saving ? "保存中…" : active === 'models' ? "保存对话模型" : "保存设置" }}
         </button>
       </div>
       </div>
@@ -678,6 +778,26 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.model-header h2 { margin:0 0 .8rem; font-size:1.32rem; }
+.model-tabs, .source-switch, .current-model { display:flex; align-items:center; gap:.4rem; flex-wrap:wrap; }
+.model-tabs { border-bottom:1px solid var(--border); margin-bottom:1rem; }
+.model-tabs button, .source-switch button { font-size:.93rem; color:var(--text-dim); padding:.6rem .8rem; }
+.model-tabs button { border-bottom:2px solid transparent; border-radius:0; }
+.model-tabs button[aria-pressed=true] { border-color:var(--accent); color:var(--accent); font-weight:650; }
+.current-model { margin:.85rem 0; gap:.6rem; overflow-wrap:anywhere; }
+.current-model > span:first-child { color:var(--text-dim); font-size:.9rem; }
+.source-switch { width:fit-content; border:1px solid var(--border); border-radius:.65rem; padding:.2rem; }
+.source-switch button { border-radius:.45rem; padding:.35rem .65rem; }
+.source-switch button[aria-pressed=true] { background:var(--accent-soft); color:var(--accent); font-weight:600; }
+@media(max-width:680px){
+ .settings-page .set-nav { border-right:0; border-bottom:1px solid var(--border); flex-direction:row; padding:.5rem; gap:.25rem; overflow-x:auto; }
+ .settings-page .nav-group { display:flex; }
+ .settings-page .nav-group-label,.settings-page .search-wrap { display:none; }
+ .settings-page.settings-page { grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr); }
+ .model-tabs button { padding:.5rem .4rem; font-size:.85rem; }
+}
+.local-row progress { width: 100%; height: .5rem; accent-color: var(--accent); }
+.local-row button, .local-row .status-tag { flex:none; }
 .settings-page { flex: 1; display: grid; grid-template-columns: 13rem minmax(0, 1fr); min-height: 0; }
 .set-nav { min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: .85rem; border-right: 1px solid var(--border); background: var(--bg); padding: 1rem .75rem; }
 .search-wrap { position: relative; }
@@ -689,11 +809,6 @@ onMounted(() => {
 .nav-item:hover { background: var(--bg-hover); }
 .nav-item[aria-current] { background: var(--accent-soft); color: var(--accent); font-weight: 650; }
 .nav-ext { margin-left: auto; color: var(--text-dim); }
-/* inline skills management: neutralize the nested page scroll/page frame so
-   it flows inside the settings panel like every other section */
-.skills-inline { min-width: 0; }
-.skills-inline :deep(.page-scroll) { height: auto; overflow: visible; padding: 0; }
-.skills-inline :deep(.page-content) { max-width: none; margin: 0; padding: 0; }
 .set-content { max-width: 60rem; }
 .set-fields { margin: 0; border: 0; min-inline-size: 0; padding: 0; }
 .set-content > .notice { margin-bottom: .75rem; }

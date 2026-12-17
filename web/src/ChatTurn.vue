@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 
+import CopyText from "./CopyText.vue";
 import brand from "../../images/icons/pagent.svg";
 import { render, type ChatMessage } from "./chat";
 import { t } from "./i18n";
@@ -15,7 +16,10 @@ function toolLabel(status: string): string {
 
 <template>
   <div class="turn" :data-role="message.role">
-    <div v-if="message.role === 'user'" class="user-bubble">{{ message.text }}</div>
+    <template v-if="message.role === 'user'">
+      <div class="user-bubble">{{ message.text }}</div>
+      <CopyText v-if="message.text" style="align-self:flex-end" :text="message.text" />
+    </template>
     <div v-else-if="message.role === 'assistant'" class="assistant-row">
       <div class="avatar"><img :src="brand" width="21" height="21" alt="pagent" /></div>
       <div class="assistant-body">
@@ -37,6 +41,7 @@ function toolLabel(status: string): string {
           </details>
         </div>
         <div v-if="message.text" class="md" v-html="html"></div>
+        <CopyText v-if="message.text" :text="message.text" />
       </div>
     </div>
     <div v-else class="sys">{{ message.text }}</div>

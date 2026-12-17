@@ -163,7 +163,7 @@ func (s *Server) handleChatPrompt(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
 		return
 	}
-	if in.Message == "" {
+	if strings.TrimSpace(in.Message) == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing message"})
 		return
 	}

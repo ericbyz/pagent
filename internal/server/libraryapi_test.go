@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"testing/fstest"
 
 	"github.com/ericbyz/pagent/internal/config"
+	"github.com/ericbyz/pagent/internal/library"
 	"github.com/ericbyz/pagent/internal/nasfs"
 	"github.com/ericbyz/pagent/internal/search"
 	"github.com/ericbyz/pagent/internal/tosbridge"
@@ -248,6 +250,7 @@ func TestLibraryCookiePassthrough(t *testing.T) {
 	assets := fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("<html>pagent</html>")}}
 	srv := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), assets, nil, nil)
 	srv.SetLibraryPath(filepath.Join(tmp, "library.json"))
+	srv.SetSessionPath(filepath.Join(tmp, "tos.session.json"))
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 
@@ -286,4 +289,63 @@ func TestLibraryListEmpty(t *testing.T) {
 	if len(out.Files) != 0 {
 		t.Errorf("fresh install should list nothing: %+v", out.Files)
 	}
+}
+
+func TestIndexedLibraryRemoteAccess(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "第一回：桃園.txt")
+	content := "三國演義"
+	tos := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v2/fileManage/fileDownload" || r.URL.Query().Get("paths") != path || r.Header.Get("Cookie") != "sid=test" {
+			t.Error("unexpected delegated request")
+			w.WriteHeader(403)
+			return
+		}
+		io.WriteString(w, content)
+	}))
+	defer tos.Close()
+	host, tmp, nas := newLibraryServer(t, tos.URL)
+	nas.SetRoots([]nasfs.Root{{Path: root, Mode: "ro"}})
+	lib := filepath.Join(tmp, "library.json")
+	if err := library.Save(lib, library.Roots{Paths: []string{root}}); err != nil {
+		t.Fatal(err)
+	}
+	store, err := search.Open(filepath.Join(tmp, "search.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	pending := filepath.Join(root, "pending.txt")
+	if err := store.UpsertFiles([]search.FileRow{{Path: path, Name: filepath.Base(path), Kind: "document"}, {Path: pending, Name: "pending.txt", Kind: "document"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertPath([]search.Chunk{{Path: path, Text: content, Vec: []float32{1}}}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(route string, status int, want string) {
+		t.Helper()
+		req, err := http.NewRequest("GET", host.URL+route, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Cookie", "sid=test")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		data, err := io.ReadAll(resp.Body)
+		if err != nil || resp.StatusCode != status || !strings.Contains(string(data), want) {
+			t.Fatalf("%s: %d %s %v", route, resp.StatusCode, data, err)
+		}
+	}
+	check("/api/library", 200, `"total":1`)
+	check("/api/fs/read?path="+url.QueryEscape(path), 200, content)
+	check("/api/fs/download?path="+url.QueryEscape(path), 200, content)
+	check("/api/fs/read?path="+url.QueryEscape(pending), 400, "error")
+	if err := library.Save(lib, library.Roots{}); err != nil {
+		t.Fatal(err)
+	}
+	check("/api/library", 200, `"total":0`)
+	check("/api/fs/read?path="+url.QueryEscape(path), 400, "error")
 }

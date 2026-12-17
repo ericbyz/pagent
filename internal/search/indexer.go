@@ -3,10 +3,11 @@ package search
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
+
 	"log/slog"
 	"net/http"
 	"os"
@@ -74,8 +75,8 @@ var skipDirs = map[string]bool{
 const (
 	maxTextBytes = 1 << 20  // skip text files over 1 MiB
 	maxPDFBytes  = 64 << 20 // text-based PDFs up to 64 MiB
-	chunkSize    = 1200     // characters per chunk
-	chunkOverlap = 200
+	chunkSize    = 480      // characters per chunk
+	chunkOverlap = 64
 	embedBatch   = 16
 )
 
@@ -85,9 +86,16 @@ type Indexer struct {
 	cfgPath     atomic.Value // string: embed.cfg.json
 	libraryPath atomic.Value // string: library.json (selected shared folders)
 
-	mu      sync.Mutex // serialises cfg swaps + reindex
-	running atomic.Bool
-	Scans   atomic.Int64 // completed scan runs (test synchronization)
+	cancel                   context.CancelFunc
+	progress                 Progress
+	decision                 chan string
+	started                  time.Time
+	processing               time.Time
+	sampled                  time.Duration
+	completedWork, totalWork int64
+	mu                       sync.Mutex // serialises cfg swaps + reindex
+	running                  atomic.Bool
+	Scans                    atomic.Int64 // completed scan runs (test synchronization)
 
 	sessionPath atomic.Value // string: tos.session.json (delegated login)
 
@@ -141,10 +149,18 @@ func (ix *Indexer) Roots() []string {
 
 // Store opens a short-lived handle for queries (indexer holds its own).
 func (ix *Indexer) openStore() (*Store, func(), error) {
+	cfg, _ := ix.Config()
+	return ix.storeFor(cfg)
+}
+
+// Pin each reader and scanner to the model used for its vectors, even if
+// settings change during a request. Never store endpoint secrets in SQLite.
+func (ix *Indexer) storeFor(cfg embedcfg.Config) (*Store, func(), error) {
 	st, err := Open(ix.storePath)
 	if err != nil {
 		return nil, nil, err
 	}
+	st.model = fmt.Sprintf("%x", sha256.Sum256([]byte(strings.TrimRight(cfg.BaseURL, "/")+"\x00"+cfg.Model)))
 	return st, func() { st.Close() }, nil
 }
 
@@ -202,7 +218,7 @@ func Embed(ctx context.Context, cfg embedcfg.Config, inputs []string) ([][]float
 		for i, f := range d.Embedding {
 			v[i] = float32(f)
 		}
-		if d.Index < len(vecs) {
+		if d.Index >= 0 && d.Index < len(vecs) {
 			vecs[d.Index] = v
 		}
 	}
@@ -216,20 +232,77 @@ func Embed(ctx context.Context, cfg embedcfg.Config, inputs []string) ([][]float
 
 // Query embeds the question and searches the store.
 func (ix *Indexer) Query(ctx context.Context, q string, limit int) ([]Hit, error) {
-	cfg, ok := ix.Config()
-	if !ok {
-		return nil, fmt.Errorf("no embedding model configured")
+	return ix.QueryIn(ctx, q, limit, "", "")
+}
+
+var ErrLibraryRoot = errors.New("共享文件夹未加入资料库")
+
+func (ix *Indexer) libraryRoots(root string) ([]string, error) {
+	roots := ix.Roots()
+	if root == "" {
+		return roots, nil
 	}
-	vecs, err := Embed(ctx, cfg, []string{q})
+	for _, r := range roots {
+		if r == root {
+			return []string{r}, nil
+		}
+	}
+	return nil, ErrLibraryRoot
+}
+
+func (ix *Indexer) Browse(root, kind, q string, limit, offset int) ([]FileRow, map[string]int, int, error) {
+	roots, err := ix.libraryRoots(root)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	st, done, err := ix.openStore()
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	defer done()
+	files, err := st.ListFiles(roots, kind, q, limit, offset)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	filter, args := libraryFilter(roots, "", q)
+	counts, err := st.countByKind(filter, args...)
+	total := counts[kind]
+	if kind == "" {
+		for _, n := range counts {
+			total += n
+		}
+	}
+	return files, counts, total, err
+}
+
+func (ix *Indexer) QueryIn(ctx context.Context, q string, limit int, root, kind string) ([]Hit, error) {
+	roots, err := ix.libraryRoots(root)
 	if err != nil {
 		return nil, err
 	}
-	st, done, err := ix.openStore()
+	cfg, ok := ix.Config()
+	var vector []float32
+	var embedErr error
+	if ok {
+		timeout, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		vecs, err := Embed(timeout, cfg, []string{q})
+		if err == nil {
+			vector = vecs[0]
+		} else {
+			embedErr = err
+		}
+	}
+	st, done, err := ix.storeFor(cfg)
 	if err != nil {
 		return nil, err
 	}
 	defer done()
-	return st.Search(vecs[0], limit)
+	hits, err := st.hybridIn(ctx, vector, q, limit, roots, kind)
+	if err == nil && len(hits) == 0 && embedErr != nil {
+		return nil, embedErr
+	}
+	return hits, err
 }
 
 // Config returns the current embedding config; ok=false when unset.
@@ -240,23 +313,27 @@ func (ix *Indexer) Config() (embedcfg.Config, bool) {
 
 // Status is the API view of the indexer state.
 type Status struct {
-	Files   int            `json:"files"`
-	Chunks  int            `json:"chunks"`
-	Running bool           `json:"running"`
-	LastErr string         `json:"last_error"`
-	Roots   []string       `json:"roots"`
-	Kinds   map[string]int `json:"kinds"`
-	ModelOK bool           `json:"model_configured"`
+	MediaModels []MediaModel   `json:"media_models"`
+	Progress    Progress       `json:"progress"`
+	Files       int            `json:"files"`
+	Chunks      int            `json:"chunks"`
+	Running     bool           `json:"running"`
+	LastErr     string         `json:"last_error"`
+	Roots       []string       `json:"roots"`
+	Kinds       map[string]int `json:"kinds"`
+	MediaReady  bool           `json:"media_ready"`
+	ModelOK     bool           `json:"model_configured"`
 }
 
 // Status reports current counters plus the library shape.
 func (ix *Indexer) Status() Status {
 	_, modelOK := ix.Config()
-	out := Status{
-		Roots:   ix.Roots(),
-		LastErr: ix.LastErr.Load().(string),
-		Running: ix.running.Load(),
-		ModelOK: modelOK,
+	out := Status{MediaModels: mediaModels(),
+		Progress: ix.snapshot(),
+		Roots:    ix.Roots(),
+		LastErr:  ix.LastErr.Load().(string),
+		Running:  ix.running.Load(),
+		ModelOK:  modelOK, MediaReady: ix.MediaReady(),
 	}
 	st, done, err := ix.openStore()
 	if err == nil {
@@ -265,7 +342,7 @@ func (ix *Indexer) Status() Status {
 			ix.Chunks.Store(int64(n))
 			out.Chunks = n
 		}
-		if kinds, err := st.CountByKind(); err == nil {
+		if kinds, err := st.countByKind(""); err == nil {
 			out.Kinds = kinds
 			total := 0
 			for _, n := range kinds {
@@ -281,6 +358,21 @@ func (ix *Indexer) Status() Status {
 	return out
 }
 
+// Indexed gates delegated reads on both current share selection and an
+// exact, current index record. Never forward an arbitrary path to TOS.
+func (ix *Indexer) Indexed(path string) bool {
+	if filepath.ToSlash(filepath.Clean(path)) != filepath.ToSlash(path) || !within(path, ix.Roots()) {
+		return false
+	}
+	st, done, err := ix.openStore()
+	if err != nil {
+		return false
+	}
+	defer done()
+	var found int
+	return st.db.QueryRow("SELECT 1 FROM files WHERE path=? AND "+indexedFile, path).Scan(&found) == nil
+}
+
 // ListFiles is the library browser query.
 func (ix *Indexer) ListFiles(kind, q string, limit, offset int) ([]FileRow, error) {
 	st, done, err := ix.openStore()
@@ -288,7 +380,7 @@ func (ix *Indexer) ListFiles(kind, q string, limit, offset int) ([]FileRow, erro
 		return nil, err
 	}
 	defer done()
-	return st.ListFiles(kind, q, limit, offset)
+	return st.ListFiles(ix.Roots(), kind, q, limit, offset)
 }
 
 // CountByKind powers the filter badges.
@@ -298,7 +390,8 @@ func (ix *Indexer) CountByKind() (map[string]int, error) {
 		return nil, err
 	}
 	defer done()
-	return st.CountByKind()
+	filter, args := libraryFilter(ix.Roots(), "", "")
+	return st.countByKind(filter, args...)
 }
 
 // CountFiles is the filtered manifest total for the library pager.
@@ -308,181 +401,30 @@ func (ix *Indexer) CountFiles(kind, q string) (int, error) {
 		return 0, err
 	}
 	defer done()
-	return st.CountFiles(kind, q)
+	return st.CountFiles(ix.Roots(), kind, q)
 }
 
-// Reindex kicks a background incremental scan; returns false if one is
-// already running.
-func (ix *Indexer) Reindex() bool {
-	if ix.running.Load() {
-		return false
+// Configure never starts a scan, including after a model switch.
+func (ix *Indexer) Configure(cfg embedcfg.Config) error {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	if err := embedcfg.Save(ix.cfgPath.Load().(string), cfg); err != nil {
+		return err
 	}
-	go ix.scan(context.Background())
-	return true
+	if ix.cancel != nil {
+		ix.progress.Phase = "stopping"
+		ix.cancel()
+	}
+	return nil
 }
 
-// Start launches the first scan shortly after boot and hourly refreshes.
-func (ix *Indexer) Start(ctx context.Context) {
-	go func() {
-		time.Sleep(5 * time.Second)
-		if ctx.Err() != nil {
-			return
-		}
-		ix.scan(ctx)
-	}()
-	go func() {
-		t := time.NewTicker(time.Hour)
-		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-				ix.scan(ctx)
-			}
-		}
-	}()
-}
-
-// scan walks the selected folders. The manifest (files table) is always
-// refreshed — the library browser works before any embedding model is
-// configured — while content vectors are only written when one is set.
-func (ix *Indexer) scan(ctx context.Context) {
-	if !ix.running.CompareAndSwap(false, true) {
-		return
+func (ix *Indexer) Stop() {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	if ix.cancel != nil {
+		ix.progress.Phase = "stopping"
+		ix.cancel()
 	}
-	defer ix.running.Store(false)
-
-	roots := ix.Roots()
-	if len(roots) == 0 {
-		ix.LastRun.Store(time.Now())
-		ix.Scans.Add(1)
-		return
-	}
-	cfg, modelOK := ix.Config()
-
-	st, done, err := ix.openStore()
-	if err != nil {
-		ix.LastErr.Store(err.Error())
-		return
-	}
-	defer done()
-
-	known, err := st.KnownMtimes()
-	if err != nil {
-		ix.LastErr.Store(err.Error())
-		return
-	}
-	knownFiles, err := st.KnownFilePaths()
-	if err != nil {
-		ix.LastErr.Store(err.Error())
-		return
-	}
-	seen := map[string]bool{} // paths seen this run
-	files := int64(0)
-	fail := func(err error) {
-		ix.LastErr.Store(err.Error())
-		ix.LastRun.Store(time.Now())
-		ix.Scans.Add(1)
-	}
-
-	var rootErrs []string
-	for _, root := range roots {
-		rootErr := ""
-		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-			if err != nil {
-				if path == root {
-					// the user picked this folder but the service account
-					// cannot read it — remember and try the TOS session
-					rootErr = err.Error()
-				}
-				return nil // unreadable entries are skipped, not fatal
-			}
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if d.IsDir() {
-				if skipDirs[d.Name()] || strings.HasPrefix(d.Name(), ".") {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			kind := classify(filepath.Ext(path))
-			if kind == "" || strings.HasPrefix(d.Name(), ".") {
-				return nil
-			}
-			info, err := d.Info()
-			if err != nil || info.Size() == 0 {
-				return nil
-			}
-			mt := info.ModTime().Unix()
-			seen[path] = true
-			files++
-			if old, ok := known[path]; ok && old == mt {
-				return nil // unchanged
-			}
-			chunks, err := ix.fileChunks(path, kind, d.Name(), info.Size())
-			if err != nil {
-				return nil // unreadable content degrades to manifest-only
-			}
-			if err := indexOne(ctx, st, cfg, modelOK, path, d.Name(), kind, info.Size(), mt, chunks); err != nil {
-				return err
-			}
-			return nil
-		})
-		if err != nil { // ctx cancelled or embed endpoint failed: stop this run
-			fail(err)
-			return
-		}
-		if rootErr == "" {
-			continue
-		}
-		// local read failed (TOS-managed volumes deny the service account):
-		// walk the same tree AS the delegated user through the TOS API
-		client, cerr := ix.sessionClient()
-		if cerr != nil {
-			rootErrs = append(rootErrs, fmt.Sprintf("%s: %s (no TOS session delegated)", root, rootErr))
-			continue
-		}
-		if aerr := ix.apiWalkRoot(ctx, st, cfg, modelOK, client, root, known, seen, &files); aerr != nil {
-			fail(aerr)
-			return
-		}
-	}
-
-	// drop entries whose files disappeared
-	var gone []string
-	for p := range known {
-		if !seen[p] {
-			gone = append(gone, p)
-		}
-	}
-	if err := st.DeletePaths(gone); err != nil {
-		fail(err)
-		return
-	}
-	var goneFiles []string
-	for p := range knownFiles {
-		if !seen[p] {
-			goneFiles = append(goneFiles, p)
-		}
-	}
-	if err := st.DeleteFilePaths(goneFiles); err != nil {
-		fail(err)
-		return
-	}
-
-	if n, err := st.Count(); err == nil {
-		ix.Chunks.Store(int64(n))
-	}
-	ix.Files.Store(files)
-	if len(rootErrs) > 0 && files == 0 {
-		ix.LastErr.Store("cannot read selected folders: " + strings.Join(rootErrs, "; "))
-	} else {
-		ix.LastErr.Store("")
-	}
-	ix.LastRun.Store(time.Now())
-	ix.Scans.Add(1)
 }
 
 // pdfText extracts the text layer of a text-based PDF; scanned PDFs and
@@ -524,20 +466,28 @@ func pdfTextData(data []byte) (txt string) {
 
 // fileChunks extracts the embeddable text of one local file: document bodies
 // (plain text or PDF text layer) or the bare name for media kinds.
-func (ix *Indexer) fileChunks(path, kind, name string, size int64) ([]string, error) {
+func fileChunks(ctx context.Context, path, kind, name string, size int64, client *tosbridge.Client) ([]string, error) {
+	read := func(limit int64) ([]byte, error) {
+		if client != nil {
+			return client.FMReadContext(ctx, path, limit)
+		}
+		return os.ReadFile(path)
+	}
 	var chunks []string
 	switch {
 	case kind == KindDocument && strings.ToLower(filepath.Ext(path)) == ".pdf":
 		if size <= maxPDFBytes {
-			if data, err := os.ReadFile(path); err == nil {
-				if txt := pdfTextData(data); txt != "" {
-					chunks = chunkText(txt)
-				}
+			data, err := read(maxPDFBytes)
+			if err != nil {
+				return nil, err
+			}
+			if txt := pdfTextData(data); txt != "" {
+				chunks = chunkText(txt)
 			}
 		}
 	case kind == KindDocument:
 		if size <= maxTextBytes {
-			data, err := os.ReadFile(path)
+			data, err := read(maxTextBytes)
 			if err != nil {
 				return nil, err
 			}
@@ -552,7 +502,7 @@ func (ix *Indexer) fileChunks(path, kind, name string, size int64) ([]string, er
 // indexOne writes the manifest row and, when a model is configured, the
 // content vectors for one file.
 func indexOne(ctx context.Context, st *Store, cfg embedcfg.Config, modelOK bool,
-	path, name, kind string, size, mt int64, chunks []string) error {
+	path, name, kind string, size, mt int64, chunks []string, media *string, advance func(int)) error {
 	if err := st.UpsertFiles([]FileRow{{
 		Path: path, Name: name, Kind: kind, Size: size, MTime: mt,
 	}}); err != nil {
@@ -561,6 +511,10 @@ func indexOne(ctx context.Context, st *Store, cfg embedcfg.Config, modelOK bool,
 	if !modelOK {
 		return nil
 	}
+	if len(chunks) == 0 {
+		return st.DeletePaths([]string{path})
+	}
+	batch := make([]Chunk, 0, len(chunks))
 	for start := 0; start < len(chunks); start += embedBatch {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -570,89 +524,21 @@ func indexOne(ctx context.Context, st *Store, cfg embedcfg.Config, modelOK bool,
 		if err != nil {
 			return err
 		}
-		batch := make([]Chunk, 0, end-start)
+
+		advance(end)
 		for i, v := range vecs {
 			batch = append(batch, Chunk{
 				Path: path, MTime: mt, Pos: start + i,
 				Text: chunks[start+i], Vec: v,
 			})
 		}
-		if err := st.UpsertPath(batch); err != nil {
-			return err
-		}
 	}
-	return nil
+	return st.replacePath(batch, media)
 }
 
 // skipFMName mirrors the local walk's skip rules for TOS listings.
 func skipFMName(name string) bool {
 	return strings.HasPrefix(name, ".") || name == "#recycle" || name == "@tmp"
-}
-
-// apiWalkRoot indexes a TOS-managed tree through the file manager API,
-// acting as the delegated user. Seen/known bookkeeping matches the local
-// walk so incremental scans and cleanup stay uniform.
-func (ix *Indexer) apiWalkRoot(ctx context.Context, st *Store, cfg embedcfg.Config,
-	modelOK bool, client *tosbridge.Client, root string,
-	known map[string]int64, seen map[string]bool, files *int64) error {
-	seen[root] = true
-	var walk func(dir string, depth int) error
-	walk = func(dir string, depth int) error {
-		if depth > 24 { // sanity cap against pathological trees
-			return nil
-		}
-		entries, err := client.FMList(dir, 200)
-		if err != nil {
-			return err
-		}
-		for _, e := range entries {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if e.Hidden || skipFMName(e.Name) {
-				continue
-			}
-			if e.IsDir {
-				if err := walk(e.Path, depth+1); err != nil {
-					return err
-				}
-				continue
-			}
-			kind := classify(filepath.Ext(e.Name))
-			if kind == "" || e.Size == 0 {
-				continue
-			}
-			seen[e.Path] = true
-			*files++
-			if old, ok := known[e.Path]; ok && old == e.MTime {
-				continue // unchanged
-			}
-			var chunks []string
-			switch {
-			case kind == KindDocument && strings.ToLower(filepath.Ext(e.Name)) == ".pdf":
-				if e.Size <= maxPDFBytes {
-					if data, err := client.FMRead(e.Path, maxPDFBytes); err == nil {
-						if txt := pdfTextData(data); txt != "" {
-							chunks = chunkText(txt)
-						}
-					}
-				}
-			case kind == KindDocument:
-				if e.Size <= maxTextBytes {
-					if data, err := client.FMRead(e.Path, maxTextBytes); err == nil {
-						chunks = chunkText(string(data))
-					}
-				}
-			default: // audio / video / image: name-level match only, for now
-				chunks = []string{strings.TrimSuffix(e.Name, filepath.Ext(e.Name))}
-			}
-			if err := indexOne(ctx, st, cfg, modelOK, e.Path, e.Name, kind, e.Size, e.MTime, chunks); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	return walk(root, 0)
 }
 
 // chunkText splits s into overlapping character windows on rune boundaries.

@@ -162,7 +162,7 @@ func serve(args []string) error {
 	// lifecycle), so stop cleanly on the first signal.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	ix.Start(ctx) // background semantic indexing
+	defer ix.Stop() // Indexing requires an explicit folder selection and start.
 	automation.NewScheduler(autoStore, runner).Start(ctx)
 	return srv.Run(ctx)
 }

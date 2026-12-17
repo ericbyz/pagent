@@ -7,6 +7,19 @@ import (
 	"testing"
 )
 
+func TestCorrectModelKeepsKeyOnlyAtSameEndpoint(t *testing.T) {
+	old := Provider{Name: "DeepSeek", BaseURL: "https://api.deepseek.com/v1", API: "openai-completions", Model: "invalid"}
+	next := old
+	next.Model = "deepseek-flash"
+	if !old.SameEndpoint(next) {
+		t.Fatal("correcting the model should preserve the key")
+	}
+	next.BaseURL = "https://other.example/v1"
+	if old.SameEndpoint(next) {
+		t.Fatal("must not reuse a key at another URL")
+	}
+}
+
 func TestLoadMissingReturnsZeroConfig(t *testing.T) {
 	c, err := Load(filepath.Join(t.TempDir(), "missing.json"))
 	if err != nil {

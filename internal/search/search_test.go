@@ -16,6 +16,92 @@ import (
 	"github.com/ericbyz/pagent/internal/library"
 )
 
+func TestModelChangeDoesNotReuseSameDimension(t *testing.T) {
+	tmp := t.TempDir()
+	root := writeTree(t)
+	lib := filepath.Join(tmp, "library.json")
+	saveRoots(t, lib, root)
+	cfg := filepath.Join(tmp, "embed.json")
+	emb := stubEmbeddings()
+	defer emb.Close()
+	set := func(model string) {
+		t.Helper()
+		if err := os.WriteFile(cfg, []byte(`{"base_url":"`+emb.URL+`","model":"`+model+`"}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	set("english")
+	ix := New(filepath.Join(tmp, "search.db"), cfg, lib, nil)
+	ctx := context.Background()
+	if err := ix.begin(ctx, ix.Roots(), false); err != nil {
+		t.Fatal(err)
+	}
+	before := ix.Status().Chunks
+	if before == 0 {
+		t.Fatal("no initial vectors")
+	}
+	set("multilingual")
+	if ix.Status().Chunks != 0 {
+		t.Fatal("old vectors counted as current")
+	}
+	if hits, err := ix.Query(ctx, "unrelated", 5); err != nil || len(hits) != 0 {
+		t.Fatalf("stale semantic result: %v %v", hits, err)
+	}
+	if hits, err := ix.Query(ctx, "30 days", 5); err != nil || len(hits) != 1 || hits[0].Match != "keyword" {
+		t.Fatalf("missing keyword result: %v %v", hits, err)
+	}
+	if err := ix.begin(ctx, ix.Roots(), false); err != nil {
+		t.Fatal(err)
+	}
+	if ix.Status().Chunks != before {
+		t.Fatal("unchanged files were not re-embedded")
+	}
+	if hits, err := ix.Query(ctx, "unrelated", 5); err != nil || len(hits) == 0 {
+		t.Fatal("new model is not searchable")
+	}
+}
+
+func TestHybridLongDocument(t *testing.T) {
+	root := t.TempDir()
+	tmp := t.TempDir()
+	name := filepath.Join(root, "long.txt")
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(os.WriteFile(name, []byte("ZX-742"+strings.Repeat("段落", chunkSize*embedBatch)+"ZX-999"), 0600))
+	lib := filepath.Join(tmp, "library.json")
+	saveRoots(t, lib, root)
+	emb := stubEmbeddings()
+	defer emb.Close()
+	cfg := filepath.Join(tmp, "embed.json")
+	check(os.WriteFile(cfg, []byte(`{"base_url":"`+emb.URL+`","model":"stub"}`), 0600))
+	ix := New(filepath.Join(tmp, "index.db"), cfg, lib, nil)
+	ctx := context.Background()
+	if err := ix.begin(ctx, ix.Roots(), false); err != nil {
+		t.Fatal(err)
+	}
+	if ix.Status().Chunks <= embedBatch {
+		t.Fatal("lost chunks across batches")
+	}
+	check(os.Remove(cfg))
+	for _, q := range []string{"zx-742", "ZX-999", "long.txt"} {
+		hits, err := ix.Query(ctx, q, 5)
+		check(err)
+		if len(hits) != 1 || hits[0].Path != name || (q == "zx-742" && hits[0].Part != 1) {
+			t.Fatalf("%s: %+v", q, hits)
+		}
+	}
+	saveRoots(t, lib, t.TempDir())
+	hits, err := ix.Query(ctx, "zx-742", 5)
+	check(err)
+	if len(hits) != 0 {
+		t.Fatal("returned deselected file")
+	}
+}
+
 func TestClassify(t *testing.T) {
 	cases := map[string]string{
 		"notes.md": KindDocument, "REPORT.PDF": KindDocument, "song.MP3": KindAudio,
@@ -103,32 +189,28 @@ func TestScanManifestWithoutModel(t *testing.T) {
 	saveRoots(t, libPath, root)
 
 	ix := New(filepath.Join(tmp, "search.db"), filepath.Join(tmp, "embed.cfg.json"), libPath, nil)
-	ix.Reindex()
+	if err := ix.StartFolders(ix.Roots()); err != nil {
+		t.Fatal(err)
+	}
 	waitForScan(t, ix, 0)
 
 	rows, err := ix.ListFiles("", "", 100, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := map[string]string{}
-	for _, r := range rows {
-		got[r.Name] = r.Kind
+	if len(rows) != 0 {
+		t.Fatalf("manifest-only files visible: %v", rows)
 	}
-	for name, want := range map[string]string{
-		"meeting-notes.md": KindDocument, "季度报告.txt": KindDocument,
-		"年度总结会议录音.mp3": KindAudio, "holiday-photo.jpg": KindImage,
-	} {
-		if got[name] != want {
-			t.Errorf("manifest[%q] = %q, want %q", name, got[name], want)
-		}
+	if n, err := ix.CountFiles("", ""); err != nil || n != 0 {
+		t.Fatalf("total %d: %v", n, err)
 	}
-	if _, ok := got["ignored-spreadsheet.xlsx"]; ok {
-		t.Error("xlsx should not be listed (unknown extension)")
+	if kinds, err := ix.CountByKind(); err != nil || len(kinds) != 0 {
+		t.Fatalf("badges %v: %v", kinds, err)
 	}
-	if _, ok := got[".hidden.txt"]; ok {
-		t.Error("dotfiles must be skipped")
+	if hits, err := ix.Query(context.Background(), "meeting-notes", 5); err != nil || len(hits) != 0 {
+		t.Fatalf("unindexed hits %v: %v", hits, err)
 	}
-	counts, _ := ix.CountByKind()
+	counts := ix.Status().Kinds
 	if counts[KindDocument] != 2 || counts[KindAudio] != 1 || counts[KindImage] != 1 {
 		t.Errorf("counts = %v", counts)
 	}
@@ -205,7 +287,9 @@ func TestScanViaTosSession(t *testing.T) {
 
 	ix := New(filepath.Join(tmp, "search.db"), cfgPath, libPath, nil)
 	ix.SetSessionPath(sessPath)
-	ix.Reindex()
+	if err := ix.StartFolders(ix.Roots()); err != nil {
+		t.Fatal(err)
+	}
 	waitForScan(t, ix, 0)
 
 	rows, err := ix.ListFiles("", "", 100, 0)
@@ -242,7 +326,9 @@ func TestScanEmbedsAndRemovesStale(t *testing.T) {
 		t.Fatal(err)
 	}
 	ix := New(filepath.Join(tmp, "search.db"), cfgPath, libPath, nil)
-	ix.Reindex()
+	if err := ix.StartFolders(ix.Roots()); err != nil {
+		t.Fatal(err)
+	}
 	waitForScan(t, ix, 0)
 
 	st, done, err := ix.openStore()
@@ -280,7 +366,9 @@ func TestScanEmbedsAndRemovesStale(t *testing.T) {
 		t.Fatal(err)
 	}
 	gen := ix.Scans.Load()
-	ix.Reindex()
+	if err := ix.StartFolders(ix.Roots()); err != nil {
+		t.Fatal(err)
+	}
 	waitForScan(t, ix, gen)
 	rows, _ := ix.ListFiles("", "", 100, 0)
 	for _, r := range rows {

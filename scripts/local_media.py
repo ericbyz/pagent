@@ -1,0 +1,132 @@
+"""Extract searchable text from one private, local media file. JSON on stdout."""
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parent
+sys.path[:0] = [str(ROOT / "runtime"), "/opt/pagent-embed/runtime"]
+THREADS = 1 if os.getenv("PAGENT_MEDIA_LOW_CPU") == "1" else 2
+os.environ.update(OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS=str(THREADS),
+                  OPENCV_IO_MAX_IMAGE_PIXELS="36000000")
+import numpy as np
+
+# Exclude playlists and external protocols. Input is a private staging file.
+INPUT = ["-protocol_whitelist", "file", "-format_whitelist",
+         "mov,matroska,webm,avi,mpeg,mpegts,flv,asf,wav,mp3,flac,aac,ogg,"
+         "image2,png_pipe,jpeg_pipe,webp_pipe,bmp_pipe,tiff_pipe,gif"]
+FFMPEG = ["/usr/bin/ffmpeg", "-nostdin", "-loglevel", "error", "-threads", str(THREADS)]
+
+
+def progress(stage, done=0, total=0):
+    if os.getenv("PAGENT_PROGRESS") == "1":
+        print(json.dumps(dict(stage=stage, done=done, total=total)), flush=True)
+
+
+def timestamp(seconds):
+    return f"{int(seconds)//60:02d}:{int(seconds)%60:02d}"
+
+
+def speech(path, duration):
+    total = math.ceil(duration / 25)
+    progress("speech", 0, total)
+    import sherpa_onnx
+    recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+        model=str(ROOT / "model.int8.onnx"), tokens=str(ROOT / "tokens.txt"),
+        language="auto", num_threads=THREADS, use_itn=True)
+    for start in range(0, math.ceil(duration), 25):
+        raw = subprocess.check_output(
+            FFMPEG + ["-ss", str(start)] + INPUT + ["-i", path, "-t", "25",
+            "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "-"], timeout=90)
+        if not raw:
+            progress("speech", start // 25 + 1, total)
+            continue
+        samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768
+        if np.max(np.abs(samples)) < 0.005:
+            progress("speech", start // 25 + 1, total)
+            continue
+        stream = recognizer.create_stream()
+        stream.accept_waveform(16000, samples)
+        recognizer.decode_stream(stream)
+        progress("speech", start // 25 + 1, total)
+        text = stream.result.text.strip()
+        if any(c.isalnum() for c in text):
+            yield f"[{timestamp(start)} 语音] {text}"
+
+
+def vision(path, video, duration):
+    stage = "video" if video else "image"
+    progress(stage)
+    import cv2
+    import onnxruntime as ort
+    from rapidocr_onnxruntime import RapidOCR
+    cv2.setNumThreads(1)
+    models = {}
+    if not video and (ROOT / "ocr" / "rec.onnx").is_file():
+        models = {"det_model_path": str(ROOT / "ocr/det.onnx"),
+                  "rec_model_path": str(ROOT / "ocr/rec.onnx"),
+                  "rec_keys_path": str(ROOT / "ocr/keys.txt")}
+    ocr = RapidOCR(intra_op_num_threads=THREADS, inter_op_num_threads=1, **models)
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = THREADS
+    opts.inter_op_num_threads = 1
+    model = ort.InferenceSession(str(ROOT / "mobilenet.onnx"), opts,
+                                 providers=["CPUExecutionProvider"])
+    labels = (ROOT / "labels.txt").read_text(encoding="utf8").splitlines()
+    seen = set()
+    interval = max(30, math.ceil(duration / 24))
+    frames = range(0, max(1, math.ceil(duration)), interval)
+    if video and duration < interval:
+        frames = [int(duration / 2)]
+    for i, start in enumerate(frames):
+        progress(stage, i, len(frames))
+        args = FFMPEG + (["-ss", str(start)] if video else []) + INPUT
+        raw = subprocess.check_output(args + ["-i", path, "-frames:v", "1",
+            "-vf", "scale=w='min(1280,iw)':h='min(1280,ih)':force_original_aspect_ratio=decrease",
+            "-threads", "1", "-f", "image2pipe", "-vcodec", "png", "-"], timeout=60)
+        if not raw and i:
+            progress(stage, i + 1, len(frames))
+            continue
+        image = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+        rows, _ = ocr(image)
+        text = " ".join(row[1] for row in rows or [] if row[2] >= 0.55)
+        tag = timestamp(start) + " " if video else ""
+        if text and text not in seen:
+            seen.add(text)
+            yield f"[{tag}文字] {text[:6000]}"
+        rgb = cv2.resize(image, (224, 224))[:, :, ::-1] / 255.
+        rgb = (rgb - [0.485, 0.456, 0.406]) / [0.229, 0.224, 0.225]
+        tensor = rgb.transpose(2, 0, 1)[None].astype(np.float32)
+        scores = model.run(None, {model.get_inputs()[0].name: tensor})[0].flatten()
+        probs = np.exp(scores - scores.max())
+        probs /= probs.sum()
+        names = [labels[i] for i in probs.argsort()[-3:][::-1] if probs[i] >= 0.12]
+        progress(stage, i + 1, len(frames))
+        if names and tuple(names) not in seen:
+            seen.add(tuple(names))
+            yield f"[{tag}画面推测] " + "、".join(names)
+
+
+def extract(kind, path):
+    if kind == "image":
+        return list(vision(path, False, 0))
+    progress("probe")
+    probe = subprocess.check_output(["/usr/bin/ffprobe", "-v", "error"] + INPUT +
+        ["-show_entries", "format=duration:stream=codec_type", "-of", "json", path], timeout=30)
+    info = json.loads(probe)
+    duration = float(info["format"]["duration"])
+    if not 0 < duration <= 3600:
+        raise ValueError("duration outside supported range")
+    output = []
+    if kind == "video":
+        output.extend(vision(path, True, duration))
+    if any(s["codec_type"] == "audio" for s in info["streams"]):
+        output.extend(speech(path, duration))
+    return output
+
+
+if __name__ == "__main__":
+    os.nice(10)
+    print(json.dumps(extract(sys.argv[1], sys.argv[2]), ensure_ascii=False))

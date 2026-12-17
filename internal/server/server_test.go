@@ -37,6 +37,24 @@ func get(t *testing.T, url string) (*http.Response, string) {
 	return resp, string(body[:n])
 }
 
+func TestChatInputBeforeModelSetup(t *testing.T) {
+	ts := newTestServer(t)
+	for input, want := range map[string]string{
+		`{"message":"  \t\n　"}`: "missing message",
+		`{"message":"你好"}`:      "no chat model configured",
+	} {
+		resp, err := http.Post(ts.URL+"/api/chat/prompt", "application/json", strings.NewReader(input))
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != 400 || !strings.Contains(string(body), want) {
+			t.Errorf("input %s: got %d %s (%v), want 400 including %q", input, resp.StatusCode, body, err, want)
+		}
+	}
+}
+
 func TestHealth(t *testing.T) {
 	ts := newTestServer(t)
 	resp, body := get(t, ts.URL+"/api/health")

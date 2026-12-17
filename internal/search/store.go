@@ -6,17 +6,23 @@
 package search
 
 import (
+	"context"
 	"database/sql"
 	"encoding/binary"
 	"errors"
 	"math"
+	"path/filepath"
+	"sort"
+	"strings"
+	"unicode"
 
 	_ "modernc.org/sqlite" // pure-Go driver (CGO_ENABLED=0 builds)
 )
 
 // Store is the SQLite-backed chunk index.
 type Store struct {
-	db *sql.DB
+	db    *sql.DB
+	model string
 }
 
 // Open opens (creating if needed) the index database and ensures the schema.
@@ -41,6 +47,10 @@ func Open(path string) (*Store, error) {
 			vec    BLOB NOT NULL
 		)`,
 		"CREATE INDEX IF NOT EXISTS idx_chunks_path ON chunks(path)",
+		"CREATE TABLE IF NOT EXISTS media_text (path TEXT PRIMARY KEY, mtime INTEGER NOT NULL, text TEXT NOT NULL)",
+		"CREATE TRIGGER IF NOT EXISTS cleanup_media AFTER DELETE ON chunks BEGIN DELETE FROM media_text WHERE path=OLD.path; END",
+		"CREATE TABLE IF NOT EXISTS file_models (path TEXT PRIMARY KEY, model TEXT NOT NULL)",
+		"CREATE TRIGGER IF NOT EXISTS cleanup_file_model AFTER DELETE ON chunks BEGIN DELETE FROM file_models WHERE path=OLD.path; END",
 		// library manifest: every recognized file in the selected folders,
 		// including media that has no text content to embed yet
 		`CREATE TABLE IF NOT EXISTS files (
@@ -91,6 +101,10 @@ type Chunk struct {
 
 // UpsertPath replaces every chunk of one file in a single transaction.
 func (s *Store) UpsertPath(chunks []Chunk) error {
+	return s.replacePath(chunks, nil)
+}
+
+func (s *Store) replacePath(chunks []Chunk, media *string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -99,6 +113,14 @@ func (s *Store) UpsertPath(chunks []Chunk) error {
 	if len(chunks) > 0 {
 		if _, err := tx.Exec("DELETE FROM chunks WHERE path = ?", chunks[0].Path); err != nil {
 			return err
+		}
+		if _, err := tx.Exec("INSERT OR REPLACE INTO file_models(path,model) VALUES(?,?)", chunks[0].Path, s.model); err != nil {
+			return err
+		}
+		if media != nil {
+			if _, err := tx.Exec("INSERT OR REPLACE INTO media_text(path,mtime,text) VALUES(?,?,?)", chunks[0].Path, chunks[0].MTime, *media); err != nil {
+				return err
+			}
 		}
 		for _, c := range chunks {
 			if _, err := tx.Exec(
@@ -198,19 +220,39 @@ func (s *Store) KnownFilePaths() (map[string]bool, error) {
 	return out, rows.Err()
 }
 
-// ListFiles answers the library browser: kind filter ("", = all), name
-// substring, newest first.
-func (s *Store) ListFiles(kind, q string, limit, offset int) ([]FileRow, error) {
-	sql := "SELECT path, name, kind, size, mtime FROM files WHERE 1=1"
-	args := []any{}
+// A scan may register a file before the first successful embedding, or
+// update its mtime before its replacement chunks are committed.
+const indexedFile = `EXISTS (SELECT 1 FROM chunks c WHERE c.path=files.path AND c.mtime=files.mtime)`
+
+func libraryFilter(roots []string, kind, q string) (string, []any) {
+	var args []any
+	var prefixes []string
+	for _, root := range roots {
+		prefix := strings.TrimRight(filepath.Clean(root), string(filepath.Separator)) + string(filepath.Separator)
+		if strings.HasPrefix(root, "/") {
+			prefix = filepath.ToSlash(prefix)
+		}
+		prefixes = append(prefixes, "instr(path, ?) = 1")
+		args = append(args, prefix)
+	}
+	if len(prefixes) == 0 {
+		return " WHERE 0", nil
+	}
+	filter := " WHERE " + indexedFile + " AND (" + strings.Join(prefixes, " OR ") + ")"
 	if kind != "" {
-		sql += " AND kind = ?"
+		filter += " AND kind=?"
 		args = append(args, kind)
 	}
 	if q != "" {
-		sql += " AND name LIKE ?"
-		args = append(args, "%"+q+"%")
+		filter += " AND instr(lower(name),lower(?))>0"
+		args = append(args, q)
 	}
+	return filter, args
+}
+
+func (s *Store) ListFiles(roots []string, kind, q string, limit, offset int) ([]FileRow, error) {
+	filter, args := libraryFilter(roots, kind, q)
+	sql := "SELECT path, name, kind, size, mtime FROM files" + filter
 	sql += " ORDER BY mtime DESC, path LIMIT ? OFFSET ?"
 	args = append(args, limit, offset)
 	rows, err := s.db.Query(sql, args...)
@@ -229,9 +271,9 @@ func (s *Store) ListFiles(kind, q string, limit, offset int) ([]FileRow, error) 
 	return out, rows.Err()
 }
 
-// CountByKind returns the manifest size per kind.
-func (s *Store) CountByKind() (map[string]int, error) {
-	rows, err := s.db.Query("SELECT kind, COUNT(*) FROM files GROUP BY kind")
+// countByKind supports both scan statistics and the filtered browser.
+func (s *Store) countByKind(filter string, args ...any) (map[string]int, error) {
+	rows, err := s.db.Query("SELECT kind, COUNT(*) FROM files"+filter+" GROUP BY kind", args...)
 	if err != nil {
 		return nil, err
 	}
@@ -250,25 +292,22 @@ func (s *Store) CountByKind() (map[string]int, error) {
 
 // CountFiles is the total for the same filter ListFiles uses, so the UI can
 // render a pager over big libraries.
-func (s *Store) CountFiles(kind, q string) (int, error) {
-	sql := "SELECT COUNT(*) FROM files WHERE 1=1"
-	args := []any{}
-	if kind != "" {
-		sql += " AND kind = ?"
-		args = append(args, kind)
-	}
-	if q != "" {
-		sql += " AND name LIKE ?"
-		args = append(args, "%"+q+"%")
-	}
+func (s *Store) CountFiles(roots []string, kind, q string) (int, error) {
+	filter, args := libraryFilter(roots, kind, q)
+	sql := "SELECT COUNT(*) FROM files" + filter
 	var n int
 	err := s.db.QueryRow(sql, args...).Scan(&n)
 	return n, err
 }
 
 // KnownMtimes returns path → (mtime, chunk count) for incremental scans.
-func (s *Store) KnownMtimes() (map[string]int64, error) {
-	rows, err := s.db.Query("SELECT path, mtime, COUNT(*) FROM chunks GROUP BY path")
+func (s *Store) KnownMtimes(media bool) (map[string]int64, error) {
+	query := "SELECT path, mtime, COUNT(*) FROM chunks JOIN file_models USING(path) WHERE model=?"
+	if media {
+		query += ` AND NOT EXISTS (SELECT 1 FROM files f WHERE f.path=chunks.path AND f.kind IN ('audio','image','video')
+   AND NOT EXISTS (SELECT 1 FROM media_text m WHERE m.path=f.path AND m.mtime=chunks.mtime))`
+	}
+	rows, err := s.db.Query(query+" GROUP BY path", s.model)
 	if err != nil {
 		return nil, err
 	}
@@ -289,12 +328,14 @@ func (s *Store) KnownMtimes() (map[string]int64, error) {
 // Count reports the number of indexed chunks.
 func (s *Store) Count() (int, error) {
 	var n int
-	err := s.db.QueryRow("SELECT COUNT(*) FROM chunks").Scan(&n)
+	err := s.db.QueryRow("SELECT COUNT(*) FROM chunks JOIN file_models USING(path) WHERE model=?", s.model).Scan(&n)
 	return n, err
 }
 
 // Hit is one search result.
 type Hit struct {
+	Part  int     `json:"part,omitempty"`
+	Match string  `json:"match,omitempty"`
 	Path  string  `json:"path"`
 	Score float64 `json:"score"`
 	Text  string  `json:"text"`
@@ -313,53 +354,133 @@ func (s *Store) Search(q []float32, k int) ([]Hit, error) {
 	if n == 0 {
 		return nil, ErrNoIndex
 	}
-	rows, err := s.db.Query("SELECT path, mtime, text, vec FROM chunks")
+	return s.hybrid(context.Background(), q, "", k, nil)
+}
+
+func compactPhrase(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsPunct(r) || unicode.IsSpace(r) {
+			return -1
+		}
+		return unicode.ToLower(r)
+	}, s)
+}
+
+// hybrid keeps one best passage per file and at most k candidates in memory.
+// Exact content matches outrank filenames, then semantic-only candidates.
+func (s *Store) hybrid(ctx context.Context, q []float32, query string, k int, roots []string) ([]Hit, error) {
+	return s.hybridIn(ctx, q, query, k, roots, "")
+}
+func (s *Store) hybridIn(ctx context.Context, q []float32, query string, k int, roots []string, kind string) ([]Hit, error) {
+	if k <= 0 {
+		return nil, nil
+	}
+	allowed := func(path string) bool {
+		if kind != "" && classify(filepath.Ext(path)) != kind {
+			return false
+		}
+		if query == "" {
+			return true
+		}
+		for _, root := range roots {
+			rel, err := filepath.Rel(root, path)
+			if err == nil && filepath.IsLocal(rel) {
+				return true
+			}
+		}
+		return false
+	}
+	var top []Hit
+	add := func(h Hit) {
+		if len(top) == k && h.Score <= top[k-1].Score {
+			return
+		}
+		if !allowed(h.Path) {
+			return
+		}
+		for i, v := range top {
+			if v.Path == h.Path {
+				if v.Score >= h.Score {
+					return
+				}
+				top = append(top[:i], top[i+1:]...)
+				break
+			}
+		}
+		i := sort.Search(len(top), func(i int) bool { return top[i].Score < h.Score })
+		top = append(top, Hit{})
+		copy(top[i+1:], top[i:])
+		top[i] = h
+		if len(top) > k {
+			top = top[:k]
+		}
+	}
+	needle := strings.ToLower(strings.TrimSpace(query))
+	phrase := compactPhrase(needle)
+	normalize := strings.ContainsFunc(phrase, func(r rune) bool { return unicode.Is(unicode.Han, r) }) && len([]rune(phrase)) >= 4
+	if needle != "" {
+		rows, err := s.db.QueryContext(ctx, "SELECT path,name,mtime FROM files WHERE "+indexedFile+" AND instr(lower(name),?)>0 ORDER BY mtime DESC", needle)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			h := Hit{Match: "filename", Score: 0.9}
+			if err := rows.Scan(&h.Path, &h.Text, &h.MTime); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			add(h)
+			if len(top) == k {
+				break
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	chunkSQL := "SELECT path,mtime,pos,text,CASE WHEN model=? THEN vec END FROM chunks LEFT JOIN file_models USING(path)"
+	if query != "" {
+		chunkSQL += " WHERE NOT EXISTS (SELECT 1 FROM files f WHERE f.path=chunks.path AND f.mtime<>chunks.mtime)"
+	}
+	rows, err := s.db.QueryContext(ctx, chunkSQL, s.model)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-
-	type scored struct {
-		path, text string
-		mtime      int64
-		score      float64
-	}
-	var top []scored
 	qn := vecNorm(q)
 	for rows.Next() {
-		var (
-			sc    scored
-			mtime int64
-			blob  []byte
-		)
-		if err := rows.Scan(&sc.path, &mtime, &sc.text, &blob); err != nil {
+		var h Hit
+		var blob []byte
+		if err := rows.Scan(&h.Path, &h.MTime, &h.Part, &h.Text, &blob); err != nil {
 			return nil, err
 		}
-		v := blobVec(blob)
-		if len(v) != len(q) {
-			continue // dimension drift after a model change; reindex fixes it
+		h.Part++
+		exact := needle != "" && strings.Contains(strings.ToLower(h.Text), needle)
+		if !exact && normalize {
+			exact = strings.Contains(compactPhrase(h.Text), phrase)
 		}
-		d := dot(q, v) / (qn * vecNorm(v))
-		sc.mtime, sc.score = mtime, float64(d)
-		top = append(top, sc)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	// partial insertion sort keeps k best
-	for i := 1; i < len(top); i++ {
-		for j := i; j > 0 && top[j].score > top[j-1].score; j-- {
-			top[j], top[j-1] = top[j-1], top[j]
+		if len(blob) == 4*len(q) && qn > 0 {
+			v := blobVec(blob)
+			if vn := vecNorm(v); vn > 0 {
+				h.Score = dot(q, v) / (qn * vn)
+			}
 		}
+		if exact {
+			h.Score = 0.95 + 0.05*max(0, h.Score)
+			h.Match = "keyword"
+		} else {
+			if qn == 0 || len(blob) != 4*len(q) {
+				continue
+			}
+			h.Match = "semantic"
+			if needle != "" {
+				h.Score *= 0.89
+			}
+		}
+		add(h)
 	}
-	if len(top) > k {
-		top = top[:k]
-	}
-	out := make([]Hit, 0, len(top))
-	for _, t := range top {
-		out = append(out, Hit{Path: t.path, Score: t.score, Text: t.text, MTime: t.mtime})
-	}
-	return out, nil
+	return top, rows.Err()
 }
 
 func dot(a, b []float32) float64 {

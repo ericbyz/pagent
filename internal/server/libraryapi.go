@@ -157,7 +157,7 @@ func fetchTosShares(client tosbridge.ClientAPI) ([]tosShare, error) {
 }
 
 // handleLibraryPutRoots saves the selection, syncs the agent fence (the
-// picked trees become readable read-only) and reindexes in the background.
+// picked trees become readable read-only). Indexing is always manual.
 func (s *Server) handleLibraryPutRoots(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Paths []string `json:"paths"`
@@ -187,11 +187,10 @@ func (s *Server) handleLibraryPutRoots(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.syncFence(clean)
-	started := false
 	if s.search != nil {
-		started = s.search.Reindex()
+		s.search.Stop()
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "reindexing": started})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "reindexing": false})
 }
 
 // syncFence rebuilds the agent file fence: config roots + the library
@@ -237,18 +236,14 @@ func (s *Server) handleLibraryList(w http.ResponseWriter, r *http.Request) {
 			offset = n
 		}
 	}
-	files, err := s.search.ListFiles(kind, q.Get("q"), limit, offset)
+	files, counts, total, err := s.search.Browse(q.Get("root"), kind, q.Get("q"), limit, offset)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		code := http.StatusInternalServerError
+		if err == search.ErrLibraryRoot {
+			code = http.StatusBadRequest
+		}
+		writeJSON(w, code, map[string]string{"error": err.Error()})
 		return
-	}
-	total, err := s.search.CountFiles(kind, q.Get("q"))
-	if err != nil {
-		total = len(files)
-	}
-	counts, err := s.search.CountByKind()
-	if err != nil {
-		counts = map[string]int{}
 	}
 	// surface a scan problem without failing the listing
 	status := s.search.Status()

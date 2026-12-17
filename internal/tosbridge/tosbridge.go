@@ -141,7 +141,7 @@ func (c *Client) csrf() string { return c.cookies["X-Csrf-Token"] }
 
 func (c *Client) url(path string) string { return c.base + path }
 
-func (c *Client) do(req *http.Request) (*http.Response, []byte, error) {
+func (c *Client) send(req *http.Request) (*http.Response, error) {
 	req.Header.Set("X-Requested-With", "XMLHttpRequest")
 	if tok := c.csrf(); tok != "" {
 		req.Header.Set("X-Csrf-Token", tok)
@@ -154,11 +154,18 @@ func (c *Client) do(req *http.Request) (*http.Response, []byte, error) {
 		req.Header.Set("Cookie", strings.Join(pairs, "; "))
 	}
 	resp, err := c.http.Do(req)
+	if err == nil {
+		c.storeCookies(resp)
+	}
+	return resp, err
+}
+
+func (c *Client) do(req *http.Request) (*http.Response, []byte, error) {
+	resp, err := c.send(req)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer resp.Body.Close()
-	c.storeCookies(resp)
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	return resp, raw, err
 }

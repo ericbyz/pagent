@@ -1,0 +1,22 @@
+[Unit]
+Description=Pagent local BGE embeddings
+After=network.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=pagent-embed
+WorkingDirectory=/opt/pagent-embed
+Environment=PYTHONPATH=/opt/pagent-embed/runtime
+Environment=OPENBLAS_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false
+ExecStart=/usr/bin/python3 -Bs /opt/pagent-embed/local_embed.py
+Restart=on-failure
+Nice=10
+MemoryMax=640M
+CPUQuota=170%
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
