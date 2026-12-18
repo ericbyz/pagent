@@ -28,6 +28,19 @@ def progress(stage, done=0, total=0):
         print(json.dumps(dict(stage=stage, done=done, total=total)), flush=True)
 
 
+# PAGENT_STRUCTURED=1 (set by the V2 host) additionally emits one
+# {"annotations": [...]} object before the final text array, preserving the
+# confidences the display lines drop. Legacy hosts never set it and only
+# read the final array, so the protocol stays backward compatible.
+STRUCTURED = os.getenv("PAGENT_STRUCTURED") == "1"
+ANNOTATIONS = []
+
+
+def record(entry):
+    if STRUCTURED:
+        ANNOTATIONS.append(entry)
+
+
 def timestamp(seconds):
     return f"{int(seconds)//60:02d}:{int(seconds)%60:02d}"
 
@@ -56,6 +69,7 @@ def speech(path, duration):
         progress("speech", start // 25 + 1, total)
         text = stream.result.text.strip()
         if any(c.isalnum() for c in text):
+            record({"task": "asr", "start": start, "text": text})
             yield f"[{timestamp(start)} 语音] {text}"
 
 
@@ -96,10 +110,13 @@ def vision(path, video, duration):
             continue
         image = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
         rows, _ = ocr(image)
-        text = " ".join(row[1] for row in rows or [] if row[2] >= 0.55)
+        keep = [row for row in rows or [] if row[2] >= 0.55]
+        text = " ".join(row[1] for row in keep)
         tag = timestamp(start) + " " if video else ""
         if text and text not in seen:
             seen.add(text)
+            record({"task": "ocr", "start": start, "text": text[:6000],
+                    "confidence": round(sum(row[2] for row in keep) / len(keep), 3)})
             yield f"[{tag}文字] {text[:6000]}"
         rgb = cv2.resize(image, (224, 224))[:, :, ::-1] / 255.
         rgb = (rgb - [0.485, 0.456, 0.406]) / [0.229, 0.224, 0.225]
@@ -107,10 +124,14 @@ def vision(path, video, duration):
         scores = model.run(None, {model.get_inputs()[0].name: tensor})[0].flatten()
         probs = np.exp(scores - scores.max())
         probs /= probs.sum()
-        names = [labels[i] for i in probs.argsort()[-3:][::-1] if probs[i] >= 0.12]
+        order = probs.argsort()[-3:][::-1]
+        names = [labels[i] for i in order if probs[i] >= 0.12]
         progress(stage, i + 1, len(frames))
         if names and tuple(names) not in seen:
             seen.add(tuple(names))
+            record({"task": "image_classification", "start": start,
+                    "labels": [{"label": labels[i], "confidence": round(float(probs[i]), 3)}
+                               for i in order if probs[i] >= 0.12]})
             yield f"[{tag}画面推测] " + "、".join(names)
 
 
@@ -140,4 +161,7 @@ def extract(kind, path):
 
 if __name__ == "__main__":
     os.nice(10)
-    print(json.dumps(extract(sys.argv[1], sys.argv[2]), ensure_ascii=False))
+    out = extract(sys.argv[1], sys.argv[2])
+    if STRUCTURED:
+        print(json.dumps({"annotations": ANNOTATIONS}, ensure_ascii=False), flush=True)
+    print(json.dumps(out, ensure_ascii=False))

@@ -2,19 +2,17 @@ package search
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/ericbyz/pagent/internal/media"
 )
 
-const mediaWorker = "/opt/pagent-media/local_media.py"
-const maxMediaBytes = 1 << 30
+// maxMediaBytes caps staged media; enforced inside media.Extract.
+const maxMediaBytes = media.MaxBytes
 
 func (ix *Indexer) MediaReady() bool {
 	cfg, ok := ix.Config()
@@ -25,7 +23,7 @@ func mediaAvailable(base string) bool {
 	if strings.TrimRight(base, "/") != "http://127.0.0.1:18261/v1" {
 		return false
 	}
-	for _, path := range []string{mediaWorker, "/usr/bin/ffmpeg", "/usr/bin/ffprobe", "/usr/bin/python3"} {
+	for _, path := range []string{media.WorkerPath, "/usr/bin/ffmpeg", "/usr/bin/ffprobe", "/usr/bin/python3"} {
 		if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
 			return false
 		}
@@ -35,95 +33,26 @@ func mediaAvailable(base string) bool {
 
 // Stage only one file, with a private name. The decoder never receives
 // NAS credentials, user-controlled input URLs or access to an HTTP server.
-func (ix *Indexer) extractMedia(ctx context.Context, f taskFile, lowCPU bool) (string, error) {
-	update := func(step MediaStep) {
+// Returns the structured worker result (display lines + annotations).
+func (ix *Indexer) extractMedia(ctx context.Context, f taskFile, lowCPU bool) (media.Result, error) {
+	update := func(step media.Step) {
 		ix.mu.Lock()
 		defer ix.mu.Unlock()
-		if step.Stage != "" {
-			step.started = ix.progress.Step.started
-			if step.Stage != ix.progress.Step.Stage {
-				step.started = time.Now()
-			}
+		started := ix.progress.Step.started
+		if step.Stage != "" && step.Stage != ix.progress.Step.Stage {
+			started = time.Now()
 		}
-		ix.progress.Step = step
-	}
-	update(MediaStep{Stage: "read"})
-	defer update(MediaStep{})
-	if f.Size > maxMediaBytes {
-		return "", errors.New("媒体文件超过 1 GiB")
-	}
-	ctx, cancel := context.WithTimeout(ctx, 45*time.Minute)
-	defer cancel()
-	var input io.ReadCloser
-	var err error
-	if f.client != nil {
-		input, err = f.client.OpenFile(ctx, f.Path)
-	} else {
-		input, err = os.Open(f.Path)
-	}
-	if err != nil {
-		return "", err
-	}
-	defer input.Close()
-	tmp, err := os.CreateTemp(filepath.Dir(ix.storePath), ".media-*"+filepath.Ext(f.Name))
-	if err != nil {
-		return "", err
-	}
-	defer os.Remove(tmp.Name())
-	n, err := io.Copy(tmp, io.LimitReader(input, f.Size+1))
-	closeErr := tmp.Close()
-	if err != nil {
-		return "", err
-	}
-	if closeErr != nil {
-		return "", closeErr
-	}
-	if n != f.Size {
-		return "", errors.New("媒体文件大小发生变化")
-	}
-	cmd := exec.CommandContext(ctx, "/usr/bin/python3", "-IB", mediaWorker, f.Kind, tmp.Name())
-	cmd.Env = []string{"PATH=/usr/bin:/bin", "LC_ALL=C.UTF-8", "PAGENT_PROGRESS=1"}
-	if lowCPU {
-		cmd.Env = append(cmd.Env, "PAGENT_MEDIA_LOW_CPU=1")
-	}
-	cmd.WaitDelay = 2 * time.Second
-	pipe, err := cmd.StdoutPipe()
-	if err != nil {
-		return "", err
-	}
-	if err = cmd.Start(); err != nil {
-		return "", err
-	}
-	text, parseErr := readMedia(pipe, update)
-	if parseErr != nil {
-		cancel()
-	}
-	if err = cmd.Wait(); err != nil {
-		return "", fmt.Errorf("媒体解码或识别失败: %w", err)
-	}
-	return text, parseErr
-}
-
-func readMedia(r io.Reader, update func(MediaStep)) (string, error) {
-	dec := json.NewDecoder(r)
-	for {
-		var data json.RawMessage
-		if err := dec.Decode(&data); err != nil {
-			return "", err
+		ix.progress.Step = MediaStep{
+			Elapsed: step.Elapsed, Stage: step.Stage, Done: step.Done, Total: step.Total,
+			started: started,
 		}
-		if data[0] == '[' {
-			var parts []string
-			if err := json.Unmarshal(data, &parts); err != nil {
-				return "", err
-			}
-			return strings.Join(parts, "\n"), nil
-		}
-		var step MediaStep
-		if err := json.Unmarshal(data, &step); err != nil {
-			return "", err
-		}
-		update(step)
 	}
+	update(media.Step{Stage: "read"})
+	defer update(media.Step{})
+	return media.Extract(ctx, media.ExtractOptions{
+		Kind: f.Kind, Path: f.Path, Name: f.Name, Size: f.Size,
+		StageDir: filepath.Dir(ix.storePath), LowCPU: lowCPU,
+	}, update)
 }
 
 type MediaModel struct {
@@ -133,7 +62,7 @@ type MediaModel struct {
 }
 
 func mediaModels() []MediaModel {
-	return modelInventory(filepath.Dir(mediaWorker))
+	return modelInventory(filepath.Dir(media.WorkerPath))
 }
 
 func modelInventory(dir string) []MediaModel {

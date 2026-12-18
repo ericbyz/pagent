@@ -21,7 +21,9 @@ import (
 	"time"
 
 	"github.com/ericbyz/pagent/internal/embedcfg"
+	"github.com/ericbyz/pagent/internal/jobs"
 	"github.com/ericbyz/pagent/internal/library"
+	"github.com/ericbyz/pagent/internal/media"
 	"github.com/ericbyz/pagent/internal/tosbridge"
 	"github.com/ledongthuc/pdf"
 )
@@ -117,6 +119,12 @@ type Indexer struct {
 	Scans                    atomic.Int64 // completed scan runs (test synchronization)
 
 	sessionPath atomic.Value // string: tos.session.json (delegated login)
+
+	jobStore *jobs.Store // V2 job persistence (nil = in-memory only)
+	jobID    string      // current run's job id (jobStore != nil), under mu
+
+	// mediaSink persists structured worker results (V2 M04); nil = skip
+	mediaSink func(path, kind string, size, mtime int64, res media.Result)
 
 	logger *slog.Logger
 
@@ -443,6 +451,12 @@ func (ix *Indexer) Stop() {
 	if ix.cancel != nil {
 		ix.progress.Phase = "stopping"
 		ix.cancel()
+	}
+	// keep the durable job row consistent with the in-memory stop
+	if ix.jobStore != nil && ix.jobID != "" {
+		if err := ix.jobStore.RequestCancel(ix.jobID); err != nil {
+			ix.logger.Warn("jobs: request cancel", "job", ix.jobID, "err", err)
+		}
 	}
 }
 

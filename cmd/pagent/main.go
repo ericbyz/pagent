@@ -20,9 +20,15 @@ import (
 	"time"
 
 	"github.com/ericbyz/pagent/internal/agent"
+	"github.com/ericbyz/pagent/internal/ai"
 	"github.com/ericbyz/pagent/internal/automation"
 	"github.com/ericbyz/pagent/internal/config"
+	"github.com/ericbyz/pagent/internal/db"
+	"github.com/ericbyz/pagent/internal/embedcfg"
+	"github.com/ericbyz/pagent/internal/jobs"
 	"github.com/ericbyz/pagent/internal/library"
+	"github.com/ericbyz/pagent/internal/media"
+	modelreg "github.com/ericbyz/pagent/internal/model"
 	"github.com/ericbyz/pagent/internal/modelcfg"
 	"github.com/ericbyz/pagent/internal/nasfs"
 	"github.com/ericbyz/pagent/internal/search"
@@ -140,6 +146,64 @@ func serve(args []string) error {
 	srv.SetLibraryPath(filepath.Join(cfg.DataDir, "library.json"))
 	srv.SetSessionPath(filepath.Join(cfg.DataDir, "tos.session.json"))
 
+	// V2 model registry (docs/architecture-v2.md §3): migrate the schema,
+	// import the current embedding settings and expose /api/ai/*. The old
+	// search path keeps working untouched — the registry is additive.
+	searchDB := filepath.Join(cfg.DataDir, "search.db")
+	if err := db.Migrate(searchDB); err != nil {
+		return fmt.Errorf("schema migrate: %w", err)
+	}
+	reg, err := modelreg.Open(searchDB)
+	if err != nil {
+		return fmt.Errorf("model registry: %w", err)
+	}
+	defer reg.Close()
+	aiMgr := ai.NewManager(reg)
+	embedCfg, _ := embedcfg.Load(filepath.Join(cfg.DataDir, "embed.cfg.json"))
+	aiMgr.SetInstalledProbe(server.LocalEmbedProbe(embedCfg.BaseURL))
+	if err := aiMgr.SyncEmbeddingConfig(context.Background(), embedCfg); err != nil {
+		logger.Warn("ai: embedding config import skipped", "err", err)
+	}
+	srv.SetAI(aiMgr)
+
+	// V2 job scheduler persistence (docs/architecture-v2.md §4): the
+	// indexer records runs in ai_jobs, so restarts resume interrupted
+	// scans and history is queryable via /api/jobs.
+	jobStore, err := jobs.Open(searchDB)
+	if err != nil {
+		return fmt.Errorf("job store: %w", err)
+	}
+	defer jobStore.Close()
+	ix.SetJobStore(jobStore)
+	srv.SetJobs(jobStore)
+
+	// V2 media manager (docs/architecture-v2.md §5): structured worker
+	// results land in media_assets/annotations/tags; uploads enqueue
+	// media.analyze jobs; the generic scheduler runs them (reindex stays
+	// indexer-driven via the claim whitelist).
+	mediaStore, err := media.Open(searchDB)
+	if err != nil {
+		return fmt.Errorf("media store: %w", err)
+	}
+	defer mediaStore.Close()
+	analyzer := &media.Analyzer{Store: mediaStore, StageDir: cfg.WorkDir, Logger: logger}
+	ix.SetMediaSink(func(path, kind string, size, mtime int64, res media.Result) {
+		if err := mediaStore.Record(path, kind, size, mtime, res, media.Fingerprints()); err != nil {
+			logger.Warn("media: annotation record", "path", path, "err", err)
+		}
+	})
+	srv.SetMedia(mediaStore, func(path, kind, name string, size, mtime int64, lowCPU bool) (string, error) {
+		return media.SubmitAnalyze(jobStore, path, kind, name, size, mtime, lowCPU)
+	})
+	sched := jobs.NewScheduler(jobStore, jobs.ExecutorFunc(func(ctx context.Context, j jobs.Job, js *jobs.Store) error {
+		if j.Type == media.AnalyzeJobType {
+			return analyzer.Execute(ctx, j, js)
+		}
+		return fmt.Errorf("jobs: no executor for %s", j.Type)
+	}), logger)
+	sched.ClaimTypes = []string{media.AnalyzeJobType} // reindex stays indexer-driven
+	defer func() { /* scheduler exits with the process context below */ }()
+
 	// scheduled agent prompts (Settings → 自动化): run due tasks on start
 	// and every minute afterwards.
 	autoStore := automation.NewStore(filepath.Join(cfg.DataDir, "automations.json"))
@@ -170,6 +234,9 @@ func serve(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	defer ix.Stop() // Indexing requires an explicit folder selection and start.
+	// resume reindex runs interrupted by the previous shutdown (V2 M03)
+	go ix.ResumeInterrupted()
+	go sched.Run(ctx)
 	manager.StartIdleReaper(ctx)
 	automation.NewScheduler(autoStore, runner).Start(ctx)
 	return srv.Run(ctx)

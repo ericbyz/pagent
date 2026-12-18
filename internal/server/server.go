@@ -18,8 +18,11 @@ import (
 	"time"
 
 	"github.com/ericbyz/pagent/internal/agent"
+	"github.com/ericbyz/pagent/internal/ai"
 	"github.com/ericbyz/pagent/internal/automation"
 	"github.com/ericbyz/pagent/internal/config"
+	"github.com/ericbyz/pagent/internal/jobs"
+	"github.com/ericbyz/pagent/internal/media"
 	"github.com/ericbyz/pagent/internal/nasfs"
 	"github.com/ericbyz/pagent/internal/policy"
 	"github.com/ericbyz/pagent/internal/search"
@@ -45,6 +48,17 @@ type Server struct {
 	sessionPath string
 	// uiPrefsPath archives the UI language so the agent matches it
 	uiPrefsPath string
+
+	// AI manager (V2 Model Registry; nil in minimal deployments)
+	aiMgr *ai.Manager
+	log   *slog.Logger
+
+	// V2 job scheduler persistence (nil in minimal deployments)
+	jobsStore *jobs.Store
+
+	// V2 media manager (nil in minimal deployments)
+	mediaStore  *media.Store
+	mediaSubmit func(path, kind, name string, size, mtime int64, lowCPU bool) (string, error)
 
 	// stopCh is closed when the process begins shutting down; SSE handlers
 	// watch it so http.Server.Shutdown does not block on their open streams
@@ -100,6 +114,7 @@ func New(cfg config.Config, logger *slog.Logger, assets fs.FS, manager *agent.Ma
 	}
 	s := &Server{
 		cfg:         cfg,
+		log:         logger,
 		manager:     manager,
 		modelPath:   cfg.ModelPath,
 		nas:         nas,
@@ -138,6 +153,9 @@ func New(cfg config.Config, logger *slog.Logger, assets fs.FS, manager *agent.Ma
 	s.registerChatRoutes(mux)
 	s.registerSearchRoutes(mux)
 	s.registerLibraryRoutes(mux)
+	s.registerAIRoutes(mux)
+	s.registerJobsRoutes(mux)
+	s.registerMediaRoutes(mux)
 	mux.HandleFunc("GET /api/ui-prefs", s.handleGetUiPrefs)
 	mux.HandleFunc("PUT /api/ui-prefs", s.handlePutUiPrefs)
 	// Unknown API routes answer with JSON, not with the SPA shell.

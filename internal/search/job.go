@@ -278,6 +278,19 @@ func (ix *Indexer) begin(ctx context.Context, paths []string, async bool) error 
 	return ix.start(ctx, paths, async, MediaOptions{})
 }
 func (ix *Indexer) start(ctx context.Context, paths []string, async bool, opts MediaOptions) error {
+	tr, existing, err := ix.beginJob(paths, opts) // nil without a job store
+	if err != nil {
+		return err
+	}
+	if existing {
+		return errors.New("已有相同范围的索引任务在排队或运行中")
+	}
+	return ix.startWith(ctx, paths, async, opts, tr)
+}
+
+// startWith is the run entry with an optional job tracker (V2 M03); tr
+// may be nil, which keeps the legacy in-memory-only behavior.
+func (ix *Indexer) startWith(ctx context.Context, paths []string, async bool, opts MediaOptions, tr *jobTracker) error {
 	ix.mu.Lock()
 	if ix.running.Load() {
 		ix.mu.Unlock()
@@ -289,9 +302,15 @@ func (ix *Indexer) start(ctx context.Context, paths []string, async bool, opts M
 	ix.running.Store(true)
 	ix.LastErr.Store("")
 	ix.progress = Progress{Phase: "discovering", LowCPU: opts.LowCPU, Media: opts.Enabled, Paths: append([]string(nil), paths...)}
+	if tr != nil {
+		ix.jobID = tr.id
+	} else {
+		ix.jobID = ""
+	}
 	ix.mu.Unlock()
 	run := func() {
-		err := ix.process(ctx, paths, opts)
+		err := ix.process(ctx, paths, opts, tr)
+		tr.finish(ctx, err)
 		ix.mu.Lock()
 		defer ix.mu.Unlock()
 		ix.progress.Current = ""
@@ -308,6 +327,7 @@ func (ix *Indexer) start(ctx context.Context, paths []string, async bool, opts M
 		}
 		cancel()
 		ix.cancel = nil
+		ix.jobID = ""
 		ix.running.Store(false)
 		ix.LastRun.Store(time.Now())
 		ix.Scans.Add(1)
@@ -342,7 +362,7 @@ func (f taskFile) work(modelOK bool) int64 {
 	return max(int64(1), (sz+typicalBytes-1)/typicalBytes)
 }
 
-func (ix *Indexer) process(ctx context.Context, paths []string, opts MediaOptions) error {
+func (ix *Indexer) process(ctx context.Context, paths []string, opts MediaOptions, tr *jobTracker) error {
 	media := opts.Enabled
 	cfg, modelOK := ix.Config()
 	if media && (!modelOK || !mediaAvailable(cfg.BaseURL)) {
@@ -479,6 +499,7 @@ func (ix *Indexer) process(ctx context.Context, paths []string, opts MediaOption
 		}
 	}
 	sort.SliceStable(queue, func(i, j int) bool { return queue[i].Size < queue[j].Size })
+	tr.discovered(queue)
 	var total int64
 	for _, f := range queue {
 		total += f.work(modelOK)
@@ -495,6 +516,7 @@ func (ix *Indexer) process(ctx context.Context, paths []string, opts MediaOption
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		tr.beat()
 		ix.mu.Lock()
 		ix.progress.Current = f.Path
 		ix.progress.Parts, ix.progress.PartsDone = 0, 0
@@ -517,14 +539,18 @@ func (ix *Indexer) process(ctx context.Context, paths []string, opts MediaOption
 				}
 				chunks, readErr = fileChunks(ctx, f.Path, f.Kind, f.Name, f.Size, f.client)
 				if media && f.Kind != KindDocument {
-					text, err := ix.extractMedia(ctx, f, opts.LowCPU)
+					res, err := ix.extractMedia(ctx, f, opts.LowCPU)
 					if err != nil {
 						readErr = err
 					} else {
+						text := res.Text()
 						transcript = &text
 						if text != "" {
 							chunks = append(chunks, chunkText(text)...)
 						}
+						// structured annotations land in the V2 media store
+						// (best-effort; indexing must not depend on it)
+						ix.mediaSink(f.Path, f.Kind, f.Size, f.MTime, res)
 					}
 				}
 			}
@@ -555,10 +581,18 @@ func (ix *Indexer) process(ctx context.Context, paths []string, opts MediaOption
 		if readErr != nil {
 			ix.progress.Failed++
 			ix.progress.LastFailure = f.Name + " · " + readErr.Error()
+			tr.itemFailed(f.Path, readErr)
 		} else if transcript != nil {
 			ix.progress.MediaDone++
 			if *transcript == "" {
 				ix.progress.MediaEmpty++
+			}
+		}
+		if readErr == nil {
+			if transcript != nil {
+				tr.itemDone(f.Path, "media")
+			} else {
+				tr.itemDone(f.Path, "indexed")
 			}
 		}
 		ix.mu.Unlock()

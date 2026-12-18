@@ -187,6 +187,9 @@ func (s *Server) handlePutEmbed(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	// keep the V2 registry in step with the settings change (provider
+	// endpoint + default binding); failure is logged, not fatal
+	s.aiSyncEmbed(r.Context())
 
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "reindexing": false})
 }

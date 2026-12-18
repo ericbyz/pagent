@@ -213,6 +213,8 @@ func (s *Server) registerFSRoutes(mux *http.ServeMux) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
+		// answer immediately; media analysis runs as a background job (V2 §6.2)
+		s.maybeAnalyzeUpload(target, int64(len(data)))
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "size": len(data)})
 	})
 	mux.HandleFunc("GET /api/fs/search", s.fsHandlerGet(func(svc *nasfs.Service, r *http.Request) (any, error) {

@@ -92,17 +92,3 @@ func TestDeviceMedia(t *testing.T) {
 		t.Fatal("unchanged media should be skipped")
 	}
 }
-
-func TestWorkerStream(t *testing.T) {
-	var steps []MediaStep
-	update := func(s MediaStep) { steps = append(steps, s) }
-	got, err := readMedia(strings.NewReader(`{"stage":"video","done":0,"total":2}
-{"stage":"speech","done":1,"total":1}
-["a","b"]`), update)
-	if err != nil || got != "a\nb" || len(steps) != 2 || steps[1].Done != 1 {
-		t.Fatal(got, steps, err)
-	}
-	if _, err = readMedia(strings.NewReader("{}"), update); err == nil {
-		t.Fatal("accepted truncated stream")
-	}
-}
