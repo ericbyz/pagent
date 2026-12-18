@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -360,4 +361,73 @@ func TestIndexedLibraryRemoteAccess(t *testing.T) {
 	}
 	check("/api/library", 200, `"total":0`)
 	check("/api/fs/read?path="+url.QueryEscape(path), 400, "error")
+}
+
+// Q-2 + share picker pagination: many shares page and filter server-side.
+func TestLibraryRootsPagination(t *testing.T) {
+	var rows []string
+	for i := 1; i <= 7; i++ {
+		rows = append(rows, fmt.Sprintf(
+			`{"folder_name":"share-%02d","mnt_path":"/Volume1/share-%02d","hidden":0,"ecryptfs":0}`, i, i))
+	}
+	folders := `{"is_login":true,"code":true,"data":[` + strings.Join(rows, ",") + `]}`
+	tos := fakeTOS(t, folders)
+	ts, _, nas := newLibraryServer(t, tos.URL)
+	_ = nas
+
+	get := func(qs string) (int, []tosShare, int) {
+		resp, err := ts.Client().Get(ts.URL + "/api/library/roots" + qs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out struct {
+			Shares []tosShare `json:"shares"`
+			Total  int        `json:"total"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode, out.Shares, out.Total
+	}
+
+	// legacy call without limit: full list
+	code, shares, total := get("")
+	if code != 200 || total != 7 || len(shares) != 7 {
+		t.Fatalf("full list: code=%d total=%d len=%d", code, total, len(shares))
+	}
+	// first page
+	code, shares, total = get("?limit=3&offset=0")
+	if code != 200 || total != 7 || len(shares) != 3 || shares[0].Name != "share-01" {
+		t.Fatalf("page 1: code=%d total=%d len=%d first=%s", code, total, len(shares), shares[0].Name)
+	}
+	// second page
+	code, shares, _ = get("?limit=3&offset=3")
+	if len(shares) != 3 || shares[0].Name != "share-04" {
+		t.Fatalf("page 2: len=%d first=%s", len(shares), shares[0].Name)
+	}
+	// last (short) page
+	code, shares, _ = get("?limit=3&offset=6")
+	if len(shares) != 1 || shares[0].Name != "share-07" {
+		t.Fatalf("last page: len=%d first=%s", len(shares), shares[0].Name)
+	}
+	// out-of-range offset clamps to the start
+	_, shares, _ = get("?limit=3&offset=99")
+	if len(shares) != 3 || shares[0].Name != "share-01" {
+		t.Fatalf("offset clamp: %+v", shares)
+	}
+	// name filter composes with pagination
+	_, shares, total = get("?q=share-0&limit=2")
+	if total != 7 || len(shares) != 2 {
+		t.Fatalf("filter page: total=%d len=%d", total, len(shares))
+	}
+	_, shares, total = get("?q=07")
+	if total != 1 || len(shares) != 1 || shares[0].Name != "share-07" {
+		t.Fatalf("filter: total=%d %+v", total, shares)
+	}
+	// no match
+	_, shares, total = get("?q=none")
+	if total != 0 || len(shares) != 0 {
+		t.Fatalf("no match: total=%d len=%d", total, len(shares))
+	}
 }

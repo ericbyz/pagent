@@ -115,7 +115,10 @@ func (s *Server) fetchSharesForRequest(r *http.Request) ([]tosShare, bool, error
 }
 
 // handleLibraryGetRoots lists the TOS shared folders with the current
-// selection flags, acting as the logged-in user when possible.
+// selection flags, acting as the logged-in user when possible. Supports
+// name/path filtering (q) and pagination (limit/offset): NASes with many
+// shares must not dump hundreds of rows in one reply. Omitting limit keeps
+// the full list (legacy callers).
 func (s *Server) handleLibraryGetRoots(w http.ResponseWriter, r *http.Request) {
 	shares, viaCookie, err := s.fetchSharesForRequest(r)
 	if err != nil {
@@ -137,7 +140,30 @@ func (s *Server) handleLibraryGetRoots(w http.ResponseWriter, r *http.Request) {
 	for i := range shares {
 		shares[i].Selected = selected[shares[i].Path]
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"configured": true, "shares": shares})
+	if needle := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q"))); needle != "" {
+		kept := shares[:0]
+		for _, sh := range shares {
+			if strings.Contains(strings.ToLower(sh.Name), needle) ||
+				strings.Contains(strings.ToLower(sh.Path), needle) {
+				kept = append(kept, sh)
+			}
+		}
+		shares = kept
+	}
+	total := len(shares)
+	offset := atoiDefault(r.URL.Query().Get("offset"), 0)
+	limit := atoiDefault(r.URL.Query().Get("limit"), 0)
+	if offset < 0 || offset > total {
+		offset = 0
+	}
+	if limit > 0 {
+		end := offset + limit
+		if end > total {
+			end = total
+		}
+		shares = shares[offset:end]
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"configured": true, "shares": shares, "total": total})
 }
 
 // fetchTosShares calls the TOS folder list and maps it to library shares.

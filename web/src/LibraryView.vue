@@ -35,10 +35,18 @@ interface Hit {
 type Kind = "" | "document" | "audio" | "video" | "image";
 
 const shares = ref<Share[]>([]);
+const shareTotal = ref(0);
+const sharePage = ref(1);
+const sharePageSize = 24;
+const shareLoading = ref(false);
+const shareQ = ref("");
+let shareFilterTimer = 0;
+let shareId = 0;
 const tosReady = ref<boolean | null>(null); // null = loading
 const selected = ref<Set<string>>(new Set());
 const savingRoots = ref(false);
 const rootsError = ref("");
+const sharePageCount = computed(() => Math.max(1, Math.ceil(shareTotal.value / sharePageSize)));
 
 const files = ref<FileRow[]>([]);
 const counts = ref<Record<string, number>>({});
@@ -125,18 +133,55 @@ function downloadUrl(path: string) {
   return "/api/fs/download?path=" + encodeURIComponent(path);
 }
 
-async function loadRoots() {
+// loadRoots lists one page of TOS shares. init=true also re-derives the
+// selection from the server (picker just opened / just saved); page and
+// filter loads keep the working Set so multi-page selections survive.
+async function loadRoots(init = true) {
+  const id = ++shareId;
   tosReady.value = null;
+  shareLoading.value = true;
   try {
-    const resp = await request("/api/library/roots");
+    const qs = new URLSearchParams({
+      limit: String(sharePageSize), offset: String((sharePage.value - 1) * sharePageSize),
+    });
+    if (shareQ.value.trim()) qs.set("q", shareQ.value.trim());
+    const resp = await request("/api/library/roots?" + qs.toString());
     const data = await resp.json();
+    if (id !== shareId) return;
     shares.value = data.shares ?? [];
+    shareTotal.value = data.total ?? shares.value.length;
     tosReady.value = Boolean(data.configured);
-    selected.value = new Set(shares.value.filter((s: Share) => s.selected).map((s: Share) => s.path));
+    if (init) {
+      selected.value = new Set(shares.value.filter((sh: Share) => sh.selected).map((sh: Share) => sh.path));
+    }
   } catch {
-    tosReady.value = false;
-    shares.value = [];
+    if (id === shareId) {
+      tosReady.value = false;
+      shares.value = [];
+      shareTotal.value = 0;
+    }
+  } finally {
+    if (id === shareId) shareLoading.value = false;
   }
+}
+
+function shareGoto(p: number) {
+  if (p < 1 || p > sharePageCount.value || p === sharePage.value) return;
+  sharePage.value = p;
+  void loadRoots(false);
+}
+
+function onShareFilter() {
+  window.clearTimeout(shareFilterTimer);
+  shareFilterTimer = window.setTimeout(() => {
+    sharePage.value = 1;
+    void loadRoots(false);
+  }, 250);
+}
+
+function toggleShare(path: string, on: boolean) {
+  if (on) selected.value.add(path);
+  else selected.value.delete(path);
 }
 
 async function saveRoots() {
@@ -291,24 +336,44 @@ onMounted(() => {
             <button class="ghost" @click="enterRoot(null)">← {{ t("libFolders") }}</button>
             <strong>{{ activeRoot || t("allShares") }}</strong>
           </div>
-          <button class="ghost outline" @click="showPicker = !showPicker; showPicker && loadRoots()">
+          <button class="ghost outline" @click="showPicker = !showPicker; showPicker && loadRoots(true)">
             <UiIcon name="files" />{{ t("libPickFolders") }}
           </button>
         </div>
 
-        <!-- folder picker -->
+        <!-- folder picker: search + card grid + pager -->
         <div v-if="showPicker" class="picker" role="group" :aria-label="t('libFolders')">
           <p class="hint">{{ t("libPickHint") }}</p>
-          <p v-if="tosReady === null" class="empty-state" role="status">…</p>
+          <div class="picker-head">
+            <div class="search-field">
+              <UiIcon name="search" />
+              <input v-model="shareQ" class="field" :placeholder="t('libShareSearch')"
+                :aria-label="t('libShareSearch')" @input="onShareFilter" />
+            </div>
+            <span class="status-chip"><UiIcon name="files" />{{ t("libSelected") }} {{ selected.size }}</span>
+          </div>
+          <p v-if="tosReady === null || shareLoading" class="empty-state" role="status">…</p>
           <p v-else-if="!tosReady" class="notice" data-warn="true">{{ t("libNoTos") }}</p>
-          <label v-for="share in shares" :key="share.path" class="share-row">
-            <input type="checkbox" :checked="selected.has(share.path)" @change="($event.target as HTMLInputElement).checked ? selected.add(share.path) : selected.delete(share.path)" />
-            <UiIcon name="files" />
-            <span class="share-name">{{ share.name }}</span>
-            <code class="share-path">{{ share.path }}</code>
-            <span v-if="share.encrypted" class="status-tag warn">{{ t("libEncrypted") }}</span>
-            <span v-if="share.hidden" class="status-tag">{{ t("libHidden") }}</span>
-          </label>
+          <p v-else-if="!shares.length" class="empty-state"><UiIcon name="files" />{{ t("libShareNone") }}</p>
+          <div v-else class="share-grid">
+            <label v-for="share in shares" :key="share.path" class="share-card" :data-on="selected.has(share.path) ? 'true' : 'false'">
+              <input type="checkbox" :checked="selected.has(share.path)" @change="($event.target as HTMLInputElement).checked ? toggleShare(share.path, true) : toggleShare(share.path, false)" />
+              <UiIcon name="files" />
+              <span class="share-main">
+                <span class="share-name">{{ share.name }}</span>
+                <code class="share-path">{{ share.path }}</code>
+              </span>
+              <span class="share-tags">
+                <span v-if="share.encrypted" class="status-tag warn">{{ t("libEncrypted") }}</span>
+                <span v-if="share.hidden" class="status-tag">{{ t("libHidden") }}</span>
+              </span>
+            </label>
+          </div>
+          <div v-if="sharePageCount > 1 && !shareLoading && tosReady" class="pager">
+            <button class="ghost" :disabled="sharePage <= 1" @click="shareGoto(sharePage - 1)">‹ {{ t("libPagePrev") }}</button>
+            <span class="pager-info">{{ sharePage }} / {{ sharePageCount }} · {{ t("libShareCount").replace("{n}", String(shareTotal)) }}</span>
+            <button class="ghost" :disabled="sharePage >= sharePageCount" @click="shareGoto(sharePage + 1)">{{ t("libPageNext") }} ›</button>
+          </div>
           <div class="picker-actions">
             <span v-if="rootsError" class="notice" data-error="true">{{ rootsError }}</span>
             <button class="primary" :disabled="savingRoots || tosReady !== true" @click="saveRoots">
@@ -466,14 +531,27 @@ onMounted(() => {
 .list-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .65rem; padding: .8rem 1rem; }
 .section-title { margin: 0; font-size: 1rem; }
 .file-list { min-width: 0; overflow: hidden; }
-.picker { display: grid; gap: .35rem; padding: .6rem 1rem .9rem; background: var(--bg-side); }
-.share-row { display: flex; align-items: center; gap: .6rem; min-height: 2.3rem; padding: .2rem .4rem; border-radius: .5rem; cursor: pointer; }
-.share-row:hover { background: var(--bg); }
-.share-row .ui-icon { color: var(--accent); }
-.share-name { font-weight: 600; }
-.share-path { color: var(--text-dim); font-size: .8rem; overflow-wrap: anywhere; }
+.picker { display: grid; gap: .55rem; padding: .6rem 1rem .9rem; background: var(--bg-side); }
+.picker-head { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; }
+.picker-head .search-field { flex: 1 1 14rem; min-width: 0; position: relative; }
+.picker-head .search-field .ui-icon { position: absolute; top: 50%; left: .65rem; transform: translateY(-50%); color: var(--text-dim); pointer-events: none; }
+.picker-head .search-field .field { width: 100%; padding-left: 2.25rem; }
+.share-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 19rem), 1fr)); gap: .5rem; }
+.share-card {
+  display: flex; align-items: center; gap: .55rem; min-height: 3.1rem;
+  padding: .45rem .6rem; text-align: left; cursor: pointer;
+  background: var(--bg); border: 1px solid var(--border); border-radius: .6rem;
+}
+.share-card:hover { border-color: var(--accent); }
+.share-card[data-on="true"] { border-color: var(--accent); background: var(--accent-soft); }
+.share-card .ui-icon { color: var(--accent); flex-shrink: 0; }
+.share-card input { flex-shrink: 0; accent-color: var(--accent); }
+.share-main { flex: 1; min-width: 0; display: grid; gap: .1rem; }
+.share-name { font-weight: 600; overflow-wrap: anywhere; }
+.share-path { color: var(--text-dim); font-size: .76rem; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.share-tags { display: flex; flex-direction: column; gap: .2rem; align-items: flex-end; flex-shrink: 0; }
 .status-tag.warn { color: var(--warn); }
-.picker-actions { display: flex; justify-content: flex-end; align-items: center; gap: .6rem; margin-top: .4rem; }
+.picker-actions { display: flex; justify-content: flex-end; align-items: center; gap: .6rem; margin-top: .2rem; }
 .kind-bar { display: flex; flex-wrap: wrap; gap: .3rem; padding: .55rem 1rem 0; }
 .kind-chip { font-size: .82rem; min-height: 2rem; padding: .2rem .7rem; border-radius: 999px; border: 1px solid var(--border); color: var(--text-dim); }
 .kind-chip[aria-selected="true"] { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); font-weight: 650; }
