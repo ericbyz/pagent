@@ -177,6 +177,26 @@ func serve(args []string) error {
 	ix.SetJobStore(jobStore)
 	srv.SetJobs(jobStore)
 
+	// V2 index spaces (docs/architecture-v2.md §6): register pre-V2
+	// fingerprint groups as legacy spaces (verified only for locally
+	// pinned ONNX models) and bind one when nothing is bound yet — the
+	// served behavior stays byte-identical until a new space activates.
+	spaceStore, err := search.OpenSpaces(searchDB)
+	if err != nil {
+		return fmt.Errorf("index spaces: %w", err)
+	}
+	defer spaceStore.Close()
+	ix.SetSpaces(spaceStore)
+	pins := map[string]*modelreg.Manifest{}
+	for _, pin := range ai.PinnedLocalEmbedders() {
+		pins[pin.ModelID] = pin
+	}
+	if err := spaceStore.RegisterLegacySpaces(
+		modelreg.LegacyEndpointHash(embedCfg.BaseURL, embedCfg.Model),
+		embedCfg.Model, pins); err != nil {
+		logger.Warn("legacy space registration skipped", "err", err)
+	}
+
 	// V2 media manager (docs/architecture-v2.md §5): structured worker
 	// results land in media_assets/annotations/tags; uploads enqueue
 	// media.analyze jobs; the generic scheduler runs them (reindex stays

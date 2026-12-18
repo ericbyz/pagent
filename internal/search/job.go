@@ -311,6 +311,18 @@ func (ix *Indexer) startWith(ctx context.Context, paths []string, async bool, op
 	run := func() {
 		err := ix.process(ctx, paths, opts, tr)
 		tr.finish(ctx, err)
+		// space build epilogue: release the write target and record the
+		// outcome so Activate can gate on coverage (V2-1)
+		if wt, ok := ix.writeTarget.Load().(string); ok && wt != "" {
+			ix.writeTarget.Store("")
+			if ix.spaces != nil {
+				if err != nil || ctx.Err() != nil {
+					_ = ix.spaces.MarkSpaceError(wt, "build stopped or failed")
+				} else {
+					_ = ix.spaces.MarkSpaceDone(wt)
+				}
+			}
+		}
 		ix.mu.Lock()
 		defer ix.mu.Unlock()
 		ix.progress.Current = ""

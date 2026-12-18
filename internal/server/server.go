@@ -156,6 +156,7 @@ func New(cfg config.Config, logger *slog.Logger, assets fs.FS, manager *agent.Ma
 	s.registerAIRoutes(mux)
 	s.registerJobsRoutes(mux)
 	s.registerMediaRoutes(mux)
+	s.registerSpacesRoutes(mux)
 	mux.HandleFunc("GET /api/ui-prefs", s.handleGetUiPrefs)
 	mux.HandleFunc("PUT /api/ui-prefs", s.handlePutUiPrefs)
 	// Unknown API routes answer with JSON, not with the SPA shell.

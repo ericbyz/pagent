@@ -22,7 +22,14 @@ import (
 // Store is the SQLite-backed chunk index.
 type Store struct {
 	db    *sql.DB
-	model string
+	model string // legacy per-file tag: hex(sha256(baseURL + 0x00 + model))
+
+	// V2 space routing (architecture-v2.md §6). writeSpace receives
+	// chunk_embeddings rows on every write ("" = legacy-only mode, old
+	// tables only). readSpace switches the vector scan: "" keeps the
+	// legacy chunks+file_models scan; a space id scans chunk_embeddings.
+	writeSpace string
+	readSpace  string
 }
 
 // Open opens (creating if needed) the index database and ensures the schema.
@@ -61,6 +68,49 @@ func Open(path string) (*Store, error) {
 			mtime INTEGER NOT NULL
 		)`,
 		"CREATE INDEX IF NOT EXISTS idx_files_kind ON files(kind)",
+		// V2 index spaces (mirror of migration 004 — IF NOT EXISTS keeps
+		// test stores and pre-migration databases self-sufficient)
+		`CREATE TABLE IF NOT EXISTS ai_index_spaces (
+			space_id   TEXT PRIMARY KEY,
+			space_type TEXT NOT NULL,
+			model_id   TEXT NOT NULL,
+			model_fingerprint TEXT NOT NULL,
+			dimensions INTEGER NOT NULL,
+			metric     TEXT NOT NULL DEFAULT 'cosine',
+			normalization TEXT,
+			preprocessing_version TEXT,
+			status     TEXT NOT NULL,
+			created_at INTEGER NOT NULL,
+			completed_at INTEGER,
+			UNIQUE(space_type, model_fingerprint)
+		)`,
+		`CREATE TABLE IF NOT EXISTS ai_index_bindings (
+			capability TEXT PRIMARY KEY,
+			space_id   TEXT NOT NULL,
+			updated_at INTEGER NOT NULL,
+			FOREIGN KEY(space_id) REFERENCES ai_index_spaces(space_id)
+		)`,
+		`CREATE TABLE IF NOT EXISTS chunk_embeddings (
+			path      TEXT NOT NULL,
+			mtime     INTEGER NOT NULL,
+			pos       INTEGER NOT NULL,
+			space_id  TEXT NOT NULL,
+			dimensions INTEGER NOT NULL,
+			vector    BLOB NOT NULL,
+			created_at INTEGER NOT NULL,
+			PRIMARY KEY(path, mtime, pos, space_id),
+			FOREIGN KEY(space_id) REFERENCES ai_index_spaces(space_id)
+		)`,
+		"CREATE INDEX IF NOT EXISTS idx_chunk_embeddings_space ON chunk_embeddings(space_id)",
+		`CREATE TABLE IF NOT EXISTS file_index_state (
+			path      TEXT PRIMARY KEY,
+			file_size INTEGER,
+			mtime     INTEGER,
+			content_hash TEXT,
+			extractor_version TEXT,
+			chunker_version TEXT,
+			updated_at INTEGER NOT NULL
+		)`,
 	} {
 		if _, err := db.Exec(stmt); err != nil {
 			db.Close()
@@ -130,6 +180,26 @@ func (s *Store) replacePath(chunks []Chunk, media *string) error {
 				return err
 			}
 		}
+		// V2 dual-write: the space store receives the same vectors tagged
+		// with the write target. The legacy copy stays untouched — old
+		// readers (and the fallback path) keep working until a space is
+		// verified and activated (V2-1).
+		if s.writeSpace != "" {
+			for _, c := range chunks {
+				if _, err := tx.Exec(`INSERT OR REPLACE INTO chunk_embeddings
+					(path,mtime,pos,space_id,dimensions,vector,created_at)
+					VALUES(?,?,?,?,?,?,strftime('%s','now'))`,
+					c.Path, c.MTime, c.Pos, s.writeSpace, len(c.Vec), vecBlob(c.Vec),
+				); err != nil {
+					return err
+				}
+			}
+			// first write backfills an unknown (remote-model) dimension
+			if _, err := tx.Exec(`UPDATE ai_index_spaces SET dimensions=?
+				WHERE space_id=? AND dimensions=0`, len(chunks[0].Vec), s.writeSpace); err != nil {
+				return err
+			}
+		}
 	}
 	return tx.Commit()
 }
@@ -146,6 +216,15 @@ func (s *Store) DeletePaths(paths []string) error {
 	defer tx.Rollback() //nolint:errcheck
 	for _, p := range paths {
 		if _, err := tx.Exec("DELETE FROM chunks WHERE path = ?", p); err != nil {
+			return err
+		}
+		// stale vectors in every space: rebuilds re-create what they need
+		if _, err := tx.Exec("DELETE FROM chunk_embeddings WHERE path = ?", p); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO file_index_state(path,updated_at)
+			VALUES(?,strftime('%s','now'))
+			ON CONFLICT(path) DO UPDATE SET updated_at=excluded.updated_at`, p); err != nil {
 			return err
 		}
 	}
@@ -327,6 +406,15 @@ func (s *Store) KnownMtimes(media bool) (map[string]int64, error) {
 
 // Count reports the number of indexed chunks.
 func (s *Store) Count() (int, error) {
+	// route with the reader: space reads count per-space coverage, legacy
+	// reads count model-tagged chunks
+	if s.readSpace != "" {
+		var n int
+		err := s.db.QueryRow(
+			"SELECT COUNT(DISTINCT path) FROM chunk_embeddings WHERE space_id=?",
+			s.readSpace).Scan(&n)
+		return n, err
+	}
 	var n int
 	err := s.db.QueryRow("SELECT COUNT(*) FROM chunks JOIN file_models USING(path) WHERE model=?", s.model).Scan(&n)
 	return n, err
@@ -439,11 +527,30 @@ func (s *Store) hybridIn(ctx context.Context, q []float32, query string, k int, 
 			return nil, err
 		}
 	}
-	chunkSQL := "SELECT path,mtime,pos,text,CASE WHEN model=? THEN vec END FROM chunks LEFT JOIN file_models USING(path)"
+	// Vector source routing (V2-2: spaces never mix). readSpace is set
+	// only for NEW (chunk_embeddings-backed) spaces; legacy spaces keep
+	// the chunks+file_models scan with the per-file model tag filter.
+	// Both sources yield (path, mtime, pos, text, vector-or-NULL); the
+	// scoring/fusion below is source-agnostic.
+	validE := ""
+	validLegacy := ""
 	if query != "" {
-		chunkSQL += " WHERE NOT EXISTS (SELECT 1 FROM files f WHERE f.path=chunks.path AND f.mtime<>chunks.mtime)"
+		validE = " AND NOT EXISTS (SELECT 1 FROM files f WHERE f.path=e.path AND f.mtime<>e.mtime)"
+		validLegacy = " WHERE NOT EXISTS (SELECT 1 FROM files f WHERE f.path=chunks.path AND f.mtime<>chunks.mtime)"
 	}
-	rows, err := s.db.QueryContext(ctx, chunkSQL, s.model)
+	var chunkSQL string
+	var args []any
+	if s.readSpace != "" {
+		chunkSQL = `SELECT e.path,e.mtime,e.pos,c.text,e.vector
+			FROM chunk_embeddings e
+			JOIN chunks c ON c.path=e.path AND c.mtime=e.mtime AND c.pos=e.pos
+			WHERE e.space_id=?` + validE
+		args = []any{s.readSpace}
+	} else {
+		chunkSQL = "SELECT path,mtime,pos,text,CASE WHEN model=? THEN vec END FROM chunks LEFT JOIN file_models USING(path)" + validLegacy
+		args = []any{s.model}
+	}
+	rows, err := s.db.QueryContext(ctx, chunkSQL, args...)
 	if err != nil {
 		return nil, err
 	}

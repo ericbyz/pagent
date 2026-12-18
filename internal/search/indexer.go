@@ -20,10 +20,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ericbyz/pagent/internal/ai"
 	"github.com/ericbyz/pagent/internal/embedcfg"
 	"github.com/ericbyz/pagent/internal/jobs"
 	"github.com/ericbyz/pagent/internal/library"
 	"github.com/ericbyz/pagent/internal/media"
+	"github.com/ericbyz/pagent/internal/model"
 	"github.com/ericbyz/pagent/internal/tosbridge"
 	"github.com/ledongthuc/pdf"
 )
@@ -123,6 +125,9 @@ type Indexer struct {
 	jobStore *jobs.Store // V2 job persistence (nil = in-memory only)
 	jobID    string      // current run's job id (jobStore != nil), under mu
 
+	spaces      *SpaceStore  // V2 index spaces (nil = legacy-only mode)
+	writeTarget atomic.Value // string: space id receiving chunk_embeddings writes
+
 	// mediaSink persists structured worker results (V2 M04); nil = skip
 	mediaSink func(path, kind string, size, mtime int64, res media.Result)
 
@@ -174,6 +179,58 @@ func (ix *Indexer) Roots() []string {
 	return r.Paths
 }
 
+// SetSpaces attaches the V2 space store (nil = legacy-only mode: writes
+// and reads stay on the pre-V2 tables).
+func (ix *Indexer) SetSpaces(ss *SpaceStore) { ix.spaces = ss }
+
+// SpacesStore exposes the space store to the API layer.
+func (ix *Indexer) SpacesStore() *SpaceStore { return ix.spaces }
+
+// StartSpaceBuild redirects chunk_embeddings writes to the given space and
+// reindexes the current roots into it. Queries keep serving the bound
+// space until Activate flips the binding (V2-1).
+func (ix *Indexer) StartSpaceBuild(id string) error {
+	if ix.spaces == nil {
+		return errors.New("space store not available")
+	}
+	sp, err := ix.spaces.Space(id)
+	if err != nil {
+		return err
+	}
+	if sp.Status != SpaceBuilding {
+		return fmt.Errorf("space %s is %s, want building", id, sp.Status)
+	}
+	roots := ix.Roots()
+	if len(roots) == 0 {
+		return errors.New("没有资料库根目录")
+	}
+	ix.writeTarget.Store(id)
+	return ix.StartIndex(roots, false)
+}
+
+// PrepareSpace creates (or resurrects) the space for the given embedding
+// configuration. Local pinned models carry their manifest identity;
+// anything else is a remote model whose dimensions backfill on first write.
+func (ix *Indexer) PrepareSpace(cfg embedcfg.Config) (*Space, error) {
+	if ix.spaces == nil {
+		return nil, errors.New("space store not available")
+	}
+	var m *model.Manifest
+	for _, pin := range ai.PinnedLocalEmbedders() {
+		if pin.ModelID == cfg.Model {
+			m = pin
+			break
+		}
+	}
+	if m == nil {
+		m = &model.Manifest{
+			ModelID: "remote:" + cfg.Model, Provider: "openai-compat", Backend: "remote",
+			Capabilities: []string{CapabilityDocument}, Dimensions: 0,
+		}
+	}
+	return ix.spaces.CreateSpace(m)
+}
+
 // Store opens a short-lived handle for queries (indexer holds its own).
 func (ix *Indexer) openStore() (*Store, func(), error) {
 	cfg, _ := ix.Config()
@@ -188,6 +245,21 @@ func (ix *Indexer) storeFor(cfg embedcfg.Config) (*Store, func(), error) {
 		return nil, nil, err
 	}
 	st.model = fmt.Sprintf("%x", sha256.Sum256([]byte(strings.TrimRight(cfg.BaseURL, "/")+"\x00"+cfg.Model)))
+	// V2 routing: reads come from the bound space when it is a NEW
+	// (chunk_embeddings-backed) one; legacy bindings keep the old scan.
+	// Writes go to the explicit build target, else to the bound active
+	// space so incremental reindexes keep it fresh.
+	if ix.spaces != nil {
+		if bound, _ := ix.spaces.BoundSpace(); bound != nil && !strings.HasPrefix(bound.ID, "legacy:") {
+			st.readSpace = bound.ID
+			if bound.Status == SpaceActive {
+				st.writeSpace = bound.ID
+			}
+		}
+		if wt, ok := ix.writeTarget.Load().(string); ok && wt != "" {
+			st.writeSpace = wt
+		}
+	}
 	return st, func() { st.Close() }, nil
 }
 

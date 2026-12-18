@@ -201,6 +201,57 @@ var migrations = []Migration{
 			)`,
 		},
 	},
+	{
+		Version: 4,
+		Name:    "index-spaces",
+		// V2 §8.5: multi-space vector store. Legacy tables (chunks /
+		// file_models) stay untouched; chunk_embeddings becomes the
+		// canonical per-space store, file_index_state tracks processing.
+		Statements: []string{
+			`CREATE TABLE IF NOT EXISTS ai_index_spaces (
+				space_id   TEXT PRIMARY KEY,
+				space_type TEXT NOT NULL,
+				model_id   TEXT NOT NULL,
+				model_fingerprint TEXT NOT NULL,
+				dimensions INTEGER NOT NULL,
+				metric     TEXT NOT NULL DEFAULT 'cosine',
+				normalization TEXT,
+				preprocessing_version TEXT,
+				status     TEXT NOT NULL,
+				created_at INTEGER NOT NULL,
+				completed_at INTEGER,
+				UNIQUE(space_type, model_fingerprint)
+			)`,
+			`CREATE TABLE IF NOT EXISTS ai_index_bindings (
+				capability TEXT PRIMARY KEY,
+				space_id   TEXT NOT NULL,
+				updated_at INTEGER NOT NULL,
+				FOREIGN KEY(space_id) REFERENCES ai_index_spaces(space_id)
+			)`,
+			`CREATE TABLE IF NOT EXISTS chunk_embeddings (
+				path      TEXT NOT NULL,
+				mtime     INTEGER NOT NULL,
+				pos       INTEGER NOT NULL,
+				space_id  TEXT NOT NULL,
+				dimensions INTEGER NOT NULL,
+				vector    BLOB NOT NULL,
+				created_at INTEGER NOT NULL,
+				PRIMARY KEY(path, mtime, pos, space_id),
+				FOREIGN KEY(space_id) REFERENCES ai_index_spaces(space_id)
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_chunk_embeddings_space
+				ON chunk_embeddings(space_id)`,
+			`CREATE TABLE IF NOT EXISTS file_index_state (
+				path      TEXT PRIMARY KEY,
+				file_size INTEGER,
+				mtime     INTEGER,
+				content_hash TEXT,
+				extractor_version TEXT,
+				chunker_version TEXT,
+				updated_at INTEGER NOT NULL
+			)`,
+		},
+	},
 }
 
 func checksum(sqls []string) string {

@@ -285,6 +285,32 @@ active 检查代替——同一选择的任务结束后允许再次提交）。
   `GET /api/jobs/{id}`（含 items/events）、`POST /api/jobs`（type=
   document.reindex）、`POST /api/jobs/{id}/cancel|retry|pause|resume`。
 
+### 索引空间（V2 Phase 4，Search V2 多模型共存）
+
+Migration 004 四表（ai_index_spaces / ai_index_bindings / chunk_embeddings /
+file_index_state，V2 §8.5）。核心不变量见 review §2.3 V2-1/V2-2：
+
+- **双写**：索引器写入旧表（chunks/file_models，兼容不变）的同时，把同
+  一批向量以 (path,mtime,pos,space_id) 落到 chunk_embeddings，写入目标
+  = 显式构建目标，否则 = 当前绑定的 active 空间。
+- **读路由**：默认绑定是"新空间"→ 向量扫描走 chunk_embeddings（按
+  space_id 隔离，跨空间永不混算）；绑定是 legacy 空间或无绑定 → 旧
+  chunks+file_models 扫描，行为与 0.2.9 之前逐字节一致。
+- **legacy 注册**：启动时把 file_models 里的旧指纹组注册为空间——本
+  地引脚 ONNX 模型可确认产出 → status=legacy 并自动绑定；其余
+  （远程端点等无法确认服务端版本）→ legacy_unverified，只读、永不绑
+  定、不可删除。
+- **原子切换**：构建（POST build）只写新空间、查询继续由绑定空间服
+  务；完成后激活（POST activate）先过**覆盖门禁**（每个有文本向量的
+  文件在新空间都有向量，行数对账），再在单事务里翻转默认绑定；回滚
+  = 翻回旧空间。active 空间禁止删除。
+- **API**（鉴权/CSRF 全覆盖）：`GET /api/search/spaces`、
+  `POST /api/search/spaces`（按当前 embedding 配置建空间，同指纹幂等）、
+  `POST .../{id}/build`（对当前资料库根重建）、`POST .../{id}/activate`、
+  `DELETE .../{id}`。`/api/search` 行为不变（走默认绑定）。
+- **4b 待做**：FTS5 trigram 关键词通道 + RRF 融合（OPT-1/2）、legacy
+  向量批量复制进 chunk_embeddings（旧扫描路径无限期可用，不阻塞）。
+
 ### 媒体资产管理（V2 Phase 3，internal/media）
 
 媒体识别结果除了转写文本（media_text，检索用），现在还落盘为结构化
