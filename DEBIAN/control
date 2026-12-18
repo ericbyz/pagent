@@ -1,5 +1,5 @@
 Package: pagent
-Version: 0.2.6
+Version: 0.2.9
 Architecture: amd64
 Section: utils
 Priority: optional
