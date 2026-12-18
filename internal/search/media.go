@@ -3,6 +3,7 @@ package search
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -49,9 +50,18 @@ func (ix *Indexer) extractMedia(ctx context.Context, f taskFile, lowCPU bool) (m
 	}
 	update(media.Step{Stage: "read"})
 	defer update(media.Step{})
+	// stage through the same channel the directory listing used: local
+	// files open directly, TOS shares go through the delegated client
+	// (the service user cannot os.Open platform-managed volumes)
+	openFile := func(ctx context.Context, path string) (io.ReadCloser, error) {
+		if f.client != nil {
+			return f.client.OpenFile(ctx, path)
+		}
+		return os.Open(path)
+	}
 	return media.Extract(ctx, media.ExtractOptions{
 		Kind: f.Kind, Path: f.Path, Name: f.Name, Size: f.Size,
-		StageDir: filepath.Dir(ix.storePath), LowCPU: lowCPU,
+		StageDir: filepath.Dir(ix.storePath), LowCPU: lowCPU, Open: openFile,
 	}, update)
 }
 

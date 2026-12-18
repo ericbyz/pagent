@@ -67,6 +67,10 @@ type ExtractOptions struct {
 	// worker reads (the store directory; TOS paths are not writable).
 	StageDir string
 	LowCPU   bool
+	// Open stages the source file. Default is a plain os.Open; callers
+	// indexing TOS-managed shares supply a delegated opener because the
+	// pagent service user has no OS-level read on those volumes.
+	Open func(ctx context.Context, path string) (io.ReadCloser, error)
 }
 
 // Available reports whether local media analysis can run: the worker and
@@ -88,9 +92,17 @@ func Extract(ctx context.Context, o ExtractOptions, progress func(Step)) (Result
 	}
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Minute)
 	defer cancel()
-	var input io.ReadCloser
-	var err error
-	input, err = os.Open(o.Path)
+	// Default to a plain os.Open; TOS-managed shares must supply a
+	// delegated opener — the pagent service user has no OS-level read on
+	// platform-managed volumes (review §10), so indexing hands over the
+	// TOS client it walked the tree with.
+	open := o.Open
+	if open == nil {
+		open = func(_ context.Context, path string) (io.ReadCloser, error) {
+			return os.Open(path)
+		}
+	}
+	input, err := open(ctx, o.Path)
 	if err != nil {
 		return Result{}, err
 	}

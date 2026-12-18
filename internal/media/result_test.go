@@ -1,6 +1,10 @@
 package media
 
 import (
+	"context"
+	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -44,5 +48,27 @@ func TestParseResultStructured(t *testing.T) {
 	}
 	if res.Annotations[2].Confidence != 0.88 {
 		t.Fatalf("ocr confidence: %+v", res.Annotations[2])
+	}
+}
+
+// TOS-delegated staging: the caller-supplied opener must be used instead
+// of os.Open (the service user cannot open platform-managed volumes).
+func TestExtractUsesProvidedOpener(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "clip.mp4")
+	if err := os.WriteFile(src, []byte("12345"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	used := false
+	_, _ = Extract(context.Background(), ExtractOptions{
+		Kind: "video", Path: src, Name: "clip.mp4", Size: 5,
+		StageDir: dir,
+		Open: func(_ context.Context, path string) (io.ReadCloser, error) {
+			used = true
+			return os.Open(path)
+		},
+	}, nil)
+	if !used {
+		t.Fatal("custom opener was ignored")
 	}
 }
