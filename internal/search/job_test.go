@@ -152,3 +152,62 @@ func TestSharedFolderScope(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// FTS5 trigram channel + RRF fusion: a CJK substring that only occurs
+// mid-text is found through the keyword channel, filename matches stay a
+// separate channel, and multi-channel files outrank single-channel ones.
+func TestFTSKeywordAndRRFLabels(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "search.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	vec := []float32{0.5, 0.5}
+	if err := st.UpsertPath([]Chunk{
+		{Path: "/d/news.txt", MTime: 1, Pos: 0, Text: "今日发布房价调控新政细则全文", Vec: vec},
+		{Path: "/d/weather.txt", MTime: 1, Pos: 0, Text: "天气预报多云转晴", Vec: vec},
+		{Path: "/d/调控新政笔记.txt", MTime: 2, Pos: 0, Text: "关于调研安排的笔记", Vec: vec},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertFiles([]FileRow{
+		{Path: "/d/news.txt", Name: "调控新闻.txt", Kind: "document", Size: 10, MTime: 1},
+		{Path: "/d/调控新政笔记.txt", Name: "调控新政笔记.txt", Kind: "document", Size: 10, MTime: 2},
+		{Path: "/d/weather.txt", Name: "weather.txt", Kind: "document", Size: 10, MTime: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// both files share one model tag so the legacy scan serves them
+	if _, err := st.db.Exec(`INSERT OR REPLACE INTO file_models(path,model)
+		SELECT path, 'taghash' FROM files`); err != nil {
+		t.Fatal(err)
+	}
+	st.model = "taghash"
+
+	hits, err := st.hybridIn(context.Background(), []float32{0.5, 0.5}, "调控新政", 10, []string{"/d"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	byPath := map[string]Hit{}
+	for _, h := range hits {
+		byPath[h.Path] = h
+	}
+	hA, okA := byPath["/d/news.txt"]
+	hB, okB := byPath["/d/调控新政笔记.txt"]
+	if !okA || !okB {
+		t.Fatalf("want both files, got %+v", hits)
+	}
+	// news.txt matches content (调控新政) AND filename → keyword channel
+	if hA.Match != "keyword" {
+		t.Fatalf("content match label = %s, want keyword", hA.Match)
+	}
+	// 调控笔记.txt: name-only match → filename channel
+	if hB.Match != "filename" {
+		t.Fatalf("filename match label = %s, want filename", hB.Match)
+	}
+	// fused: news.txt matches two channels, so its RRF score must beat
+	// the single-channel file
+	if hA.Score <= hB.Score {
+		t.Fatalf("RRF should favor multi-channel files: %v vs %v", hA.Score, hB.Score)
+	}
+}

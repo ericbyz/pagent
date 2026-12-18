@@ -111,13 +111,60 @@ func Open(path string) (*Store, error) {
 			chunker_version TEXT,
 			updated_at INTEGER NOT NULL
 		)`,
+		// FTS5 trigram keyword channel (OPT-1): CJK substring search
+		// without a word segmenter; external-content so chunks.text stays
+		// the single authority. Sync triggers keep it fresh; the boot
+		// backfill covers databases indexed before this table existed.
+		`CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+			text, content='chunks', content_rowid='id', tokenize='trigram'
+		)`,
+		`CREATE TRIGGER IF NOT EXISTS chunks_fts_ai AFTER INSERT ON chunks BEGIN
+			INSERT INTO chunks_fts(rowid, text) VALUES (new.id, new.text);
+		END`,
+		`CREATE TRIGGER IF NOT EXISTS chunks_fts_ad AFTER DELETE ON chunks BEGIN
+			INSERT INTO chunks_fts(chunks_fts, rowid, text) VALUES ('delete', old.id, old.text);
+		END`,
+		`CREATE TRIGGER IF NOT EXISTS chunks_fts_au AFTER UPDATE ON chunks BEGIN
+			INSERT INTO chunks_fts(chunks_fts, rowid, text) VALUES ('delete', old.id, old.text);
+			INSERT INTO chunks_fts(rowid, text) VALUES (new.id, new.text);
+		END`,
 	} {
 		if _, err := db.Exec(stmt); err != nil {
 			db.Close()
 			return nil, err
 		}
 	}
-	return &Store{db: db}, nil
+	st := &Store{db: db}
+	st.backfillFTS()
+	return st, nil
+}
+
+// backfillFTS fills the trigram index for chunks written before it
+// existed (databases indexed by older binaries). Counting both sides is
+// cheap; a mismatch rebuilds the whole index once.
+func (s *Store) backfillFTS() {
+	var fts, chunks int
+	if err := s.db.QueryRow("SELECT COUNT(*) FROM chunks_fts").Scan(&fts); err != nil {
+		return // fts5 unavailable (old sqlite) — keyword falls back to scan
+	}
+	if err := s.db.QueryRow("SELECT COUNT(*) FROM chunks").Scan(&chunks); err != nil {
+		return
+	}
+	if fts == chunks {
+		return
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if _, err := tx.Exec("INSERT INTO chunks_fts(chunks_fts) VALUES('delete-all')"); err != nil {
+		return
+	}
+	if _, err := tx.Exec("INSERT INTO chunks_fts(rowid, text) SELECT id, text FROM chunks"); err != nil {
+		return
+	}
+	tx.Commit() //nolint:errcheck
 }
 
 // Close releases the database.
@@ -459,6 +506,16 @@ func compactPhrase(s string) string {
 func (s *Store) hybrid(ctx context.Context, q []float32, query string, k int, roots []string) ([]Hit, error) {
 	return s.hybridIn(ctx, q, query, k, roots, "")
 }
+
+// rrfK is the reciprocal-rank-fusion constant (V2 §7.2): a file's fused
+// score is Σ 1/(rrfK+rank) across channels — rank fusion never mixes
+// cosine values across spaces or with bm25 scores directly.
+const rrfK = 60
+
+// hybridIn fuses three channels per file: filename substring, keyword
+// (exact/normalized substring plus FTS5 trigram matches), and semantic
+// cosine over the routed vector source. Channels are ranked independently
+// and merged with RRF; labels report the strongest contributing channel.
 func (s *Store) hybridIn(ctx context.Context, q []float32, query string, k int, roots []string, kind string) ([]Hit, error) {
 	if k <= 0 {
 		return nil, nil
@@ -478,60 +535,59 @@ func (s *Store) hybridIn(ctx context.Context, q []float32, query string, k int, 
 		}
 		return false
 	}
-	var top []Hit
-	add := func(h Hit) {
-		if len(top) == k && h.Score <= top[k-1].Score {
-			return
-		}
-		if !allowed(h.Path) {
-			return
-		}
-		for i, v := range top {
-			if v.Path == h.Path {
-				if v.Score >= h.Score {
-					return
-				}
-				top = append(top[:i], top[i+1:]...)
-				break
-			}
-		}
-		i := sort.Search(len(top), func(i int) bool { return top[i].Score < h.Score })
-		top = append(top, Hit{})
-		copy(top[i+1:], top[i:])
-		top[i] = h
-		if len(top) > k {
-			top = top[:k]
-		}
-	}
+
 	needle := strings.ToLower(strings.TrimSpace(query))
 	phrase := compactPhrase(needle)
 	normalize := strings.ContainsFunc(phrase, func(r rune) bool { return unicode.Is(unicode.Han, r) }) && len([]rune(phrase)) >= 4
+
+	// per-channel, per-file best hit, ordered best-first
+	type channel struct {
+		name  string
+		order []string
+		best  map[string]Hit
+	}
+	newChannel := func(name string) *channel {
+		return &channel{name: name, best: map[string]Hit{}}
+	}
+	put := func(c *channel, h Hit) {
+		if !allowed(h.Path) {
+			return
+		}
+		if prev, ok := c.best[h.Path]; ok && prev.Score >= h.Score {
+			return
+		}
+		c.best[h.Path] = h
+		c.order = append(c.order, h.Path)
+	}
+
+	// ---- channel: filename ----
+	fname := newChannel("filename")
 	if needle != "" {
-		rows, err := s.db.QueryContext(ctx, "SELECT path,name,mtime FROM files WHERE "+indexedFile+" AND instr(lower(name),?)>0 ORDER BY mtime DESC", needle)
+		rows, err := s.db.QueryContext(ctx,
+			"SELECT path,name,mtime FROM files WHERE "+indexedFile+
+				" AND instr(lower(name),?)>0 ORDER BY mtime DESC LIMIT 200", needle)
 		if err != nil {
 			return nil, err
 		}
 		for rows.Next() {
-			h := Hit{Match: "filename", Score: 0.9}
+			var h Hit
+			h.Match = "filename"
+			h.Score = 1 // rank-based fusion; field value unused for ordering
 			if err := rows.Scan(&h.Path, &h.Text, &h.MTime); err != nil {
 				rows.Close()
 				return nil, err
 			}
-			add(h)
-			if len(top) == k {
-				break
-			}
+			put(fname, h)
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
 			return nil, err
 		}
 	}
-	// Vector source routing (V2-2: spaces never mix). readSpace is set
-	// only for NEW (chunk_embeddings-backed) spaces; legacy spaces keep
-	// the chunks+file_models scan with the per-file model tag filter.
-	// Both sources yield (path, mtime, pos, text, vector-or-NULL); the
-	// scoring/fusion below is source-agnostic.
+
+	// ---- channels: keyword + semantic over the routed vector source ----
+	kw := newChannel("keyword")
+	sem := newChannel("semantic")
 	validE := ""
 	validLegacy := ""
 	if query != "" {
@@ -563,31 +619,107 @@ func (s *Store) hybridIn(ctx context.Context, q []float32, query string, k int, 
 			return nil, err
 		}
 		h.Part++
+		cosine := 0.0
+		if len(blob) == 4*len(q) && qn > 0 {
+			v := blobVec(blob)
+			if vn := vecNorm(v); vn > 0 {
+				cosine = dot(q, v) / (qn * vn)
+			}
+		}
 		exact := needle != "" && strings.Contains(strings.ToLower(h.Text), needle)
 		if !exact && normalize {
 			exact = strings.Contains(compactPhrase(h.Text), phrase)
 		}
-		if len(blob) == 4*len(q) && qn > 0 {
-			v := blobVec(blob)
-			if vn := vecNorm(v); vn > 0 {
-				h.Score = dot(q, v) / (qn * vn)
-			}
-		}
+		h.Score = cosine
 		if exact {
-			h.Score = 0.95 + 0.05*max(0, h.Score)
-			h.Match = "keyword"
-		} else {
-			if qn == 0 || len(blob) != 4*len(q) {
+			put(kw, h) // keyword channel: substring/normalized hits
+		}
+		if qn > 0 && len(blob) == 4*len(q) {
+			put(sem, h) // semantic channel: everything with a usable vector
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	// ---- channel: FTS5 trigram (CJK substring without segmenter) ----
+	if needle != "" && len([]rune(needle)) >= 3 {
+		match := `"` + strings.ReplaceAll(needle, `"`, `""`) + `"`
+		ftsRows, err := s.db.QueryContext(ctx,
+			`SELECT c.path, c.mtime, c.pos, c.text FROM chunks_fts f
+			 JOIN chunks c ON c.id=f.rowid
+			 WHERE chunks_fts MATCH ? ORDER BY bm25(chunks_fts) LIMIT 200`, match)
+		if err == nil {
+			for ftsRows.Next() {
+				var h Hit
+				h.Match = "keyword"
+				h.Score = 1
+				if err := ftsRows.Scan(&h.Path, &h.MTime, &h.Part, &h.Text); err != nil {
+					ftsRows.Close()
+					return nil, err
+				}
+				h.Part++
+				put(kw, h)
+			}
+			ftsRows.Close()
+			// FTS is an enhancement, not a hard dependency: a failure here
+			// (old sqlite, corrupted index) degrades to the scan channels
+			_ = ftsRows.Err()
+		}
+	}
+
+	// ---- RRF fusion ----
+	type fused struct {
+		hit  Hit
+		name string // strongest channel (smallest rank wins ties by order)
+	}
+	fusedBy := map[string]*fused{}
+	channels := []*channel{kw, sem, fname}
+	for _, c := range channels {
+		for rank, path := range c.order {
+			contribution := 1.0 / float64(rrfK+rank+1)
+			f, ok := fusedBy[path]
+			if !ok {
+				h := c.best[path]
+				h.Score = contribution
+				f = &fused{hit: h, name: c.name}
+				fusedBy[path] = f
 				continue
 			}
-			h.Match = "semantic"
-			if needle != "" {
-				h.Score *= 0.89
+			f.hit.Score += contribution
+		}
+	}
+	// label: report the channel with the best (smallest) rank per file;
+	// keyword > semantic > filename for equal ranks (search intent first)
+	priority := map[string]int{"keyword": 0, "semantic": 1, "filename": 2}
+	labels := map[string]string{}
+	bestRank := map[string]int{}
+	for _, c := range channels {
+		for rank, path := range c.order {
+			if prev, seen := bestRank[path]; !seen || rank < prev || (rank == prev && priority[c.name] < priority[labels[path]]) {
+				bestRank[path] = rank
+				labels[path] = c.name
 			}
 		}
-		add(h)
 	}
-	return top, rows.Err()
+	out := make([]Hit, 0, k)
+	for path, f := range fusedBy {
+		if !allowed(path) {
+			continue
+		}
+		h := f.hit
+		if name, ok := labels[path]; ok {
+			h.Match = name
+		} else {
+			h.Match = f.name
+		}
+		out = append(out, h)
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Score > out[j].Score })
+	if len(out) > k {
+		out = out[:k]
+	}
+	return out, rows.Err()
 }
 
 func dot(a, b []float32) float64 {

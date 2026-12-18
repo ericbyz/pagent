@@ -252,6 +252,43 @@ var migrations = []Migration{
 			)`,
 		},
 	},
+	{
+		Version: 5,
+		Name:    "fts-keyword",
+		// FTS5 trigram keyword channel (OPT-1). The migration bootstraps
+		// the index for databases written by older binaries (runs exactly
+		// once per database); store.Open mirrors the DDL and the runtime
+		// backfill covers drift afterwards.
+		Statements: []string{
+			// fresh databases run migrations before the first store.Open,
+			// so the external-content source table must exist here (the
+			// shape mirrors store.Open; IF NOT EXISTS keeps device DBs
+			// untouched)
+			`CREATE TABLE IF NOT EXISTS chunks (
+				id     INTEGER PRIMARY KEY,
+				path   TEXT NOT NULL,
+				mtime  INTEGER NOT NULL,
+				pos    INTEGER NOT NULL,
+				text   TEXT NOT NULL,
+				vec    BLOB NOT NULL
+			)`,
+			"CREATE INDEX IF NOT EXISTS idx_chunks_path ON chunks(path)",
+			`CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+				text, content='chunks', content_rowid='id', tokenize='trigram'
+			)`,
+			`CREATE TRIGGER IF NOT EXISTS chunks_fts_ai AFTER INSERT ON chunks BEGIN
+				INSERT INTO chunks_fts(rowid, text) VALUES (new.id, new.text);
+			END`,
+			`CREATE TRIGGER IF NOT EXISTS chunks_fts_ad AFTER DELETE ON chunks BEGIN
+				INSERT INTO chunks_fts(chunks_fts, rowid, text) VALUES ('delete', old.id, old.text);
+			END`,
+			`CREATE TRIGGER IF NOT EXISTS chunks_fts_au AFTER UPDATE ON chunks BEGIN
+				INSERT INTO chunks_fts(chunks_fts, rowid, text) VALUES ('delete', old.id, old.text);
+				INSERT INTO chunks_fts(rowid, text) VALUES (new.id, new.text);
+			END`,
+			"INSERT INTO chunks_fts(rowid, text) SELECT id, text FROM chunks",
+		},
+	},
 }
 
 func checksum(sqls []string) string {
