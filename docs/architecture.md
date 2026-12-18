@@ -307,6 +307,30 @@ internal/authz/
 接入同一 Decision 接口，即策略 v2）→ C TOS 深度适配（按 TOS 用户隔离
 会话/资料库/围栏）。server 包保持传输层职责，业务 handler 不做鉴权判断。
 
+### 策略 v2（authz Phase B，内部决策引擎）
+
+P1-8 的落点（review §2.3 V2 约束之外的新增不变量见下）：
+
+- **参数规则**：`policy.Rule{Tool, PathPrefix, CmdClass, Decision, Reason}`
+  — 决策按 硬拒绝(deny 列表) → **作用域授权(grants)** → 参数规则 → 预设。
+  硬拒绝永远优先（grant 不能复活 deny）；规则首匹配生效；`PathPrefix`
+  必须绝对路径（POSIX `/Volume1/...` 或 Windows 盘符，跨构建宿主判定一致）。
+- **命令分类**（authz.ClassifyCommand）：`read`（全是已知只读二进制且无重定向）/
+  `write`（含 rm/mv/重定向/系统管理类）/ `exec`（未知或其它，fail-closed）。
+  规则可写 `{tool:"bash", cmd_class:"read", decision:"allow"}`，
+  于是 `ls` 无需确认而 `rm -rf` 仍走确认——同一工具不同命令类别。
+- **作用域授权**（authz.Grants）：用户确认后可记录
+  `{tool, path_prefix, cmd_class, scope: once|session|timed}` —
+  一次/会话/限时；长前缀优先匹配；once 用后即焚；超时惰性清除。
+  `POST/GET/DELETE /api/policy/grants`（鉴权/CSRF/Q-2 测试齐备）。
+- **持久化**：规则随 policy.override.json 的 `policy_rules` 字段落盘，
+  启动时 cmd/pagent 经 `SetPolicyRules` 注入；`PUT /api/policy` 校验
+  （decision/cmd_class/绝对路径/≤128 条）后原子写入。
+- **接线**：bridge 早已把 `input`（path/command）原样传给宿主，
+  `handleBridgePolicy` 的 `Decide(tool, input)` 现在真正利用参数。
+- **未做（后续）**：确认卡 UI 的「本会话允许/限时允许」按钮（目前
+  grants 由 API 驱动）；nasfs 围栏接入同一 Decision 接口。
+
 ### 索引空间（V2 Phase 4，Search V2 多模型共存）
 
 Migration 004 四表（ai_index_spaces / ai_index_bindings / chunk_embeddings /

@@ -31,6 +31,7 @@ import (
 	modelreg "github.com/ericbyz/pagent/internal/model"
 	"github.com/ericbyz/pagent/internal/modelcfg"
 	"github.com/ericbyz/pagent/internal/nasfs"
+	"github.com/ericbyz/pagent/internal/policy"
 	"github.com/ericbyz/pagent/internal/search"
 	"github.com/ericbyz/pagent/internal/server"
 	"github.com/ericbyz/pagent/internal/version"
@@ -102,17 +103,21 @@ func serve(args []string) error {
 	// wire pi's settings.json: skill layers + built-in tools off (SEC-4)
 	server.EnsurePiSkillsSettings(cfg.AgentDir, cfg.BuiltinSkillsDir, cfg.InstalledSkillsDir)
 
-	// a runtime policy override (written by Settings) wins over config.json
+	// a runtime policy override (written by Settings) wins over config.json;
+	// policy-v2 parameter rules ride along in the same file
+	policyRules := []policy.Rule{}
 	if data, err := os.ReadFile(filepath.Join(cfg.DataDir, "policy.override.json")); err == nil {
 		var ov struct {
-			PolicyPreset string   `json:"policy_preset"`
-			PolicyAllow  []string `json:"policy_allow"`
-			PolicyDeny   []string `json:"policy_deny"`
+			PolicyPreset string        `json:"policy_preset"`
+			PolicyAllow  []string      `json:"policy_allow"`
+			PolicyDeny   []string      `json:"policy_deny"`
+			PolicyRules  []policy.Rule `json:"policy_rules"`
 		}
 		if json.Unmarshal(data, &ov) == nil && ov.PolicyPreset != "" {
 			cfg.PolicyPreset = ov.PolicyPreset
 			cfg.PolicyAllow = ov.PolicyAllow
 			cfg.PolicyDeny = ov.PolicyDeny
+			policyRules = ov.PolicyRules
 		}
 	}
 
@@ -136,6 +141,7 @@ func serve(args []string) error {
 		nasfs.Root{Path: cfg.InstalledSkillsDir, Mode: "ro"})
 	nas := nasfs.NewService(cfg.WorkDir, fenceRoots)
 	srv := server.New(cfg, logger, web.Dist(), manager, nas)
+	srv.SetPolicyRules(policyRules)
 
 	// semantic search over the folders selected on the library page
 	ix := search.New(filepath.Join(cfg.DataDir, "search.db"),

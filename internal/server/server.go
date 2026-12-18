@@ -67,11 +67,12 @@ type Server struct {
 	stopCh chan struct{}
 
 	// auth state: the independent permission layer (internal/authz) owns
-	// sessions, the TOS validation cache, CSRF and the login limiter;
-	// adminPath points at its password file. secretKey is the TOS
-	// credential encryption handle (SEC-6).
+	// sessions, the TOS validation cache, CSRF, the login limiter and the
+	// scoped-confirmation grants; adminPath points at its password file.
+	// secretKey is the TOS credential encryption handle (SEC-6).
 	adminPath string
 	authz     *authz.Service
+	grants    *authz.Grants
 
 	// pendingUI tracks unanswered extension_ui_request events (the policy
 	// confirmation dialogs) so they can be replayed to reconnecting browsers
@@ -129,12 +130,16 @@ func New(cfg config.Config, logger *slog.Logger, assets fs.FS, manager *agent.Ma
 	// independent permission layer (internal/authz)
 	s.authz = authz.NewService(s.adminPath)
 	s.authz.TOS.Base = s.tosBaseURL
+	s.grants = authz.NewGrants()
 
-	s.policy.Store(policy.New(policy.Preset(cfg.PolicyPreset), cfg.PolicyAllow, cfg.PolicyDeny))
+	s.policy.Store(policy.NewV2(policy.Preset(cfg.PolicyPreset), cfg.PolicyAllow, cfg.PolicyDeny, nil, s.grants))
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/policy", s.handleGetPolicy)
 	mux.HandleFunc("PUT /api/policy", s.handlePutPolicy)
+	mux.HandleFunc("GET /api/policy/grants", s.handleGetGrants)
+	mux.HandleFunc("POST /api/policy/grants", s.handlePostGrant)
+	mux.HandleFunc("DELETE /api/policy/grants", s.handleDeleteGrants)
 	mux.HandleFunc("GET /api/health", s.handleHealth)
 	mux.HandleFunc("GET /api/version", s.handleVersion)
 	mux.HandleFunc("POST /api/bridge/policy", s.handleBridgePolicy)
@@ -209,6 +214,13 @@ func (s *Server) Run(ctx context.Context) error {
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// SetPolicyRules swaps in policy-v2 parameter rules (loaded by cmd/pagent
+// from the runtime override file) and restarts the engine with them.
+func (s *Server) SetPolicyRules(rules []policy.Rule) {
+	cur := s.policy.Load()
+	s.policy.Store(policy.NewV2(cur.Preset(), cur.AllowList(), cur.DenyList(), rules, s.grants))
 }
 
 func (s *Server) handleVersion(w http.ResponseWriter, _ *http.Request) {
