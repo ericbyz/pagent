@@ -19,6 +19,7 @@ import (
 
 	"github.com/ericbyz/pagent/internal/agent"
 	"github.com/ericbyz/pagent/internal/ai"
+	"github.com/ericbyz/pagent/internal/authz"
 	"github.com/ericbyz/pagent/internal/automation"
 	"github.com/ericbyz/pagent/internal/config"
 	"github.com/ericbyz/pagent/internal/jobs"
@@ -65,15 +66,12 @@ type Server struct {
 	// (Shutdown does not cancel request contexts).
 	stopCh chan struct{}
 
-	// auth state (see auth.go): local admin sessions, TOS validation cache,
-	// login rate limiting, and the TOS encryption key handle (SEC-6).
-	adminPath   string
-	webSessions map[string]time.Time
-	sessMu      sync.Mutex
-	tosCache    map[string]tosCacheEntry
-	tosMu       sync.Mutex
-	loginFails  map[string]loginFails
-	loginMu     sync.Mutex
+	// auth state: the independent permission layer (internal/authz) owns
+	// sessions, the TOS validation cache, CSRF and the login limiter;
+	// adminPath points at its password file. secretKey is the TOS
+	// credential encryption handle (SEC-6).
+	adminPath string
+	authz     *authz.Service
 
 	// pendingUI tracks unanswered extension_ui_request events (the policy
 	// confirmation dialogs) so they can be replayed to reconnecting browsers
@@ -123,13 +121,14 @@ func New(cfg config.Config, logger *slog.Logger, assets fs.FS, manager *agent.Ma
 		embedPath:   filepath.Join(cfg.DataDir, "embed.cfg.json"),
 		uiPrefsPath: filepath.Join(cfg.DataDir, "ui.json"),
 		adminPath:   filepath.Join(cfg.DataDir, "admin.json"),
-		webSessions: map[string]time.Time{},
-		tosCache:    map[string]tosCacheEntry{},
-		loginFails:  map[string]loginFails{},
 		uiPending:   map[string]uiPending{},
 		evClients:   map[chan loggedEvent]struct{}{},
 		stopCh:      make(chan struct{}),
 	}
+
+	// independent permission layer (internal/authz)
+	s.authz = authz.NewService(s.adminPath)
+	s.authz.TOS.Base = s.tosBaseURL
 
 	s.policy.Store(policy.New(policy.Preset(cfg.PolicyPreset), cfg.PolicyAllow, cfg.PolicyDeny))
 

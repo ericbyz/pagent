@@ -1,41 +1,22 @@
 package server
 
-// Authentication for the HTTP API (SEC-1/2/3 in docs/review-2026-12-17.md).
+// HTTP transport for authentication (SEC-1/2/3 in docs/review-2026-12-17.md).
 //
-// The API is reachable from the LAN (open_path), so loopback alone proves
-// nothing. Three principals are accepted:
-//
-//   - bridge: a live pi child presenting its per-spawn token
-//     (X-Pagent-Token, registered in internal/agent). Scoped to the
-//     endpoints the bridge actually calls.
-//   - user via local admin session: a pagent_session cookie issued after
-//     POST /api/auth/login against the hashed admin password (optional,
-//     stored in DataDir/admin.json).
-//   - user via TOS passthrough: the browser's TOS cookies are host-scoped,
-//     so a user logged into the TOS web UI carries a valid session here.
-//     Validated against TOS /v2/login/state with a short-lived cache.
-//
-// CSRF: browsers attach cookies regardless of who initiated the request,
-// so state-changing user requests must carry a custom header (forcing a
-// CORS preflight) and a same-origin Origin/Sec-Fetch-Site. Bridge-token
-// requests skip CSRF: the token cannot appear in a cross-site form.
+// All logic lives in internal/authz (the independent permission layer);
+// this file is the thin adapter: wire constants, the authWrap middleware,
+// cookie writing and the auth endpoints. See docs/architecture.md
+// 「权限层目标形态」— later phases move the tool policy and file fence
+// behind the same Decision interface.
 
 import (
-	"crypto/hmac"
-	"crypto/rand"
-	"crypto/sha256"
-	"crypto/subtle"
-	"encoding/hex"
 	"encoding/json"
 	"net"
 	"net/http"
-	"net/url"
-	"os"
 	"strings"
 	"time"
 
 	"github.com/ericbyz/pagent/internal/agent"
-	"github.com/ericbyz/pagent/internal/tosbridge"
+	"github.com/ericbyz/pagent/internal/authz"
 )
 
 const (
@@ -43,210 +24,56 @@ const (
 	clientHeader  = "X-Pagent-Client" // forces CORS preflight; blocks simple-form CSRF
 	bridgeHeader  = "X-Pagent-Token"
 
-	pbkdf2Iterations = 210000 // OWASP 2023 recommendation for PBKDF2-HMAC-SHA256
-	sessionTTL       = 7 * 24 * time.Hour
-	confirmTimeout   = 2 * time.Minute // unanswered extension UI requests die here
-	tosCachePositive = 60 * time.Second
-	tosCacheNegative = 15 * time.Second
-	tosCacheMax      = 256
-	loginMaxFails    = 20 // per IP per window
-	loginWindow      = 15 * time.Minute
+	confirmTimeout = 2 * time.Minute // unanswered extension UI requests die here
 )
 
-// ---- pbkdf2 (stdlib-only; avoids a new dependency for one call site) ----
+// ---- thin delegations onto the authz service (method shapes kept so the
+// rest of the server package and the tests are untouched) ----
 
-func pbkdf2Key(password, salt []byte, iterations, keyLen int) []byte {
-	prf := hmac.New(sha256.New, password)
-	hashLen := prf.Size()
-	numBlocks := (keyLen + hashLen - 1) / hashLen
-	var dk [sha256.Size]byte // keyLen is fixed at 32, one block
-	if numBlocks != 1 {
-		panic("pbkdf2Key: unsupported key length")
-	}
-	prf.Reset()
-	prf.Write(salt)
-	prf.Write([]byte{0, 0, 0, 1})
-	u := prf.Sum(nil)
-	copy(dk[:], u)
-	for i := 1; i < iterations; i++ {
-		prf.Reset()
-		prf.Write(u)
-		u = prf.Sum(nil)
-		for j := range dk {
-			dk[j] ^= u[j]
-		}
-	}
-	return dk[:]
-}
-
-// ---- admin password state (DataDir/admin.json) ----
-
-type adminState struct {
-	Salt       string `json:"salt"`
-	Hash       string `json:"hash"`
-	Iterations int    `json:"iterations"`
-}
-
-func (s *Server) loadAdmin() adminState {
-	data, err := os.ReadFile(s.adminPath)
-	if err != nil {
-		return adminState{}
-	}
-	var st adminState
-	if json.Unmarshal(data, &st) != nil || st.Hash == "" {
-		return adminState{}
-	}
-	return st
-}
-
-func (s *Server) adminPasswordSet() bool { return s.loadAdmin().Hash != "" }
+func (s *Server) adminPasswordSet() bool { return s.authz.Admin.PasswordSet() }
 
 func (s *Server) verifyAdminPassword(password string) bool {
-	st := s.loadAdmin()
-	if st.Hash == "" {
-		return false
-	}
-	salt, err1 := hex.DecodeString(st.Salt)
-	want, err2 := hex.DecodeString(st.Hash)
-	if err1 != nil || err2 != nil {
-		return false
-	}
-	iter := st.Iterations
-	if iter < 1 {
-		iter = pbkdf2Iterations
-	}
-	got := pbkdf2Key([]byte(password), salt, iter, sha256.Size)
-	return subtle.ConstantTimeCompare(got, want) == 1
+	return s.authz.Admin.Verify(password)
 }
 
 func (s *Server) saveAdminPassword(password string) error {
-	salt := make([]byte, 16)
-	if _, err := rand.Read(salt); err != nil {
-		return err
-	}
-	st := adminState{
-		Salt:       hex.EncodeToString(salt),
-		Hash:       hex.EncodeToString(pbkdf2Key([]byte(password), salt, pbkdf2Iterations, sha256.Size)),
-		Iterations: pbkdf2Iterations,
-	}
-	data, err := json.MarshalIndent(st, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmp := s.adminPath + ".tmp"
-	if err := os.WriteFile(tmp, append(data, '\n'), 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, s.adminPath)
+	return s.authz.Admin.SetPassword(password)
 }
 
-// ---- web sessions (memory-only: a host restart logs browsers out) ----
-
 func (s *Server) newWebSession() (token string, expiry time.Time) {
-	buf := make([]byte, 32)
-	if _, err := rand.Read(buf); err != nil {
-		panic("server: crypto/rand unavailable: " + err.Error())
-	}
-	token = hex.EncodeToString(buf)
-	expiry = time.Now().Add(sessionTTL)
-	s.sessMu.Lock()
-	// lazy purge of expired entries
-	now := time.Now()
-	for k, exp := range s.webSessions {
-		if now.After(exp) {
-			delete(s.webSessions, k)
-		}
-	}
-	s.webSessions[token] = expiry
-	s.sessMu.Unlock()
-	return token, expiry
+	return s.authz.Sessions.New()
 }
 
 func (s *Server) validWebSession(token string) bool {
-	if token == "" {
-		return false
-	}
-	s.sessMu.Lock()
-	defer s.sessMu.Unlock()
-	exp, ok := s.webSessions[token]
-	return ok && time.Now().Before(exp)
+	return s.authz.Sessions.Valid(token)
 }
 
 func (s *Server) dropWebSession(token string) {
-	s.sessMu.Lock()
-	delete(s.webSessions, token)
-	s.sessMu.Unlock()
+	s.authz.Sessions.Drop(token)
 }
 
-// ---- TOS session validation cache ----
-
-type tosCacheEntry struct {
-	ok bool
-	at time.Time
-}
-
-// tosOK reports whether the request's TOS cookie header is a logged-in
-// session on the configured TOS. Results are cached per cookie hash: the
-// login/state round trip is a TOS API call and browsers send the header on
-// every request.
 func (s *Server) tosOK(cookieHeader string) bool {
-	if strings.TrimSpace(cookieHeader) == "" {
-		return false
-	}
-	sum := sha256.Sum256([]byte(cookieHeader))
-	key := hex.EncodeToString(sum[:])
-	now := time.Now()
-	s.tosMu.Lock()
-	if e, ok := s.tosCache[key]; ok {
-		ttl := tosCacheNegative
-		if e.ok {
-			ttl = tosCachePositive
-		}
-		if now.Sub(e.at) < ttl {
-			s.tosMu.Unlock()
-			return e.ok
-		}
-	}
-	s.tosMu.Unlock()
-
-	ok := false
-	if c, err := tosbridge.NewCookieClient(s.tosBaseURL(), cookieHeader); err == nil {
-		// /v2/login/state is on the read allowlist; any auth failure makes
-		// getContext return an error for cookie clients.
-		_, err := c.Get("/v2/login/state")
-		ok = err == nil
-	}
-
-	s.tosMu.Lock()
-	if len(s.tosCache) > tosCacheMax {
-		s.tosCache = map[string]tosCacheEntry{}
-	}
-	s.tosCache[key] = tosCacheEntry{ok: ok, at: now}
-	s.tosMu.Unlock()
-	return ok
-}
-
-// ---- bridge token scope ----
-
-// bridgePrefixes are the endpoints a pi child needs. The token grants
-// nothing else (auth management, policy edits and model config stay with
-// the user).
-var bridgePrefixes = []string{
-	"/api/bridge/",
-	"/api/fs/",
-	"/api/search",
-	"/api/library/media",
-	"/api/library/folders",
-	"/api/tos/get",
+	return s.authz.TOS.Valid(cookieHeader)
 }
 
 func bridgeAllowed(path string) bool {
-	for _, p := range bridgePrefixes {
-		if strings.HasPrefix(path, p) {
-			return true
-		}
-	}
-	return false
+	return authz.BridgeAllowed(path)
+}
+
+func (s *Server) csrfOK(r *http.Request, principal string) bool {
+	return authz.CSRF(r, principal, clientHeader)
+}
+
+func sameHost(origin, host string) bool {
+	return authz.SameHost(origin, host)
+}
+
+func (s *Server) loginLimiterAllow(ip string) bool {
+	return s.authz.Limiter.Allow(ip)
+}
+
+func (s *Server) loginLimiterFail(ip string) {
+	s.authz.Limiter.Fail(ip)
 }
 
 // ---- middleware ----
@@ -277,58 +104,29 @@ func (s *Server) authWrap(next http.Handler) http.Handler {
 	})
 }
 
+// authenticate resolves the request principal: bridge token (scoped),
+// local admin session, or TOS cookie passthrough. Failure renders the
+// 401 body (transport concern, kept here).
 func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (string, bool) {
 	// 1. bridge token, scoped
 	if tok := r.Header.Get(bridgeHeader); tok != "" {
 		if agent.ValidBridgeToken(tok) && bridgeAllowed(r.URL.Path) {
-			return "bridge", true
+			return authz.BridgePrincipal, true
 		}
 	}
 	// 2. local admin session
 	if c, err := r.Cookie(sessionCookie); err == nil && s.validWebSession(c.Value) {
-		return "user", true
+		return authz.UserPrincipal, true
 	}
 	// 3. TOS cookie passthrough
 	if ck := r.Header.Get("Cookie"); ck != "" && s.tosOK(ck) {
-		return "user", true
+		return authz.UserPrincipal, true
 	}
 	writeJSON(w, http.StatusUnauthorized, map[string]any{
 		"error":        "unauthorized",
 		"password_set": s.adminPasswordSet(),
 	})
 	return "", false
-}
-
-func (s *Server) csrfOK(r *http.Request, principal string) bool {
-	if principal == "bridge" {
-		return true
-	}
-	switch r.Method {
-	case http.MethodGet, http.MethodHead, http.MethodOptions:
-		return true
-	}
-	// custom header: cross-site simple forms cannot carry it, and it
-	// triggers a CORS preflight we never answer
-	if r.Header.Get(clientHeader) == "" {
-		return false
-	}
-	if o := r.Header.Get("Origin"); o != "" && !sameHost(o, r.Host) {
-		return false
-	}
-	switch r.Header.Get("Sec-Fetch-Site") {
-	case "", "same-origin", "none":
-	default:
-		return false
-	}
-	return true
-}
-
-func sameHost(origin, host string) bool {
-	u, err := url.Parse(origin)
-	if err != nil || u.Host == "" {
-		return false
-	}
-	return u.Host == host
 }
 
 func isLoopback(r *http.Request) bool {
@@ -338,6 +136,14 @@ func isLoopback(r *http.Request) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
 }
 
 // ---- endpoints ----
@@ -426,42 +232,4 @@ func (s *Server) handleAuthPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-}
-
-// ---- login rate limiting ----
-
-type loginFails struct {
-	count int
-	start time.Time
-}
-
-func clientIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
-}
-
-func (s *Server) loginLimiterAllow(ip string) bool {
-	s.loginMu.Lock()
-	defer s.loginMu.Unlock()
-	now := time.Now()
-	if f, ok := s.loginFails[ip]; ok && now.Sub(f.start) < loginWindow && f.count >= loginMaxFails {
-		return false
-	}
-	return true
-}
-
-func (s *Server) loginLimiterFail(ip string) {
-	s.loginMu.Lock()
-	defer s.loginMu.Unlock()
-	now := time.Now()
-	f, ok := s.loginFails[ip]
-	if !ok || now.Sub(f.start) >= loginWindow {
-		s.loginFails[ip] = loginFails{count: 1, start: now}
-		return
-	}
-	f.count++
-	s.loginFails[ip] = f
 }
