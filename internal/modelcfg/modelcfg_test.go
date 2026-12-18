@@ -111,3 +111,33 @@ func TestWritePiModelsMulti(t *testing.T) {
 		}
 	}
 }
+
+// pi 1.7.0 schema rejects an empty apiKey (minLength 1) — which used to
+// invalidate the WHOLE models.json and take every provider down (the
+// "聊天无法连接" regression). Keyless endpoints must get a non-empty
+// placeholder; keyed ones keep the $ENV reference.
+func TestWritePiModelsKeylessPlaceholder(t *testing.T) {
+	dir := t.TempDir()
+	c := Config{Providers: []Provider{
+		{Name: "DeepSeek", BaseURL: "https://api.deepseek.com/v1", APIKey: "sk-a", Model: "deepseek-chat"},
+		{Name: "Ollama", BaseURL: "http://127.0.0.1:11434/v1", Model: "qwen3"},
+	}}
+	if _, err := WritePiModels(dir, c); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(filepath.Join(dir, "models.json"))
+	s := string(data)
+	if strings.Contains(s, `"apiKey": ""`) || strings.Contains(s, `"apiKey":""`) {
+		t.Fatalf("empty apiKey still written:\n%s", s)
+	}
+	if !strings.Contains(s, `$PAGENT_MODEL_KEY_0`) {
+		t.Fatalf("keyed provider lost its env reference:\n%s", s)
+	}
+	if !strings.Contains(s, `"apiKey": "pagent-noauth"`) {
+		t.Fatalf("keyless provider missing placeholder:\n%s", s)
+	}
+	// the placeholder must never leak the stored key into the file (SEC-6)
+	if strings.Contains(s, "sk-a") {
+		t.Fatalf("plaintext key leaked into models.json:\n%s", s)
+	}
+}

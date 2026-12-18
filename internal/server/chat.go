@@ -73,11 +73,21 @@ func (s *Server) handlePutModels(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
 		return
 	}
-	// empty api_key keeps the stored one per provider (settings form omits it)
+	// empty api_key keeps the stored one (the settings form omits keys).
+	// Inherit by endpoint, not by list position: adding a second model of
+	// the same provider must reuse its key — a saved empty key would leave
+	// the provider unusable and (before the placeholder fix) invalidate
+	// the whole pi models.json. Clearing a key means removing the provider.
 	old, _ := modelcfg.Load(s.modelPath)
 	for i := range in.Providers {
-		if in.Providers[i].APIKey == "" && i < len(old.Providers) && old.Providers[i].SameEndpoint(in.Providers[i]) {
-			in.Providers[i].APIKey = old.Providers[i].APIKey
+		if in.Providers[i].APIKey != "" {
+			continue
+		}
+		for _, prev := range old.Providers {
+			if prev.SameEndpoint(in.Providers[i]) {
+				in.Providers[i].APIKey = prev.APIKey
+				break
+			}
 		}
 	}
 	if !in.Valid() {

@@ -127,9 +127,13 @@ func PiModelsJSON(c Config) ([]byte, error) {
 		}
 		// Keys ride on the child's environment ($NAME interpolation, see
 		// pi docs/models-configuration.md) instead of the file (SEC-6).
-		// Keyless endpoints (local Ollama & friends) keep a literal empty
-		// key: an unset env var must not turn the provider unavailable.
-		apiKey := ""
+		// Keyless endpoints (local Ollama & friends) get a literal
+		// placeholder: pi's models.json schema rejects an empty apiKey
+		// (minLength 1), which would invalidate the WHOLE file and take
+		// every provider down. The placeholder satisfies the schema;
+		// auth-less endpoints ignore the header. Keyed providers reference
+		// the injected env var as before.
+		apiKey := noAuthKey
 		if p.APIKey != "" {
 			apiKey = "$" + EnvVarName(i)
 		}
@@ -222,3 +226,7 @@ func (p Provider) SameEndpoint(other Provider) bool {
 	return p.BaseURL == other.BaseURL && p.API == other.API &&
 		(p.Model == other.Model || p.Name == other.Name)
 }
+
+// noAuthKey is the literal apiKey written for keyless providers: non-empty
+// (pi schema requires minLength 1) and ignored by auth-less endpoints.
+const noAuthKey = "pagent-noauth"
