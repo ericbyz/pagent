@@ -232,6 +232,87 @@ deny 清单在所有模式下优先；宿主不可达时阻止工具执行。运
   原子改名；磁盘余量 < 模型大小 + 64 MiB 拒绝。已安装目录
   `/var/lib/pagent-embed/<model>/`（BGE-zh 兼容按当前目录查找）。
 
+### 模型注册表（V2 Phase 1，internal/db + internal/model + internal/ai）
+
+语义检索的模型管理正在升级为统一注册表（设计见
+[architecture-v2.md](architecture-v2.md)，审计依据
+[architecture-v2-audit.md](architecture-v2-audit.md)）。Phase 1 已落地：
+
+- **Migration Runner**（internal/db）：启动时对 search.db 执行带版本与
+  checksum 的增量迁移（schema_migrations 表）。Migration 001 建
+  ai_models / ai_model_artifacts / ai_model_bindings 三表；全部为新增
+  表，旧链路（chunks/files/file_models/media_text）不受影响。
+- **Registry**（internal/model）：Manifest 解析与校验（model_id/能力/
+  artifact sha256）、Repository 读写、绑定互斥默认（partial unique index）、
+  **空间指纹** = sha256(artifact_hash|tokenizer_hash|revision|pooling|
+  normalization|dimensions)。端点 URL 不参与指纹（与上面旧
+  `sha256(base_url\0model)` 的语义差异是 V2 的核心修正点）；
+  remote 模型落在 `remote:` 命名空间且初始 `unverified`。
+- **AI Manager**（internal/ai）：capability → 默认模型 → Provider 路由
+  入口；`SyncEmbeddingConfig` 在每次启动与设置保存（PUT /api/embed）时把
+  embed.cfg.json 幂等导入注册表并注册 Provider；本地三个引脚模型常驻
+  可切换（端点共用）。API key 仍只在 embed.cfg.json / 环境变量，
+  注册表不存凭据（SEC-6）。
+- **API**（全部经鉴权/CSRF 中间件，Q-2 测试齐备）：
+  `GET /api/ai/models`（模型列表 + 安装探测 + 指纹 + 空间状态）、
+  `GET /api/ai/capabilities`、`PUT /api/ai/capabilities/{name}`（切换默认）。
+  安装探测只对回环端点生效（`GET :18261/catalog`），远程端点不探测。
+- **兼容性**：检索链路仍走旧 `file_models` 指纹（不变）；绑定切换是
+  元数据操作，在 Search V2（Phase 4）迁移向量之前不改变检索行为。
+
+### 任务系统（V2 Phase 2，internal/jobs + search 集成）
+
+耗时 AI 任务统一记录在 `ai_jobs` / `ai_job_items` / `ai_job_events`
+（Migration 002，V2 §8.3；idempotency_key 的唯一索引由 Store 的
+active 检查代替——同一选择的任务结束后允许再次提交）。
+
+- **持久化语义**：一次 reindex = 一个 Job；发现阶段注册的待处理文件 =
+  Item（进度只计 COMPLETED）。文件级成功/失败/跳过独立落盘，
+  单文件失败不影响其余文件。
+- **租约与恢复**：Job/Item 均带 `worker_id`+`lease_until`；运行中每分钟
+  心跳续约（媒体抽取 45 分钟也安全）。进程重启后 `ResumeInterrupted`
+  恢复过期租约的 reindex：沿用原 Job 身份续跑剩余 Item
+  （mtime 比对使已完成文件的开销可忽略），不再从零开始。
+- **取消/重试/暂停**：`Stop()` 同时取消内存任务与 Job 行；
+  `/api/jobs/{id}/retry` 重置 FAILED/未完成 Item 后按原身份续跑；
+  排队任务可暂停（PAUSED 不参与领取）。
+- **Scheduler**（internal/jobs.Scheduler）：通用领取循环
+  （优先级 P0>P2、租约、恢复、重试上限、panic 隔离），单元测试
+  覆盖双 Worker 竞争/优先级/恢复/取消/重试全部验收点。Phase 2 只有
+  reindex 一种任务类型且由索引器驱动；Phase 3 媒体任务接入后启用
+  Scheduler 执行器注册。
+- **API**（全部过鉴权/CSRF，Q-2 用例齐备）：`GET /api/jobs`、
+  `GET /api/jobs/{id}`（含 items/events）、`POST /api/jobs`（type=
+  document.reindex）、`POST /api/jobs/{id}/cancel|retry|pause|resume`。
+
+### 媒体资产管理（V2 Phase 3，internal/media）
+
+媒体识别结果除了转写文本（media_text，检索用），现在还落盘为结构化
+标注（Migration 003 五表，V2 §8.4）：
+
+- **worker 协议扩展**：宿主设置 `PAGENT_STRUCTURED=1` 后，worker 在最终
+  文本数组前额外输出一个 `{"annotations":[...]}` 对象，保留 OCR 置信度、
+  MobileNet top-3 概率、ASR 时间戳。旧宿主不设该变量、只读最终数组，
+  协议向后兼容。调用链已收编到 `media.Extract`（staging/执行/解析）。
+- **标注入库**（media.Store.Record）：`media_assets` 每媒体文件一行
+  （asset_id=path 哈希，稳定可重放）；每任务一条**当前**标注
+  （is_current=1 唯一，重识别自动归档旧版本为历史）；标注带
+  model_id + model_fingerprint（worker 目录模型文件的 sha256，进程内缓存）。
+- **标签隔离（V2 §6.4 硬要求）**：`media_asset_tags.source` 区分
+  `user` / `model`。模型标注只写 model 行（source_key=模型 id）；
+  `PUT /api/media/assets/{id}/tags` 只替换 user 行。重复识别、换模型
+  重跑都不会覆盖用户标签。
+- **独立重试**：`media.analyze` 是第二种 Job 类型（media.Analyzer
+  执行器：单 Item=单文件，失败精确落到该 Item）。上传钩子把新上传的
+  图片/音频/视频直接入队（上传立即返回，V2 §6.2）。通用 Scheduler
+  在此阶段启用，ClaimTypes 白名单保证不会抢占索引器自管的 reindex。
+- **API**（鉴权/CSRF 全覆盖，Q-2 用例齐）：`GET /api/media/assets`、
+  `GET /api/media/assets/{id}`（当前标注）、`.../annotations`、
+  `.../tags`、`PUT .../tags`（仅 user 行）。
+- **CLIP**：Provider 接口（ai.ImageEmbeddingProvider）与 media_embeddings
+  表已就位（space_id 隔离，图文必须同指纹空间）；模型部署与编码链路
+  属 Phase 3.5，本阶段不引入新模型下载。
+
 ### 媒体识别流水线（local_media.py，每文件一个 worker 子进程）
 
 ```
