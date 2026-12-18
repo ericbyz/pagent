@@ -285,6 +285,28 @@ active 检查代替——同一选择的任务结束后允许再次提交）。
   `GET /api/jobs/{id}`（含 items/events）、`POST /api/jobs`（type=
   document.reindex）、`POST /api/jobs/{id}/cancel|retry|pause|resume`。
 
+### 权限层目标形态（internal/authz，待实施）
+
+现状是四套机制分散：HTTP 认证（server/auth.go）、工具策略（internal/policy,
+按工具名）、文件围栏（internal/nasfs）、TOS 委托会话（library+tosbridge）。
+目标：收拢为独立权限包，统一决策模型 **Subject → Resource → Action →
+Decision(Allow/Deny/Confirm+作用域)**：
+
+```
+internal/authz/
+├── identity.go   # Subject 解析：TOS 用户 / 本地管理员 / agent(bridge token) / 匿名
+├── session.go    # 本地会话存储 + TOS 会话校验缓存（从 server/auth.go 迁入）
+├── csrf.go       # 写请求 CSRF 判定（迁入）
+├── decision.go   # 统一决策入口；server 只保留薄 HTTP 中间件
+├── policy.go     # 策略 v2：规则=(工具, 参数匹配器, 决策, 作用域:单次/会话/限时)（P1-8/F-6 落点）
+├── fence.go      # 文件围栏作为 Resource 后端（nasfs 适配）
+└── tos.go        # TOS 适配器：用户身份映射、共享权限回读（F-17 多用户地基）
+```
+
+实施顺序：A 抽取（auth.go 迁入，行为零变化）→ B 统一决策（policy+nasfs
+接入同一 Decision 接口，即策略 v2）→ C TOS 深度适配（按 TOS 用户隔离
+会话/资料库/围栏）。server 包保持传输层职责，业务 handler 不做鉴权判断。
+
 ### 索引空间（V2 Phase 4，Search V2 多模型共存）
 
 Migration 004 四表（ai_index_spaces / ai_index_bindings / chunk_embeddings /
