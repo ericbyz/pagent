@@ -79,22 +79,43 @@ def main() -> int:
     # qaq). Keep it empty for all-users visibility; the service still runs
     # as the dedicated user via the systemd unit.
 
-    # UI mode: open_path with a fixed port, consistent everywhere
-    if not cfg.get("open_path"):
-        err("pagent must use open_path mode (port-based web UI)")
-    m = re.match(r"^http://\$\{ip\}:(\d+)$", cfg.get("path", ""))
-    if not m:
-        err(f"open_path mode expects path like http://${{ip}}:<port>, got {cfg.get('path')!r}")
+    # UI mode: .sock access (guide §8.3.2.2) — iframe + platform proxy route.
+    # The platform session gate applies there; pagent ships no own login.
+    if cfg.get("open_path"):
+        err("open_path (port mode) is forbidden: port mode has no platform "
+            "authentication (guide §8.3.2.1). Use the .sock mode.")
+    if cfg.get("type") != "iframe":
+        err(f"type must be 'iframe' (.sock mode), got {cfg.get('type')!r}")
+    if cfg.get("path") != f"/{app_id}/":
+        err(f"path must be '/{app_id}/' in .sock mode, got {cfg.get('path')!r}")
+    if not os.path.exists("web/dist/index.html"):
+        err("web/dist/index.html missing — run `npm run build` in web/ before validating")
+    if not os.path.exists(f"nginx/{app_id}.conf"):
+        err(f"missing nginx/{app_id}.conf (.sock mode requires it, guide §8.3.2.2)")
     else:
-        port = int(m.group(1))
-        if port != UI_PORT:
-            err(f"config.ini path port {port} != expected {UI_PORT}")
-        if port in RESERVED_PORTS:
-            err(f"port {port} is a TOS reserved port")
-        if port in TAKEN_PORTS:
-            err(f"port {port} is already taken by another TOS app (registry)")
-        if not (8000 <= port <= 19999):
-            advisories.append(f"port {port} is outside the recommended 8000-19999 range")
+        nconf_raw = open(f"nginx/{app_id}.conf", encoding="utf-8").read()
+        nconf = "\n".join(re.sub(r"#.*$", "", l) for l in nconf_raw.splitlines())
+        if "server {" in nconf or "server{" in nconf:
+            err("nginx conf must not contain server{} blocks (guide §8.11)")
+        for needle in (f"location /{app_id}/",
+                       f"location ~ ^/v2/proxy/{app_id}/(.*)",
+                       "/var/api/pagent.sock",
+                       "location = /auth-pagent",
+                       "@redirect_to_auth_pagent",
+                       "return 302 $scheme://$http_host/tos/",
+                       "X-Original-AppId pagent",
+                       "proxy_set_header Host $http_host"):
+            if needle not in nconf:
+                err(f"nginx/{app_id}.conf: missing {needle!r}")
+        # the platform's CloudSync conf owns @redirect_to_auth — redefining
+        # it would fail nginx -t on every box
+        if re.search(r"@redirect_to_auth\b", nconf):
+            err("nginx conf must use a unique named redirect (@redirect_to_auth_pagent), "
+                "not @redirect_to_auth (owned by CloudSync)")
+    if not os.path.exists("webui.bz2.stamp") and not os.path.exists("web/dist/index.html"):
+        pass  # webui.bz2 itself is produced by build.sh from web/dist
+    if f"webui" not in open("scripts/build.sh", encoding="utf-8").read():
+        err("build.sh must package webui.bz2 (mandatory in .sock mode)")
 
     # env file
     env_path = f"{app_id}.env"
@@ -125,7 +146,9 @@ def main() -> int:
     else:
         svc = open(svc_path, encoding="utf-8").read()
         for needle in (f"User={app_id}", "NoNewPrivileges=true", "ProtectSystem=strict",
-                       f"ReadWritePaths=/usr/local/{app_id}/data", "ExecStart=/usr/local/pagent/bin/pagent serve"):
+                       f"ReadWritePaths=/usr/local/{app_id}/data", "ExecStart=/usr/local/pagent/bin/pagent serve",
+                       "mkdir -p /var/api", "PrivateTmp=false",
+                       "ReadWritePaths=/usr/local/pagent/data -/tmp/api"):
             if needle not in svc:
                 err(f"{svc_path}: missing {needle!r}")
         if re.search(r"^Restart=", svc, re.M):
@@ -134,6 +157,12 @@ def main() -> int:
             err(f"{svc_path}: MemoryDenyWriteExecute=true breaks the Bun runtime (pi)")
         if "Requires=" in svc:
             err(f"{svc_path}: Requires= must not be used")
+        # the dev identity must never ship enabled (fail-closed auth)
+        if "PAGENT_DEV_USER" in svc:
+            err(f"{svc_path}: PAGENT_DEV_USER must not be set in the shipped unit")
+        if re.search(r"ReadWritePaths=.*(?<!-)/var/api", svc):
+            err(f"{svc_path}: never list /var/api in ReadWritePaths — it is a "
+                "symlink to /tmp/api on TOS and fails the mount namespace (226)")
 
     # lang coverage
     lang_path = f"{app_id}.lang"
@@ -147,9 +176,9 @@ def main() -> int:
         if missing:
             advisories.append(f"{len(missing)} documented languages missing: {', '.join(missing)}")
         stale = re.findall(r":1[0-9]{4}", content)
-        wrong = [p for p in set(stale) if not p.endswith(str(UI_PORT))]
-        if wrong:
-            err(f"{lang_path}: stale port refs {wrong} (expected :{UI_PORT})")
+        if stale:
+            err(f"{lang_path}: stale port refs {sorted(set(stale))} — the UI is "
+                "served at /pagent/ through the platform proxy (no port)")
         for section in re.split(r"\n(?=\[)", content):
             sm = re.match(r"\[([a-z-]+)\]", section)
             if not sm:

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 
-import { request } from "./api";
+import { API_BASE, request } from "./api";
 import { t } from "./i18n";
 import CopyText from "./CopyText.vue";
 import LibraryIndex from "./LibraryIndex.vue";
@@ -255,7 +255,7 @@ function onFilterInput() {
 
 async function loadStatus() {
   try {
-    const resp = await fetch("/api/search/status");
+    const resp = await fetch(API_BASE + "/api/search/status");
     status.value = await resp.json();
   } catch { /* offline */ }
 }

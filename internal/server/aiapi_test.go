@@ -109,9 +109,8 @@ func TestAIRequiresAuth(t *testing.T) {
 
 // authenticated but no CSRF header → 403 (SEC-2 applies to new routes too).
 func TestAISetDefaultRequiresCSRF(t *testing.T) {
-	ts, srv := newAuthedTestServer(t)
-	token, _ := srv.newWebSession()
-	c := &http.Client{Transport: authedTransport{inner: http.DefaultTransport, cookie: token, csrfless: true}}
+	ts, _ := newAuthedTestServer(t)
+	c := &http.Client{Transport: authedTransport{inner: http.DefaultTransport, cookie: testTOSCookie(), csrfless: true}}
 	req, _ := http.NewRequest(http.MethodPut,
 		ts.URL+"/api/ai/capabilities/document_embedding",
 		strings.NewReader(`{"model_id":"bge-small-zh-v1.5"}`))

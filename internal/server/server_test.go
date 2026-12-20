@@ -5,13 +5,102 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/ericbyz/pagent/internal/agent"
 	"github.com/ericbyz/pagent/internal/config"
 )
+
+// The identity fixtures (authz Phase C): a fake TOS plus the session
+// cookies a logged-in administrator would carry. testTOSCookie() is the
+// credential string tests inject the same way the real browser does.
+const (
+	testAdminSession = "sess-admin" // TMSESSNAME the fake TOS accepts as admin
+	testUserSession  = "sess-user"  // TMSESSNAME accepted as a normal user
+	testTOSCSRF      = "csrf-test"
+)
+
+func testTOSCookie() string {
+	return "TMSESSNAME=" + testAdminSession + "; X-Csrf-Token=" + testTOSCSRF
+}
+
+func testUserTOSCookie() string {
+	return "TMSESSNAME=" + testUserSession + "; X-Csrf-Token=" + testTOSCSRF
+}
+
+// fakeTOS speaks enough of the TOS web API for the fixtures: identity from
+// the session cookie (administrator "qaq") plus one whitelisted GET. The
+// folders argument is the raw /v2/folder/list body.
+func fakeTOS(t *testing.T, folders string) *httptest.Server {
+	t.Helper()
+	mux := http.NewServeMux()
+	authed := func(w http.ResponseWriter, r *http.Request) bool {
+		ck, err := r.Cookie("TMSESSNAME")
+		if err != nil || (ck.Value != testAdminSession && ck.Value != testUserSession) {
+			_, _ = w.Write([]byte(`{"is_login":false,"code":false,"msg":"please login"}`))
+			return false
+		}
+		return true
+	}
+	mux.HandleFunc("/v2/desktop/init", func(w http.ResponseWriter, r *http.Request) {
+		ck, err := r.Cookie("TMSESSNAME")
+		if err != nil {
+			_, _ = w.Write([]byte(`{"is_login":false,"code":false,"msg":"please login"}`))
+			return
+		}
+		switch ck.Value {
+		case testAdminSession:
+			_, _ = w.Write([]byte(`{"is_login":true,"code":true,"data":{"tosuser":"qaq","user_role":0}}`))
+		case testUserSession:
+			_, _ = w.Write([]byte(`{"is_login":true,"code":true,"data":{"tosuser":"paguser","user_role":2}}`))
+		default:
+			_, _ = w.Write([]byte(`{"is_login":false,"code":false,"msg":"please login"}`))
+		}
+	})
+	mux.HandleFunc("/v2/login/state", func(w http.ResponseWriter, r *http.Request) {
+		if !authed(w, r) {
+			return
+		}
+		_, _ = w.Write([]byte(`{"is_login":true,"code":true,"data":true}`))
+	})
+	mux.HandleFunc("/v2/app/check_access/pagent", func(w http.ResponseWriter, r *http.Request) {
+		if !authed(w, r) {
+			return
+		}
+		_, _ = w.Write([]byte(`{"is_login":true,"code":true,"data":true}`))
+	})
+	mux.HandleFunc("/v2/folder/list", func(w http.ResponseWriter, r *http.Request) {
+		if !authed(w, r) {
+			return
+		}
+		_, _ = w.Write([]byte(folders))
+	})
+	return httptest.NewServer(mux)
+}
+
+// testDir is a TempDir whose cleanup tolerates Windows async sqlite file
+// release (modernc keeps the main db locked for a while after Close; the
+// retry loop below outwaits it instead of failing the test).
+func testDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "pagent-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		for i := 0; i < 50; i++ {
+			if os.RemoveAll(dir) == nil {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	})
+	return dir
+}
 
 func newTestServer(t *testing.T) *httptest.Server {
 	t.Helper()
@@ -20,8 +109,9 @@ func newTestServer(t *testing.T) *httptest.Server {
 }
 
 // newAuthedTestServer builds a server whose default client authenticates as
-// a logged-in user (web session cookie + CSRF header), the same way the real
-// browser does. The raw *Server is returned for tests that wire extra state.
+// the fake TOS's administrator (session cookies + CSRF header), the same
+// way the real browser does. The raw *Server is returned for tests that
+// wire extra state.
 func newAuthedTestServer(t *testing.T) (*httptest.Server, *Server) {
 	t.Helper()
 	assets := fstest.MapFS{
@@ -29,20 +119,24 @@ func newAuthedTestServer(t *testing.T) (*httptest.Server, *Server) {
 		"assets/app.js": &fstest.MapFile{Data: []byte("console.log('app')")},
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	srv := New(config.Config{Port: 0}, logger, assets, nil, nil)
+	cfg := config.Config{Port: 0, DataDir: testDir(t)}
+	cfg.TOSBaseURL = fakeTOS(t, `{"is_login":true,"code":true,"data":[]}`).URL
+	srv := New(cfg, logger, assets)
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
+	t.Cleanup(srv.CloseTenants)
 
-	token, _ := srv.newWebSession()
-	ts.Client().Transport = authedTransport{inner: ts.Client().Transport, cookie: token}
+	ts.Client().Transport = authedTransport{inner: ts.Client().Transport, cookie: testTOSCookie()}
 	return ts, srv
 }
 
-// authedTransport injects session/bridge credentials and the CSRF custom
-// header. csrfless disables the header to assert the 403 path.
+// authedTransport injects the TOS session cookies (or a bridge token) and
+// the CSRF custom header; the request-level X-Csrf-Token is derived from
+// the cookies (the platform channel contract). csrfless drops the client
+// header to assert the 403 path.
 type authedTransport struct {
 	inner    http.RoundTripper
-	cookie   string
+	cookie   string // full TOS cookie header, e.g. testTOSCookie()
 	bridge   string
 	csrfless bool
 }
@@ -50,11 +144,18 @@ type authedTransport struct {
 func (a authedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	req2 := req.Clone(req.Context())
 	if a.cookie != "" {
-		session := sessionCookie + "=" + a.cookie
 		if prev := req2.Header.Get("Cookie"); prev != "" {
-			req2.Header.Set("Cookie", prev+"; "+session)
+			req2.Header.Set("Cookie", prev+"; "+a.cookie)
 		} else {
-			req2.Header.Set("Cookie", session)
+			req2.Header.Set("Cookie", a.cookie)
+		}
+		if !strings.HasPrefix(req2.URL.Path, "/api/bridge/") && req2.Header.Get("X-Csrf-Token") == "" {
+			for _, part := range strings.Split(a.cookie, "; ") {
+				if strings.HasPrefix(part, "X-Csrf-Token=") {
+					req2.Header.Set("X-Csrf-Token", strings.TrimPrefix(part, "X-Csrf-Token="))
+					break
+				}
+			}
 		}
 	}
 	if a.bridge != "" {
@@ -124,7 +225,7 @@ func TestAuthRequired(t *testing.T) {
 
 func TestBridgeTokenScope(t *testing.T) {
 	ts := newTestServer(t)
-	token, release := agent.NewBridgeToken()
+	token, release := agent.NewBridgeToken("qaq")
 	t.Cleanup(release)
 
 	// token grants the bridge endpoints
@@ -171,9 +272,8 @@ func TestBridgeTokenScope(t *testing.T) {
 func TestCSRFRejected(t *testing.T) {
 	// authenticated user, but the mutating request lacks the custom header
 	// (what a cross-site simple form looks like) → 403
-	ts, srv := newAuthedTestServer(t)
-	token, _ := srv.newWebSession()
-	c := &http.Client{Transport: authedTransport{inner: http.DefaultTransport, cookie: token, csrfless: true}}
+	ts := newTestServer(t)
+	c := &http.Client{Transport: authedTransport{inner: http.DefaultTransport, cookie: testTOSCookie(), csrfless: true}}
 	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/chat/prompt",
 		strings.NewReader(`{"message":"hi"}`))
 	req.Header.Set("Content-Type", "application/json")
@@ -189,7 +289,7 @@ func TestCSRFRejected(t *testing.T) {
 
 	// wrong origin → 403
 	c2 := &http.Client{Transport: authedTransport{
-		inner: http.DefaultTransport, cookie: token,
+		inner: http.DefaultTransport, cookie: testTOSCookie(),
 	}}
 	req2, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/chat/prompt",
 		strings.NewReader(`{"message":"hi"}`))
@@ -300,15 +400,17 @@ func TestBridgePolicyEndpoint(t *testing.T) {
 func TestBridgePolicyRespectsConfiguredPreset(t *testing.T) {
 	assets := fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("x")}}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	srv := New(config.Config{
+	cfg := config.Config{
 		Port:         0,
 		PolicyPreset: "read-only",
 		PolicyDeny:   []string{"grep"},
-	}, logger, assets, nil, nil)
+	}
+	cfg.TOSBaseURL = fakeTOS(t, `{"is_login":true,"code":true,"data":[]}`).URL
+	srv := New(cfg, logger, assets)
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
-	tok, _ := srv.newWebSession()
-	ts.Client().Transport = authedTransport{inner: ts.Client().Transport, cookie: tok}
+	t.Cleanup(srv.CloseTenants)
+	ts.Client().Transport = authedTransport{inner: ts.Client().Transport, cookie: testTOSCookie()}
 
 	for _, tc := range []struct{ tool, want string }{
 		{"read", `{"decision":"allow"`},

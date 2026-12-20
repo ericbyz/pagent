@@ -13,16 +13,16 @@ import (
 // removing a skill bounces the pi session, which re-scans the directories
 // on the next spawn (hot reload for the agent).
 func (s *Server) registerSkillsRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("GET /api/skills", s.handleSkillsList)
-	mux.HandleFunc("POST /api/skills", s.handleSkillsInstall)
-	mux.HandleFunc("DELETE /api/skills/{name}", s.handleSkillsRemove)
+	mux.HandleFunc("GET /api/skills", s.tHandler((*Tenant).handleSkillsList))
+	mux.HandleFunc("POST /api/skills", s.requireAdminHandler((*Tenant).handleSkillsInstall))
+	mux.HandleFunc("DELETE /api/skills/{name}", s.requireAdminHandler((*Tenant).handleSkillsRemove))
 }
 
-func (s *Server) handleSkillsList(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, skills.List(s.cfg.BuiltinSkillsDir, s.cfg.InstalledSkillsDir))
+func (t *Tenant) handleSkillsList(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, skills.List(t.cfg.BuiltinSkillsDir, t.cfg.InstalledSkillsDir))
 }
 
-func (s *Server) handleSkillsInstall(w http.ResponseWriter, r *http.Request) {
+func (t *Tenant) handleSkillsInstall(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "expected multipart form with a zip file"})
 		return
@@ -47,23 +47,23 @@ func (s *Server) handleSkillsInstall(w http.ResponseWriter, r *http.Request) {
 	}
 	out.Close()
 
-	info, err := skills.Install(tmp, s.cfg.InstalledSkillsDir)
+	info, err := skills.Install(tmp, t.cfg.InstalledSkillsDir)
 	os.Remove(tmp)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	s.manager.Restart()
+	t.manager.Restart()
 	writeJSON(w, http.StatusOK, info)
 }
 
-func (s *Server) handleSkillsRemove(w http.ResponseWriter, r *http.Request) {
+func (t *Tenant) handleSkillsRemove(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	if err := skills.Remove(s.cfg.InstalledSkillsDir, name); err != nil {
+	if err := skills.Remove(t.cfg.InstalledSkillsDir, name); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	s.manager.Restart()
+	t.manager.Restart()
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

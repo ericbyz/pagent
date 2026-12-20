@@ -12,14 +12,19 @@ import (
 // delivered to the child through its environment; the token dies with the
 // session. The registry is process-global because automation sessions are
 // spawned outside the Manager.
+//
+// Tokens carry their OWNER (the TOS user the session runs for, authz
+// Phase C): bridge calls reach tenant-scoped state through the owner, so a
+// child can never read another user's data even if it tries.
 var (
 	tokensMu sync.RWMutex
-	tokens   = map[string]struct{}{}
+	tokens   = map[string]string{} // token -> owner (TOS username)
 )
 
-// NewBridgeToken mints a random token and registers it. The returned release
-// func removes it again (idempotent); Session.Close calls it.
-func NewBridgeToken() (token string, release func()) {
+// NewBridgeToken mints a random token owned by `owner` and registers it.
+// The returned release func removes it again (idempotent); Session.Close
+// calls it.
+func NewBridgeToken(owner string) (token string, release func()) {
 	buf := make([]byte, 32)
 	if _, err := rand.Read(buf); err != nil {
 		// crypto/rand failing means the host keyring is broken; refuse to run
@@ -28,7 +33,7 @@ func NewBridgeToken() (token string, release func()) {
 	}
 	token = hex.EncodeToString(buf)
 	tokensMu.Lock()
-	tokens[token] = struct{}{}
+	tokens[token] = owner
 	tokensMu.Unlock()
 	var once sync.Once
 	return token, func() {
@@ -40,13 +45,14 @@ func NewBridgeToken() (token string, release func()) {
 	}
 }
 
-// ValidBridgeToken reports whether tok is a live child's token.
-func ValidBridgeToken(tok string) bool {
+// ValidBridgeToken reports whether tok is a live child's token and returns
+// its owner ("" owner = legacy/ownerless, treated as valid but tenant-less).
+func ValidBridgeToken(tok string) (owner string, ok bool) {
 	if tok == "" {
-		return false
+		return "", false
 	}
 	tokensMu.RLock()
 	defer tokensMu.RUnlock()
-	_, ok := tokens[tok]
-	return ok
+	owner, ok = tokens[tok]
+	return owner, ok
 }

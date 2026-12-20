@@ -14,27 +14,29 @@ import (
 	"github.com/ericbyz/pagent/internal/modelcfg"
 )
 
+// confirmTimeout is how long an unanswered confirmation dialog (policy
+// extension_ui_request) stays replayable before it is cancelled.
+const confirmTimeout = 2 * time.Minute
+
 // registerChatRoutes wires the model-config and chat endpoints. Chat events
 // stream to the browser as SSE; pi's JSON is forwarded verbatim so the web
 // side owns event semantics (text deltas, tool calls, confirmation cards).
 func (s *Server) registerChatRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/models", s.handleGetModels)
-	mux.HandleFunc("PUT /api/models", s.handlePutModels)
-	mux.HandleFunc("GET /api/chat/models", s.handleChatModels)
-	mux.HandleFunc("POST /api/chat/model", s.handleChatSetModel)
-	mux.HandleFunc("GET /api/chat/sessions", s.handleChatSessions)
-	mux.HandleFunc("DELETE /api/chat/sessions", s.handleChatSessionDelete)
-	if s.tosPath != "" {
-		s.registerTOSRoutes(mux)
-	}
-	mux.HandleFunc("POST /api/chat/session/switch", s.handleChatSessionSwitch)
-	mux.HandleFunc("POST /api/chat/session/rename", s.handleChatSessionRename)
-	mux.HandleFunc("GET /api/chat/events", s.handleChatEvents)
-	mux.HandleFunc("POST /api/chat/prompt", s.handleChatPrompt)
-	mux.HandleFunc("POST /api/chat/abort", s.handleChatAbort)
-	mux.HandleFunc("POST /api/chat/new", s.handleChatNew)
-	mux.HandleFunc("GET /api/chat/history", s.handleChatHistory)
-	mux.HandleFunc("POST /api/chat/ui-response", s.handleChatUIResponse)
+	mux.HandleFunc("PUT /api/models", s.handlePutModels) // admin-gated in-handler
+	mux.HandleFunc("GET /api/chat/models", s.tHandler((*Tenant).handleChatModels))
+	mux.HandleFunc("POST /api/chat/model", s.tHandler((*Tenant).handleChatSetModel))
+	mux.HandleFunc("GET /api/chat/sessions", s.tHandler((*Tenant).handleChatSessions))
+	mux.HandleFunc("DELETE /api/chat/sessions", s.tHandler((*Tenant).handleChatSessionDelete))
+	s.registerTOSRoutes(mux)
+	mux.HandleFunc("POST /api/chat/session/switch", s.tHandler((*Tenant).handleChatSessionSwitch))
+	mux.HandleFunc("POST /api/chat/session/rename", s.tHandler((*Tenant).handleChatSessionRename))
+	mux.HandleFunc("GET /api/chat/events", s.tHandler((*Tenant).handleChatEvents))
+	mux.HandleFunc("POST /api/chat/prompt", s.tHandler((*Tenant).handleChatPrompt))
+	mux.HandleFunc("POST /api/chat/abort", s.tHandler((*Tenant).handleChatAbort))
+	mux.HandleFunc("POST /api/chat/new", s.tHandler((*Tenant).handleChatNew))
+	mux.HandleFunc("GET /api/chat/history", s.tHandler((*Tenant).handleChatHistory))
+	mux.HandleFunc("POST /api/chat/ui-response", s.tHandler((*Tenant).handleChatUIResponse))
 }
 
 func (s *Server) handleGetModels(w http.ResponseWriter, _ *http.Request) {
@@ -67,7 +69,12 @@ func (s *Server) handleGetModels(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
+// handlePutModels saves the provider list. Administrators manage the list
+// freely; a normal user may ADD providers (their own endpoints and keys)
+// but cannot modify, delete or re-default the existing ones (authz Phase C
+// product rule: 新增可以，管理不行).
 func (s *Server) handlePutModels(w http.ResponseWriter, r *http.Request) {
+	admin := s.subjectAdmin(r)
 	var in modelcfg.Config
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&in); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
@@ -90,6 +97,29 @@ func (s *Server) handlePutModels(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if !admin {
+		// append-only: every pre-existing provider must survive untouched,
+		// and the default model stays as the admin set it
+		for _, prev := range old.Providers {
+			found := false
+			for _, np := range in.Providers {
+				if np == prev {
+					found = true
+					break
+				}
+			}
+			if !found {
+				writeJSON(w, http.StatusForbidden, map[string]string{
+					"error": "普通用户只能新增模型；修改或删除已有模型请联系管理员"})
+				return
+			}
+		}
+		if in.Active != old.Active {
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"error": "普通用户不能更改默认模型"})
+			return
+		}
+	}
 	if !in.Valid() {
 		writeJSON(w, http.StatusBadRequest, map[string]string{
 			"error": "at least one complete provider is required (base_url + model); " +
@@ -100,15 +130,25 @@ func (s *Server) handlePutModels(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	// render pi models.json and bounce the session so the new models are live
-	if _, err := modelcfg.WritePiModels(s.cfg.AgentDir, in); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
+	// render pi models.json into every tenant's pi-home and bounce their
+	// sessions so the new models are live
+	s.tenantsMu.Lock()
+	for _, t := range s.tenants {
+		if _, err := modelcfg.WritePiModels(t.cfg.AgentDir, in); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			s.tenantsMu.Unlock()
+			return
+		}
 	}
+	s.tenantsMu.Unlock()
 	// respawned children must pin the new active provider, not pi's default
-	s.manager.SetDefaultModel(in.DefaultModelID())
-	s.clearPendingUI() // the child holding those request ids is going away
-	s.manager.Restart()
+	s.tenantsMu.Lock()
+	for _, t := range s.tenants {
+		t.manager.SetDefaultModel(in.DefaultModelID())
+		t.clearPendingUI() // the child holding those request ids is going away
+		t.manager.Restart()
+	}
+	s.tenantsMu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "restarted": true})
 }
 
@@ -116,8 +156,8 @@ func (s *Server) handlePutModels(w http.ResponseWriter, r *http.Request) {
 // switch to (from pi itself, so it reflects what the session really offers).
 // The browser asks on every SSE (re)connect; it must NOT spawn a child —
 // an open-but-idle page keeps the empty list until the first prompt (P1-9).
-func (s *Server) handleChatModels(w http.ResponseWriter, r *http.Request) {
-	sess := s.manager.Peek()
+func (t *Tenant) handleChatModels(w http.ResponseWriter, r *http.Request) {
+	sess := t.manager.Peek()
 	if sess == nil {
 		writeJSON(w, http.StatusOK, []any{})
 		return
@@ -138,7 +178,7 @@ func (s *Server) handleChatModels(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleChatSetModel switches the live session's model.
-func (s *Server) handleChatSetModel(w http.ResponseWriter, r *http.Request) {
+func (t *Tenant) handleChatSetModel(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Model string `json:"model"` // "provider/model" as pi reports it
 	}
@@ -150,7 +190,7 @@ func (s *Server) handleChatSetModel(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing model"})
 		return
 	}
-	sess := s.requireSession(w, r)
+	sess := t.requireSession(w, r)
 	if sess == nil {
 		return
 	}
@@ -162,19 +202,19 @@ func (s *Server) handleChatSetModel(w http.ResponseWriter, r *http.Request) {
 }
 
 // requireSession resolves the chat session or answers 503 with a hint.
-func (s *Server) requireSession(w http.ResponseWriter, r *http.Request) *agent.Session {
-	sess, err := s.manager.Get()
+func (t *Tenant) requireSession(w http.ResponseWriter, r *http.Request) *agent.Session {
+	sess, err := t.manager.Get()
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
 			"error": "pi session unavailable (configure a model first?): " + err.Error()})
 		return nil
 	}
-	s.manager.Touch()
-	s.ensureTap(sess)
+	t.manager.Touch()
+	t.ensureTap(sess)
 	return sess
 }
 
-func (s *Server) handleChatPrompt(w http.ResponseWriter, r *http.Request) {
+func (t *Tenant) handleChatPrompt(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Message string `json:"message"`
 	}
@@ -188,12 +228,12 @@ func (s *Server) handleChatPrompt(w http.ResponseWriter, r *http.Request) {
 	}
 	// Fail early with an actionable message instead of letting pi retry a
 	// missing model into silent empty turns.
-	if model, err := modelcfg.Load(s.modelPath); err != nil || !model.Valid() {
+	if model, err := modelcfg.Load(t.modelPath); err != nil || !model.Valid() {
 		writeJSON(w, http.StatusBadRequest, map[string]string{
 			"error": "no chat model configured — open Settings and add an endpoint (base URL, API key, model ID)"})
 		return
 	}
-	sess := s.requireSession(w, r)
+	sess := t.requireSession(w, r)
 	if sess == nil {
 		return
 	}
@@ -204,12 +244,12 @@ func (s *Server) handleChatPrompt(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]bool{"queued": true})
 }
 
-func (s *Server) handleChatAbort(w http.ResponseWriter, r *http.Request) {
-	if s.manager == nil {
+func (t *Tenant) handleChatAbort(w http.ResponseWriter, r *http.Request) {
+	if t.manager == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "chat not available"})
 		return
 	}
-	sess := s.manager.Peek()
+	sess := t.manager.Peek()
 	if sess == nil {
 		// nothing is running; the UI just wanted its streaming state cleared
 		writeJSON(w, http.StatusOK, map[string]bool{"aborted": true})
@@ -225,12 +265,12 @@ func (s *Server) handleChatAbort(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// aborting the turn invalidates any open confirmation dialog
-	s.cancelPendingUI(sess)
+	t.cancelPendingUI(sess)
 	writeJSON(w, http.StatusOK, map[string]bool{"aborted": true})
 }
 
-func (s *Server) handleChatNew(w http.ResponseWriter, r *http.Request) {
-	sess := s.requireSession(w, r)
+func (t *Tenant) handleChatNew(w http.ResponseWriter, r *http.Request) {
+	sess := t.requireSession(w, r)
 	if sess == nil {
 		return
 	}
@@ -238,8 +278,8 @@ func (s *Server) handleChatNew(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
-	s.cancelPendingUI(sess)
-	s.manager.SetResumePath("") // an explicit new chat overrides any resume
+	t.cancelPendingUI(sess)
+	t.manager.SetResumePath("") // an explicit new chat overrides any resume
 	writeJSON(w, http.StatusOK, map[string]bool{"new_session": true})
 }
 
@@ -247,12 +287,12 @@ func (s *Server) handleChatNew(w http.ResponseWriter, r *http.Request) {
 // (exact, branch-aware); without one it reads the newest persisted session
 // file, so a fresh page load shows the last conversation without spawning
 // pi (P1-9) — and pins it as the resume target for the next prompt.
-func (s *Server) handleChatHistory(w http.ResponseWriter, r *http.Request) {
-	if s.manager == nil {
+func (t *Tenant) handleChatHistory(w http.ResponseWriter, r *http.Request) {
+	if t.manager == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "chat not available"})
 		return
 	}
-	if sess := s.manager.Peek(); sess != nil {
+	if sess := t.manager.Peek(); sess != nil {
 		raw, err := sess.History(r.Context())
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
@@ -269,7 +309,7 @@ func (s *Server) handleChatHistory(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, resp.Data)
 		return
 	}
-	latest := agent.LatestSessionPath(s.cfg.SessionsDir)
+	latest := agent.LatestSessionPath(t.cfg.SessionsDir)
 	if latest == "" {
 		writeJSON(w, http.StatusOK, json.RawMessage(`{"messages":[]}`))
 		return
@@ -279,7 +319,7 @@ func (s *Server) handleChatHistory(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	s.manager.SetResumePath(latest)
+	t.manager.SetResumePath(latest)
 	if msgs == nil {
 		msgs = []agent.SessionMessage{}
 	}
@@ -289,7 +329,7 @@ func (s *Server) handleChatHistory(w http.ResponseWriter, r *http.Request) {
 // handleChatUIResponse answers a bridge extension_ui_request (the policy
 // confirmation dialog). pi's protocol puts the request's own id at the top
 // level of the response line and never replies to it, hence SendRaw.
-func (s *Server) handleChatUIResponse(w http.ResponseWriter, r *http.Request) {
+func (t *Tenant) handleChatUIResponse(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		ID        string `json:"id"`
 		Value     any    `json:"value"`
@@ -304,19 +344,19 @@ func (s *Server) handleChatUIResponse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// answering a dialog needs the child it came from; never spawn for it
-	sess := s.manager.Peek()
+	sess := t.manager.Peek()
 	if sess == nil {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "no live session"})
 		return
 	}
 	// only requests this host actually saw (and that did not expire) may be
 	// answered; stale or forged ids are rejected (SEC-8)
-	s.uiMu.Lock()
-	_, known := s.uiPending[in.ID]
+	t.uiMu.Lock()
+	_, known := t.uiPending[in.ID]
 	if known {
-		delete(s.uiPending, in.ID)
+		delete(t.uiPending, in.ID)
 	}
-	s.uiMu.Unlock()
+	t.uiMu.Unlock()
 	if !known {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "confirmation request unknown, expired or already answered"})
 		return
@@ -340,17 +380,17 @@ func (s *Server) handleChatUIResponse(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleChatSessionDelete removes a persisted conversation.
-func (s *Server) handleChatSessionDelete(w http.ResponseWriter, r *http.Request) {
+func (t *Tenant) handleChatSessionDelete(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Query().Get("path")
 	if path == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing path"})
 		return
 	}
-	if s.manager == nil {
+	if t.manager == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "chat not available"})
 		return
 	}
-	if err := s.manager.RemoveSession(path); err != nil {
+	if err := t.manager.RemoveSession(path); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -361,7 +401,7 @@ func (s *Server) handleChatSessionDelete(w http.ResponseWriter, r *http.Request)
 // non-current session switches the live child to it first (pi names the
 // loaded session); path omitted renames the live conversation. The client
 // reloads the list and the chat view.
-func (s *Server) handleChatSessionRename(w http.ResponseWriter, r *http.Request) {
+func (t *Tenant) handleChatSessionRename(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Path string `json:"path"`
 		Name string `json:"name"`
@@ -378,15 +418,15 @@ func (s *Server) handleChatSessionRename(w http.ResponseWriter, r *http.Request)
 	if len(in.Name) > 80 {
 		in.Name = in.Name[:80]
 	}
-	if s.manager == nil {
+	if t.manager == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "chat not available"})
 		return
 	}
 	var err error
 	if in.Path == "" {
-		err = s.manager.RenameSession(in.Name)
+		err = t.manager.RenameSession(in.Name)
 	} else {
-		err = s.manager.RenameSessionPath(in.Path, in.Name)
+		err = t.manager.RenameSessionPath(in.Path, in.Name)
 	}
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
@@ -396,10 +436,10 @@ func (s *Server) handleChatSessionRename(w http.ResponseWriter, r *http.Request)
 }
 
 // handleChatSessions lists persisted conversations, marking the live one.
-func (s *Server) handleChatSessions(w http.ResponseWriter, _ *http.Request) {
+func (t *Tenant) handleChatSessions(w http.ResponseWriter, _ *http.Request) {
 	var out []agent.SessionInfo
-	if s.manager != nil {
-		out = s.manager.ListSessions(s.manager.CurrentID())
+	if t.manager != nil {
+		out = t.manager.ListSessions(t.manager.CurrentID())
 	}
 	if out == nil {
 		out = []agent.SessionInfo{}
@@ -409,7 +449,7 @@ func (s *Server) handleChatSessions(w http.ResponseWriter, _ *http.Request) {
 
 // handleChatSessionSwitch loads another persisted conversation into the
 // live pi child. The web client clears its view and reloads history.
-func (s *Server) handleChatSessionSwitch(w http.ResponseWriter, r *http.Request) {
+func (t *Tenant) handleChatSessionSwitch(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Path string `json:"path"`
 	}
@@ -417,17 +457,17 @@ func (s *Server) handleChatSessionSwitch(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
 		return
 	}
-	if s.manager == nil {
+	if t.manager == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "chat not available"})
 		return
 	}
-	sess := s.manager.Peek() // same child throughout switch_session
-	if err := s.manager.SwitchTo(in.Path); err != nil {
+	sess := t.manager.Peek() // same child throughout switch_session
+	if err := t.manager.SwitchTo(in.Path); err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
 	if sess != nil {
-		s.cancelPendingUI(sess)
+		t.cancelPendingUI(sess)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -438,7 +478,7 @@ func (s *Server) handleChatSessionSwitch(w http.ResponseWriter, r *http.Request)
 // are tracked: replayed to reconnecting browsers, cancelled on timeout,
 // abort and session switch (SEC-8 in docs/review-2026-12-17.md).
 
-func (s *Server) trackUIRequest(raw []byte) {
+func (t *Tenant) trackUIRequest(raw []byte) {
 	var ev struct {
 		Type   string `json:"type"`
 		ID     string `json:"id"`
@@ -448,47 +488,47 @@ func (s *Server) trackUIRequest(raw []byte) {
 	if json.Unmarshal(raw, &ev) != nil || ev.Type != "extension_ui_request" || ev.ID == "" {
 		return
 	}
-	s.uiMu.Lock()
-	s.uiPending[ev.ID] = uiPending{
+	t.uiMu.Lock()
+	t.uiPending[ev.ID] = uiPending{
 		Method:   ev.Method,
 		Title:    ev.Title,
 		Raw:      append([]byte(nil), raw...),
 		Deadline: time.Now().Add(confirmTimeout),
 	}
-	s.uiMu.Unlock()
+	t.uiMu.Unlock()
 }
 
 // cancelPendingUI answers every pending request as cancelled.
-func (s *Server) cancelPendingUI(sess *agent.Session) {
-	s.uiMu.Lock()
-	pending := s.uiPending
-	s.uiPending = map[string]uiPending{}
-	s.uiMu.Unlock()
+func (t *Tenant) cancelPendingUI(sess *agent.Session) {
+	t.uiMu.Lock()
+	pending := t.uiPending
+	t.uiPending = map[string]uiPending{}
+	t.uiMu.Unlock()
 	for id := range pending {
 		_ = sess.SendRaw(map[string]any{"type": "extension_ui_response", "id": id, "cancelled": true})
 	}
 }
 
 // clearPending drops tracking without answering (the child is going away).
-func (s *Server) clearPendingUI() {
-	s.uiMu.Lock()
-	s.uiPending = map[string]uiPending{}
-	s.uiMu.Unlock()
+func (t *Tenant) clearPendingUI() {
+	t.uiMu.Lock()
+	t.uiPending = map[string]uiPending{}
+	t.uiMu.Unlock()
 }
 
 // expirePendingUI cancels requests past their deadline so a closed browser
 // tab cannot leave the turn hanging forever.
-func (s *Server) expirePendingUI(sess *agent.Session) {
-	s.uiMu.Lock()
+func (t *Tenant) expirePendingUI(sess *agent.Session) {
+	t.uiMu.Lock()
 	now := time.Now()
 	var expired []string
-	for id, p := range s.uiPending {
+	for id, p := range t.uiPending {
 		if now.After(p.Deadline) {
 			expired = append(expired, id)
-			delete(s.uiPending, id)
+			delete(t.uiPending, id)
 		}
 	}
-	s.uiMu.Unlock()
+	t.uiMu.Unlock()
 	for _, id := range expired {
 		_ = sess.SendRaw(map[string]any{"type": "extension_ui_response", "id": id, "cancelled": true})
 	}
@@ -514,52 +554,52 @@ const (
 )
 
 // ensureTap starts the hub tap for sess if not already running.
-func (s *Server) ensureTap(sess *agent.Session) {
-	s.evMu.Lock()
-	if s.tapSession == sess {
-		s.evMu.Unlock()
+func (t *Tenant) ensureTap(sess *agent.Session) {
+	t.evMu.Lock()
+	if t.tapSession == sess {
+		t.evMu.Unlock()
 		return
 	}
-	s.tapSession = sess
-	s.evMu.Unlock()
+	t.tapSession = sess
+	t.evMu.Unlock()
 	events, unsub := sess.Subscribe()
 	go func() {
 		defer unsub()
 		for raw := range events {
-			s.manager.Touch()
-			ev := s.recordEvent(raw)
-			s.broadcast(ev)
-			s.trackUIRequest(raw)
+			t.manager.Touch()
+			ev := t.recordEvent(raw)
+			t.broadcast(ev)
+			t.trackUIRequest(raw)
 		}
 		// session closed (reap or restart): detach so a later session can
 		// install a fresh tap
-		s.evMu.Lock()
-		if s.tapSession == sess {
-			s.tapSession = nil
+		t.evMu.Lock()
+		if t.tapSession == sess {
+			t.tapSession = nil
 		}
-		s.evMu.Unlock()
+		t.evMu.Unlock()
 	}()
 }
 
 // recordEvent appends to the ring buffer with the next sequence number.
-func (s *Server) recordEvent(raw []byte) loggedEvent {
-	s.evMu.Lock()
-	defer s.evMu.Unlock()
-	s.eventSeq++
-	ev := loggedEvent{seq: s.eventSeq, raw: append([]byte(nil), raw...)}
-	s.eventLog = append(s.eventLog, ev)
-	for len(s.eventLog) > eventRingMax || s.eventBytes > eventRingMaxBytes {
-		s.eventBytes -= len(s.eventLog[0].raw)
-		s.eventLog = s.eventLog[1:]
+func (t *Tenant) recordEvent(raw []byte) loggedEvent {
+	t.evMu.Lock()
+	defer t.evMu.Unlock()
+	t.eventSeq++
+	ev := loggedEvent{seq: t.eventSeq, raw: append([]byte(nil), raw...)}
+	t.eventLog = append(t.eventLog, ev)
+	for len(t.eventLog) > eventRingMax || t.eventBytes > eventRingMaxBytes {
+		t.eventBytes -= len(t.eventLog[0].raw)
+		t.eventLog = t.eventLog[1:]
 	}
-	s.eventBytes += len(ev.raw)
+	t.eventBytes += len(ev.raw)
 	return ev
 }
 
-func (s *Server) broadcast(ev loggedEvent) {
-	s.evMu.Lock()
-	defer s.evMu.Unlock()
-	for ch := range s.evClients {
+func (t *Tenant) broadcast(ev loggedEvent) {
+	t.evMu.Lock()
+	defer t.evMu.Unlock()
+	for ch := range t.evClients {
 		select {
 		case ch <- ev:
 		default: // slow client: it will catch up via Last-Event-ID replay
@@ -568,11 +608,11 @@ func (s *Server) broadcast(ev loggedEvent) {
 }
 
 // eventsAfter returns ring events with seq > after.
-func (s *Server) eventsAfter(after int64) []loggedEvent {
-	s.evMu.Lock()
-	defer s.evMu.Unlock()
+func (t *Tenant) eventsAfter(after int64) []loggedEvent {
+	t.evMu.Lock()
+	defer t.evMu.Unlock()
 	var out []loggedEvent
-	for _, ev := range s.eventLog {
+	for _, ev := range t.eventLog {
 		if ev.seq > after {
 			out = append(out, ev)
 		}
@@ -580,28 +620,28 @@ func (s *Server) eventsAfter(after int64) []loggedEvent {
 	return out
 }
 
-func (s *Server) attachEventClient() (chan loggedEvent, func()) {
+func (t *Tenant) attachEventClient() (chan loggedEvent, func()) {
 	ch := make(chan loggedEvent, 256)
-	s.evMu.Lock()
-	s.evClients[ch] = struct{}{}
-	s.evMu.Unlock()
+	t.evMu.Lock()
+	t.evClients[ch] = struct{}{}
+	t.evMu.Unlock()
 	return ch, func() {
-		s.evMu.Lock()
-		delete(s.evClients, ch)
-		s.evMu.Unlock()
+		t.evMu.Lock()
+		delete(t.evClients, ch)
+		t.evMu.Unlock()
 	}
 }
 
-func (s *Server) sseConnected() bool {
-	s.evMu.Lock()
-	defer s.evMu.Unlock()
-	return len(s.evClients) > 0
+func (t *Tenant) sseConnected() bool {
+	t.evMu.Lock()
+	defer t.evMu.Unlock()
+	return len(t.evClients) > 0
 }
 
 // handleChatEvents streams pi RPC events to the browser (SSE). Events are
 // forwarded byte-for-byte with a sequence id; the web client interprets
 // them, and its EventSource replays gaps via Last-Event-ID automatically.
-func (s *Server) handleChatEvents(w http.ResponseWriter, r *http.Request) {
+func (t *Tenant) handleChatEvents(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "streaming unsupported"})
@@ -621,28 +661,28 @@ func (s *Server) handleChatEvents(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	events, detach := s.attachEventClient()
+	events, detach := t.attachEventClient()
 	defer detach()
-	s.manager.Touch()
+	t.manager.Touch()
 
-	sess := s.manager.Peek()
-	s.ensureTap(sess) // nil-safe: tap starts once a child exists
+	sess := t.manager.Peek()
+	t.ensureTap(sess) // nil-safe: tap starts once a child exists
 
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "event: ready\ndata: {\"sessionId\":%q}\n\n", s.manager.CurrentID())
+	fmt.Fprintf(&sb, "event: ready\ndata: {\"sessionId\":%q}\n\n", t.manager.CurrentID())
 	if replayAfter >= 0 {
-		for _, ev := range s.eventsAfter(replayAfter) {
+		for _, ev := range t.eventsAfter(replayAfter) {
 			fmt.Fprintf(&sb, "id: %d\ndata: %s\n\n", ev.seq, ev.raw)
 		}
 	}
 	// unanswered confirmation dialogs must resurface on any connect (a
 	// fresh page has no Last-Event-ID and would otherwise orphan them)
-	s.uiMu.Lock()
-	pendingUI := make([]uiPending, 0, len(s.uiPending))
-	for _, p := range s.uiPending {
+	t.uiMu.Lock()
+	pendingUI := make([]uiPending, 0, len(t.uiPending))
+	for _, p := range t.uiPending {
 		pendingUI = append(pendingUI, p)
 	}
-	s.uiMu.Unlock()
+	t.uiMu.Unlock()
 	sort.Slice(pendingUI, func(i, j int) bool { return pendingUI[i].Deadline.Before(pendingUI[j].Deadline) })
 	for _, p := range pendingUI {
 		sb.Write([]byte("data: "))
@@ -660,18 +700,18 @@ func (s *Server) handleChatEvents(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
-		case <-s.stopCh: // shutdown: release the stream for httpSrv.Shutdown
+		case <-t.stopCh: // shutdown: release the stream for httpSrv.Shutdown
 			return
 		case <-heartbeat.C:
 			if _, err := w.Write([]byte(": ping\n\n")); err != nil {
 				return
 			}
 			flusher.Flush()
-			if cur := s.manager.Peek(); cur != nil {
-				s.expirePendingUI(cur)
+			if cur := t.manager.Peek(); cur != nil {
+				t.expirePendingUI(cur)
 			}
 			// a child may have been spawned since we attached
-			s.ensureTap(s.manager.Peek())
+			t.ensureTap(t.manager.Peek())
 		case ev, ok := <-events:
 			if !ok {
 				// the child went away (idle reap/restart): keep the stream

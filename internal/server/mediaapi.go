@@ -27,7 +27,7 @@ func (s *Server) registerMediaRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/media/assets/{id}", s.handleMediaAsset)
 	mux.HandleFunc("GET /api/media/assets/{id}/annotations", s.handleMediaAnnotations)
 	mux.HandleFunc("GET /api/media/assets/{id}/tags", s.handleMediaTagsGet)
-	mux.HandleFunc("PUT /api/media/assets/{id}/tags", s.handleMediaTagsPut)
+	mux.HandleFunc("PUT /api/media/assets/{id}/tags", s.requireAdminWrap(s.handleMediaTagsPut))
 }
 
 func (s *Server) handleMediaAssets(w http.ResponseWriter, r *http.Request) {

@@ -3,7 +3,8 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 
 import { chat, clearChat, handleEvent, loadHistory, addUserMessage } from "./chat";
 import { initI18n, t } from "./i18n";
-import { jsonRequest, request, setUnauthorizedHandler } from "./api";
+import { API_BASE, jsonRequest, request, setForbiddenHandler, setUnauthorizedHandler } from "./api";
+import { SSEStream } from "./sse";
 import brand from "../../images/icons/pagent.svg";
 import SkillsView from "./SkillsView.vue";
 import SettingsView from "./SettingsView.vue";
@@ -58,7 +59,7 @@ const modelOptions = computed(() => availableModels.value.map((id) => {
 }));
 const sessions = ref<{ id: string; path: string; title: string; current: boolean }[]>([]);
 const settingsSection = ref("appearance");
-let es: EventSource | null = null;
+let es: SSEStream | null = null;
 let reconnect: number | undefined;
 const pageTitle = computed(() => t(pages.find((page) => page.id === tab.value)!.label));
 const activeSession = computed(() => sessions.value.find((session) => session.current));
@@ -97,7 +98,7 @@ restoreUiPrefs();
 
 async function refreshConfigured() {
   try {
-    const resp = await fetch("/api/models");
+    const resp = await fetch(API_BASE + "/api/models");
     const cfg = await resp.json();
     notConfigured.value = !cfg.configured;
     providers.value = (cfg.providers ?? []) as Provider[];
@@ -115,7 +116,7 @@ async function refreshAvailableModels() {
   // secondary: whatever the live session reports
   let fromPi: string[] = [];
   try {
-    const resp = await fetch("/api/chat/models");
+    const resp = await fetch(API_BASE + "/api/chat/models");
     if (resp.ok) {
       const data = await resp.json();
       const list: any[] = Array.isArray(data) ? data : (data.models ?? []);
@@ -147,7 +148,7 @@ const MODE_HINT = computed(() => ({
 }));
 async function loadPolicy() {
   try {
-    const resp = await fetch("/api/policy");
+    const resp = await fetch(API_BASE + "/api/policy");
     if (!resp.ok) return;
     const p = await resp.json();
     if (p.preset) policyMode.value = p.preset;
@@ -186,20 +187,27 @@ async function scrollBottom() {
   listEl.value?.scrollTo({ top: listEl.value.scrollHeight });
 }
 
-// ---- auth (SEC-1: the API requires a TOS session or the admin password;
-// this layer only appears when the server answers 401) ----
-const authNeeded = ref(false);
-const authPasswordSet = ref(false);
-const authPassword = ref("");
-const authError = ref("");
-const authBusy = ref(false);
+// ---- identity (authz Phase C: there is no pagent login — access is the
+// TOS session itself. This layer only appears when the server answers 401
+// (not logged into TOS / session expired) or 403 (not authorized).) ----
+const authNeeded = ref(false); // 401: TOS session missing/expired
+const authForbidden = ref(false); // 403: logged in but not authorized
+const authUser = ref<{ name?: string; admin?: boolean } | null>(null);
 
 async function checkAuth(): Promise<boolean> {
+  authForbidden.value = false;
   try {
-    const meta = await fetch("/api/auth").then((r) => r.json());
-    authPasswordSet.value = !!meta.password_set;
-    const probe = await fetch("/api/chat/sessions");
+    const meta = await fetch(API_BASE + "/api/auth", { credentials: "include" }).then((r) => r.json());
+    const probe = await fetch(API_BASE + "/api/chat/sessions", { credentials: "include" });
+    if (probe.status === 403) {
+      // logged into TOS but not authorized for this app (guide §8.9: 403
+      // must stop all rendering, never fall back to the login flow)
+      const body = await probe.json().catch(() => null);
+      handleForbidden(body?.user ?? null);
+      return false;
+    }
     authNeeded.value = probe.status === 401;
+    if (!authNeeded.value) authUser.value = meta.user ?? null;
     return !authNeeded.value;
   } catch {
     authNeeded.value = true; // offline: show the layer rather than a dead UI
@@ -207,56 +215,59 @@ async function checkAuth(): Promise<boolean> {
   }
 }
 
-async function authLogin() {
-  if (authBusy.value || !authPassword.value) return;
-  authBusy.value = true;
-  authError.value = "";
-  try {
-    const r = await fetch("/api/auth/login", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Pagent-Client": "web" },
-      body: JSON.stringify({ password: authPassword.value }),
-    });
-    if (r.ok) {
-      authNeeded.value = false;
-      authPassword.value = "";
-      connect();
-    } else {
-      const body = await r.json().catch(() => null);
-      authError.value = body?.error || "登录失败";
-    }
-  } catch (e) {
-    authError.value = (e as Error).message;
-  } finally {
-    authBusy.value = false;
-  }
+function tosLoginUrl(): string {
+  // the platform login page; when we are the top window, going there is the
+  // documented 401 path. Inside the TOS desktop iframe we never navigate —
+  // the desktop owns the session.
+  return "/tos/?id=pagent#/";
 }
-setUnauthorizedHandler(() => { authNeeded.value = true; });
+const inIframe = window.self !== window.top;
+function reloadPage(): void {
+  window.location.reload();
+}
+
+function handleUnauthorized() {
+  authNeeded.value = true;
+  authForbidden.value = false;
+}
+function handleForbidden(user: { name?: string } | null) {
+  authForbidden.value = true;
+  authNeeded.value = false;
+  authUser.value = user;
+}
+setUnauthorizedHandler(handleUnauthorized);
+setForbiddenHandler(handleForbidden);
 
 function connect() {
   window.clearTimeout(reconnect);
   es?.close();
   chat.connected = false;
-  es = new EventSource("/api/chat/events");
-  es.onopen = () => {
-    chat.connected = true;
-    void refreshAvailableModels();
-    void loadSessions();
-  };
-  es.onerror = () => {
-    chat.connected = false;
-    if (es?.readyState === EventSource.CLOSED && notConfigured.value !== true) {
-      reconnect = window.setTimeout(connect, 4000);
-    }
-  };
-  es.onmessage = (m) => {
-    const list = listEl.value;
-    const nearEnd = !list || list.scrollHeight - list.scrollTop - list.clientHeight < 80;
-    const wasStreaming = chat.streaming;
-    handleEvent(m.data);
-    if (nearEnd) void scrollBottom();
-    if (wasStreaming && !chat.streaming) void loadSessions();
-  };
+  es = new SSEStream(API_BASE + "/api/chat/events", {
+    onOpen: () => {
+      chat.connected = true;
+      void refreshAvailableModels();
+      void loadSessions();
+    },
+    onError: (status) => {
+      chat.connected = false;
+      if (status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      if (notConfigured.value !== true) {
+        reconnect = window.setTimeout(connect, 4000);
+      }
+    },
+    onMessage: (data) => {
+      const list = listEl.value;
+      const nearEnd = !list || list.scrollHeight - list.scrollTop - list.clientHeight < 80;
+      const wasStreaming = chat.streaming;
+      handleEvent(data);
+      if (nearEnd) void scrollBottom();
+      if (wasStreaming && !chat.streaming) void loadSessions();
+    },
+  });
+  es.start();
 }
 
 async function send(preset?: string) {
@@ -271,7 +282,7 @@ async function send(preset?: string) {
   try {
     await jsonRequest("/api/chat/prompt", "POST", { message: text });
     // the first prompt spawns the child; fetch its model list for the picker
-    if (!availableModels.length) window.setTimeout(() => void refreshAvailableModels(), 1500);
+    if (!availableModels.value.length) window.setTimeout(() => void refreshAvailableModels(), 1500);
   } catch (e) {
     chat.providerError = (e as Error).message;
     chat.streaming = false;
@@ -328,7 +339,7 @@ async function newChat() {
 
 async function loadSessions() {
   try {
-    const resp = await fetch("/api/chat/sessions");
+    const resp = await fetch(API_BASE + "/api/chat/sessions");
     if (resp.ok) sessions.value = await resp.json();
   } catch { /* ignore */ }
 }
@@ -477,18 +488,25 @@ onBeforeUnmount(() => {
       <div v-if="authNeeded" class="auth-layer" role="dialog" aria-modal="true">
         <div class="auth-card">
           <img :src="brand" alt="" class="auth-icon" />
-          <h2>需要登录 · Sign in</h2>
-          <p v-if="authPasswordSet" class="auth-hint">输入 pagent 管理密码，或先登录 TOS 后刷新本页。</p>
-          <p v-else class="auth-hint">尚未设置管理密码：请先登录 TOS 桌面后刷新本页；或在 NAS 上通过本机回环地址设置密码（curl 见文档）。</p>
-          <form v-if="authPasswordSet" class="auth-form" @submit.prevent="authLogin">
-            <input v-model="authPassword" type="password" autocomplete="current-password"
-              :aria-label="'密码 / password'" placeholder="管理密码" />
-            <button type="submit" :disabled="authBusy || !authPassword">登录</button>
-          </form>
-          <p v-if="authError" class="auth-error">{{ authError }}</p>
+          <h2>{{ t("needTosLogin") }}</h2>
+          <p class="auth-hint">{{ inIframe ? t("needTosLoginIframe") : t("needTosLoginTop") }}</p>
           <div class="auth-actions">
-            <button type="button" @click="checkAuth()">重试 · Retry</button>
-            <a href="javascript:void 0" @click="location.reload()">刷新页面</a>
+            <button type="button" @click="checkAuth()">{{ t("retryAuth") }}</button>
+            <a v-if="!inIframe" :href="tosLoginUrl()">{{ t("goTosLogin") }}</a>
+            <a href="javascript:void 0" @click="reloadPage()">{{ t("reloadPage") }}</a>
+          </div>
+        </div>
+      </div>
+
+      <div v-if="authForbidden" class="auth-layer" role="dialog" aria-modal="true">
+        <div class="auth-card">
+          <img :src="brand" alt="" class="auth-icon" />
+          <h2>{{ t("notAuthorized") }}</h2>
+          <p class="auth-hint">
+            {{ authUser?.name ? t("notAuthorizedAs").replace("{name}", authUser.name) : t("notAuthorizedHint") }}
+          </p>
+          <div class="auth-actions">
+            <button type="button" @click="checkAuth()">{{ t("retryAuth") }}</button>
           </div>
         </div>
       </div>

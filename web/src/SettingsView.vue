@@ -3,7 +3,7 @@ import MediaProgress from "./MediaProgress.vue";
 const lowCPU = ref(localStorage.getItem("pagent.media.lowCPU") === "1");
 watch(lowCPU, value => localStorage.setItem("pagent.media.lowCPU", value ? "1" : "0"));
 import { computed, onMounted, ref, watch } from "vue";
-import { jsonRequest, request } from "./api";
+import { API_BASE, jsonRequest, request } from "./api";
 import { i18n, setLocale } from "./i18n";
 import PSelect from "./pSelect.vue";
 import LocalModelRow from "./LocalModelRow.vue";
@@ -35,29 +35,36 @@ const modelTabs = [
 type ModelTab = typeof modelTabs[number]["id"];
 const modelTab = ref<ModelTab>(props.initialSection === "search" ? "retrieval" : "chat");
 const active = ref(props.initialSection === "search" ? "models" : props.initialSection);
-const canSave = computed(() => active.value === "models" ? modelTab.value === "chat" : ["tos", "policy"].includes(active.value));
+const canSave = computed(() => active.value === "models" ? modelTab.value === "chat" : active.value === "policy");
 const matchingTab = computed(() => {
   const q = search.value.trim().toLowerCase();
   return q && modelTabs.find(tab => (tab.label + " " + tab.terms).includes(q));
 });
 const ready = ref({ models: false, tos: false, policy: false });
 
-const groups = [
+// 模型管理 (providers, embedding) is admin-only (authz Phase C); normal
+// users never see the entry until their identity loads as administrator.
+interface NavItem { key: string; label: string; icon: "model" | "send" | "stop" | "refresh" | "download" | "chat" | "files" | "file" | "skills" | "automations" | "settings" | "plus" | "close" | "edit" | "trash" | "disk" | "search" | "sun" | "display" | "shield" | "info" | "upload" | "layers" }
+interface NavGroup { label: string; items: NavItem[] }
+
+const groups: NavGroup[] = [
   { label: "通用", items: [
     { key: "appearance", label: "外观", icon: "sun" },
-    { key: "models", label: "模型管理", icon: "model" },
   ] },
   { label: "系统与安全", items: [
-    { key: "tos", label: "TOS 系统访问", icon: "display" },
+    { key: "tos", label: "TOS 身份", icon: "display" },
     { key: "policy", label: "安全与策略", icon: "shield" },
     { key: "about", label: "关于", icon: "info" },
   ] },
-] as const;
+];
 
-const navGroups = computed(() => {
+
+
+const navGroups = computed<NavGroup[]>(() => {
+  const base = groups;
   const q = search.value.trim().toLowerCase();
-  if (!q) return groups;
-  return groups
+  if (!q) return base;
+  return base
     .map((g) => ({ ...g, items: g.items.filter((i) => i.label.toLowerCase().includes(q) || (i.key === "models" && (matchingTab.value || "模型设置".includes(q)))) }))
     .filter((g) => g.items.length > 0);
 });
@@ -98,6 +105,16 @@ function loadUiPrefs() {
 // ---- models ----
 const list = ref<Provider[]>([]);
 const activeIdx = ref(0);
+// providers present at load are "managed" (admin-only ops); a normal user
+// may only fill in rows added during this session
+const lockedProviders = ref(new Set<string>());
+function provKey(p: { name?: string; base_url?: string; api?: string; model?: string }): string {
+  return `${p.base_url}|${p.api}|${p.model}|${p.name ?? ""}`;
+}
+const canManageModels = computed(() => tosUser.value?.admin === true);
+function rowEditable(p: { name?: string; base_url?: string; api?: string; model?: string }): boolean {
+  return canManageModels.value || !lockedProviders.value.has(provKey(p));
+}
 const expandedIdx = ref(-1);
 const showPresets = ref(false);
 
@@ -147,10 +164,11 @@ function toggleEdit(i: number) {
 
 async function loadModels() {
   try {
-    const resp = await fetch("/api/models");
+    const resp = await fetch(API_BASE + "/api/models");
     if (!resp.ok) return;
     const cfg = await resp.json();
     list.value = ((cfg.providers ?? []) as Provider[]).map((p) => ({ ...p, api_key: "" }));
+    lockedProviders.value = new Set(list.value.map((p) => provKey(p)));
     activeIdx.value = cfg.active ?? 0;
     ready.value.models = true;
   } catch {
@@ -166,15 +184,15 @@ function removeProvider(i: number) {
   else if (expandedIdx.value > i) expandedIdx.value--;
 }
 
-// ---- TOS ----
-const suggestedTOS = `http://${location.hostname}:8181`;
-const tos = ref({ enabled: false, base_url: suggestedTOS, username: "", password: "", password_set: false });
+// ---- TOS identity (Phase C: no stored account — pagent acts as the
+// TOS user whose session the browser carries; this card just shows who) ----
+const tosUser = ref<{ name: string; admin: boolean } | null>(null);
 async function loadTOS() {
   try {
-    const resp = await fetch("/api/tos/config");
+    const resp = await fetch(API_BASE + "/api/auth");
     if (resp.ok) {
-      const t = await resp.json();
-      tos.value = { ...t, base_url: t.base_url || suggestedTOS, password: "" };
+      const meta = await resp.json();
+      if (meta.authenticated) tosUser.value = meta.user;
       ready.value.tos = true;
     }
   } catch {
@@ -186,7 +204,7 @@ async function loadTOS() {
 const policyForm = ref({ preset: "balanced", allow: "", deny: "" });
 async function loadPolicy() {
   try {
-    const resp = await fetch("/api/policy");
+    const resp = await fetch(API_BASE + "/api/policy");
     if (!resp.ok) return;
     const p = await resp.json();
     policyForm.value.preset = p.preset ?? "balanced";
@@ -202,7 +220,7 @@ async function loadPolicy() {
 const versionInfo = ref<{ version: string; pi: string } | null>(null);
 async function loadVersion() {
   try {
-    const resp = await fetch("/api/version");
+    const resp = await fetch(API_BASE + "/api/version");
     if (resp.ok) versionInfo.value = await resp.json();
   } catch {
     /* ignore */
@@ -236,14 +254,6 @@ async function save() {
         allow: policyForm.value.allow.split(",").map((s) => s.trim()).filter(Boolean),
         deny: policyForm.value.deny.split(",").map((s) => s.trim()).filter(Boolean),
       });
-    } else if (section === "tos") {
-      await jsonRequest("/api/tos/config", "PUT", {
-        enabled: tos.value.enabled,
-        base_url: tos.value.base_url,
-        username: tos.value.username,
-        password: tos.value.password,
-      });
-      await loadTOS();
     }
     savedFlash.value = "已保存";
     emit("changed", section);
@@ -506,11 +516,11 @@ onMounted(() => {
                 <span v-if="p.model && p.name !== p.model" class="prov-model">{{ p.model }}</span>
               </div>
               <span class="prov-ops">
-                <button v-if="i !== activeIdx" class="ghost" @click="activeIdx = i">设为默认</button>
-                <button class="ghost" :aria-expanded="expandedIdx === i" @click="toggleEdit(i)">
+                <button v-if="canManageModels && i !== activeIdx" class="ghost" @click="activeIdx = i">设为默认</button>
+                <button v-if="rowEditable(p)" class="ghost" :aria-expanded="expandedIdx === i" @click="toggleEdit(i)">
                   {{ expandedIdx === i ? "收起" : "编辑" }}
                 </button>
-                <button class="ghost danger-text" @click="removeProvider(i)">删除</button>
+                <button v-if="canManageModels" class="ghost danger-text" @click="removeProvider(i)">删除</button>
               </span>
             </div>
             <p v-if="list.length === 0" class="empty-line">尚未添加模型。</p>
@@ -580,30 +590,17 @@ onMounted(() => {
       <!-- TOS -->
       <template v-else-if="active === 'tos'">
         <section class="s-section">
-          <h2>TOS 系统访问</h2>
-          <p class="s-desc">让 pagent 回答关于本机系统的问题（已装应用、存储卷）。实验特性，默认关闭，凭据只保存在 NAS 本地。</p>
+          <h2>TOS 身份</h2>
+          <p class="s-desc">pagent 不设独立登录：你的 TOS 登录就是身份与权限。访问共享夹、执行文件操作都以你本人的 TOS 会话进行，权限完全跟随 TOS。</p>
           <div class="s-card">
             <div class="s-row">
-              <div class="s-info">
-                <div class="s-title">启用 TOS 工具</div>
-                <div class="s-sub">开启后 agent 可查询已装应用与存储卷（只读）。</div>
-              </div>
-              <p-toggle v-model="tos.enabled" aria-label="启用 TOS 工具" />
+              <div class="s-info"><div class="s-title">当前 TOS 用户</div><div class="s-sub">由平台会话自动识别，无法在此修改。</div></div>
+              <span class="field identity-chip">{{ tosUser ? tosUser.name : "…" }}</span>
             </div>
-            <template v-if="tos.enabled">
-              <div class="s-row">
-                <div class="s-info"><div class="s-title">TOS 用户名</div><div class="s-sub">用于登录指定的 TOS 接口。</div></div>
-                <input class="field" aria-label="TOS 用户名" v-model="tos.username" placeholder="admin" />
-              </div>
-              <div class="s-row">
-                <div class="s-info"><div class="s-title">TOS 密码</div><div class="s-sub">{{ tos.password_set ? "已保存，留空沿用。更换地址需重新输入。" : "保存在 NAS 本地。" }}</div></div>
-                <input class="field" aria-label="TOS 密码" v-model="tos.password" type="password" :placeholder="tos.password_set ? '(已存储)' : '…'" />
-              </div>
-              <div class="s-row">
-                <div class="s-info"><div class="s-title">TOS 地址</div><div class="s-sub">填写 NAS 服务端能访问的 TOS 地址和端口。</div></div>
-                <input class="field" aria-label="TOS 地址" v-model="tos.base_url" :placeholder="suggestedTOS" />
-              </div>
-            </template>
+            <div class="s-row">
+              <div class="s-info"><div class="s-title">角色</div><div class="s-sub">管理员可改全局设置；普通用户仅用本人数据。</div></div>
+              <span class="field identity-chip">{{ tosUser ? (tosUser.admin ? "管理员" : "普通用户") : "…" }}</span>
+            </div>
           </div>
         </section>
       </template>
@@ -802,7 +799,12 @@ onMounted(() => {
 .set-nav { min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: .85rem; border-right: 1px solid var(--border); background: var(--bg); padding: 1rem .75rem; }
 .search-wrap { position: relative; }
 .search-icon { position: absolute; left: .6rem; top: 50%; transform: translateY(-50%); color: var(--text-dim); pointer-events: none; }
-.search-wrap .field { width: 100%; padding-left: 2rem; }
+.search-wrap .identity-chip {
+  min-width: 120px;
+  text-align: center;
+  font-weight: 600;
+}
+.field { width: 100%; padding-left: 2rem; }
 .nav-group { display: grid; gap: .12rem; }
 .nav-group-label { font-size: .75rem; font-weight: 600; color: var(--text-dim); padding: .3rem .55rem; }
 .nav-item { display: flex; align-items: center; gap: .5rem; width: 100%; padding: .5rem .55rem; min-height: 2.4rem; border-radius: .45rem; text-align: left; white-space: nowrap; }

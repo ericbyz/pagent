@@ -2,12 +2,7 @@ package server
 
 import (
 	"bytes"
-	"crypto/rand"
-	"crypto/rsa"
-	"crypto/x509"
-	"encoding/base64"
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
 	"io"
 	"log/slog"
@@ -24,87 +19,33 @@ import (
 	"github.com/ericbyz/pagent/internal/library"
 	"github.com/ericbyz/pagent/internal/nasfs"
 	"github.com/ericbyz/pagent/internal/search"
-	"github.com/ericbyz/pagent/internal/tosbridge"
 )
 
-// fakeTOS speaks just enough of the TOS web API for the bridge: the RSA
-// login dance plus one whitelisted GET.
-func fakeTOS(t *testing.T, folders string) *httptest.Server {
-	t.Helper()
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	der, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pub := base64.StdEncoding.EncodeToString(
-		pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
-		http.SetCookie(w, &http.Cookie{Name: "X-Csrf-Token", Value: "tok1"})
-		w.WriteHeader(200)
-	})
-	mux.HandleFunc("/v2/login", func(w http.ResponseWriter, r *http.Request) {
-		var body struct{ Username, Password string }
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		if body.Username == "" {
-			w.Header().Set("X-Rsa-Token", pub)
-			w.WriteHeader(200)
-			return
-		}
-		enc, err := base64.StdEncoding.DecodeString(body.Password)
-		if err != nil {
-			t.Errorf("decode password: %v", err)
-		}
-		if plain, err := rsa.DecryptPKCS1v15(rand.Reader, key, enc); err != nil || string(plain) != "secret" {
-			w.WriteHeader(200)
-			_, _ = w.Write([]byte(`{"code":false,"msg":"bad credentials"}`))
-			return
-		}
-		http.SetCookie(w, &http.Cookie{Name: "X-Csrf-Token", Value: "tok2"})
-		w.WriteHeader(200)
-		_, _ = w.Write([]byte(`{"is_login":false,"code":true,"data":"login successful!"}`))
-	})
-	mux.HandleFunc("/v2/folder/list", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(folders))
-	})
-	return httptest.NewServer(mux)
-}
-
-func newLibraryServer(t *testing.T, tosURL string) (*httptest.Server, string, *nasfs.Service) {
+// fakeTOS (shared definition) lives in server_test.go; this file's fixtures
+// reuse it via testTOSCookie().
+func newLibraryServer(t *testing.T, tosURL string) (*httptest.Server, string, *nasfs.Service, *Server) {
 	t.Helper()
 	tmp := t.TempDir()
 	cfg := config.Config{
-		Port:          0,
-		DataDir:       tmp,
-		WorkDir:       filepath.Join(tmp, "workspace"),
-		FSRoots:       []config.FSRoot{{Path: "/home", Mode: "ro"}},
-		TOSConfigPath: filepath.Join(tmp, "tos.cfg.json"),
+		Port:    0,
+		DataDir: tmp,
+		WorkDir: filepath.Join(tmp, "workspace"),
+		FSRoots: []config.FSRoot{{Path: "/home", Mode: "ro"}},
 	}
 	if tosURL != "" {
-		if err := tosbridge.SaveConfig(cfg.TOSConfigPath, tosbridge.Config{
-			Enabled: true, BaseURL: tosURL, Username: "qaq", Password: "secret",
-		}); err != nil {
-			t.Fatal(err)
-		}
+		cfg.TOSBaseURL = tosURL
 	}
 	assets := fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("<html>pagent</html>")}}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	nas := nasfs.NewService(cfg.WorkDir, nasfsToRoots(cfg.FSRoots))
-	srv := New(cfg, logger, assets, nil, nas)
-	libPath := filepath.Join(tmp, "library.json")
-	srv.SetLibraryPath(libPath)
-	srv.SetSearch(search.New(filepath.Join(tmp, "search.db"),
-		filepath.Join(tmp, "embed.cfg.json"), libPath, logger))
+	srv := New(cfg, logger, assets)
+	tn := srv.TenantFor("qaq")
+	nas := tn.nas
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
+	t.Cleanup(srv.CloseTenants)
 	// authenticated client, same contract as the real browser
-	tok, _ := srv.newWebSession()
-	ts.Client().Transport = authedTransport{inner: ts.Client().Transport, cookie: tok}
-	return ts, tmp, nas
+	ts.Client().Transport = authedTransport{inner: ts.Client().Transport, cookie: testTOSCookie()}
+	return ts, tmp, nas, srv
 }
 
 func nasfsToRoots(in []config.FSRoot) []nasfs.Root {
@@ -115,22 +56,21 @@ func nasfsToRoots(in []config.FSRoot) []nasfs.Root {
 	return out
 }
 
-func TestLibraryRootsUnconfigured(t *testing.T) {
-	ts, _, _ := newLibraryServer(t, "")
+func TestLibraryRootsNoSession(t *testing.T) {
+	// a caller whose TOS session cannot be validated gets 401 from the
+	// auth middleware itself (Phase C: no stored-account fallback; TOS
+	// unreachable is fail-closed, never "empty list")
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+	deadURL := dead.URL
+	dead.Close()
+	ts, _, _, _ := newLibraryServer(t, deadURL)
 	resp, err := ts.Client().Get(ts.URL + "/api/library/roots")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	var out struct {
-		Configured bool             `json:"configured"`
-		Shares     []map[string]any `json:"shares"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		t.Fatal(err)
-	}
-	if out.Configured || len(out.Shares) != 0 {
-		t.Errorf("unconfigured bridge must answer empty: %+v", out)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("unvalidatable session: status = %d, want 401", resp.StatusCode)
 	}
 }
 
@@ -140,7 +80,7 @@ func TestLibraryRootsListAndSelect(t *testing.T) {
 		{"folder_name":"vault","mnt_path":"/Volume1/vault","hidden":0,"ecryptfs":1}
 	]}`
 	tos := fakeTOS(t, folders)
-	ts, tmp, nas := newLibraryServer(t, tos.URL)
+	ts, tmp, nas, _ := newLibraryServer(t, tos.URL)
 
 	// list: two shares, one flagged encrypted
 	resp, err := ts.Client().Get(ts.URL + "/api/library/roots")
@@ -181,7 +121,7 @@ func TestLibraryRootsListAndSelect(t *testing.T) {
 		b, _ := io.ReadAll(resp2.Body)
 		t.Fatalf("PUT status %d: %s", resp2.StatusCode, b)
 	}
-	data, err := os.ReadFile(filepath.Join(tmp, "library.json"))
+	data, err := os.ReadFile(filepath.Join(tmp, "users", "qaq", "library.json"))
 	if err != nil || !bytes.Contains(data, []byte("/Volume1/public")) {
 		t.Errorf("library.json = %s (%v)", data, err)
 	}
@@ -208,61 +148,27 @@ func TestLibraryRootsListAndSelect(t *testing.T) {
 }
 
 func TestLibraryCookiePassthrough(t *testing.T) {
-	// TOS accepts the request only with a valid session cookie — the shape
-	// the browser's passthrough session produces (no password login).
+	// a raw client carrying only TOS session cookies lists shares as that
+	// user — the exact shape the platform proxy forwards (no pagent login).
 	folders := `{"is_login":true,"code":true,"data":[
 		{"folder_name":"public","mnt_path":"/Volume1/public","hidden":0,"ecryptfs":0}
 	]}`
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	der, _ := x509.MarshalPKIXPublicKey(&key.PublicKey)
-	pub := base64.StdEncoding.EncodeToString(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
-	mux := http.NewServeMux()
-	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
-		http.SetCookie(w, &http.Cookie{Name: "X-Csrf-Token", Value: "tok1"})
-		w.WriteHeader(200)
-	})
-	mux.HandleFunc("/v2/login", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("X-Rsa-Token", pub)
-		w.WriteHeader(200)
-	})
-	mux.HandleFunc("/v2/login/state", func(w http.ResponseWriter, _ *http.Request) {
-		w.Write([]byte(`{"code":true,"data":{"is_login":true}}`))
-	})
-	mux.HandleFunc("/v2/folder/list", func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Cookie") == "" {
-			w.Write([]byte(`{"is_login":false,"code":false}`))
-			return
-		}
-		w.Write([]byte(folders))
-	})
-	tosSrv := httptest.NewServer(mux)
-	t.Cleanup(tosSrv.Close)
-
+	tos := fakeTOS(t, folders)
 	tmp := t.TempDir()
 	cfg := config.Config{
 		Port: 0, DataDir: tmp,
-		WorkDir:       filepath.Join(tmp, "workspace"),
-		TOSConfigPath: filepath.Join(tmp, "tos.cfg.json"),
+		WorkDir: filepath.Join(tmp, "workspace"),
 	}
-	// bridge disabled (no stored credentials) but base_url recorded: the
-	// passthrough client still needs to know where TOS lives
-	if err := tosbridge.SaveConfig(cfg.TOSConfigPath, tosbridge.Config{
-		Enabled: false, BaseURL: tosSrv.URL,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	cfg.TOSBaseURL = tos.URL
 	assets := fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("<html>pagent</html>")}}
-	srv := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), assets, nil, nil)
-	srv.SetLibraryPath(filepath.Join(tmp, "library.json"))
-	srv.SetSessionPath(filepath.Join(tmp, "tos.session.json"))
+	srv := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), assets)
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
+	t.Cleanup(srv.CloseTenants)
 
 	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/library/roots", nil)
-	req.Header.Set("Cookie", "TMSESSNAME=abc123; X-Csrf-Token=tok1")
+	req.Header.Set("Cookie", testTOSCookie())
+	req.Header.Set("X-Csrf-Token", testTOSCSRF)
 	resp, err := ts.Client().Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -281,7 +187,7 @@ func TestLibraryCookiePassthrough(t *testing.T) {
 }
 
 func TestLibraryListEmpty(t *testing.T) {
-	ts, _, _ := newLibraryServer(t, "")
+	ts, _, _, _ := newLibraryServer(t, fakeTOS(t, `{"is_login":true,"code":true,"data":[]}`).URL)
 	resp0, err0 := ts.Client().Get(ts.URL + "/api/library")
 	if err0 != nil {
 		t.Fatal(err0)
@@ -308,22 +214,33 @@ func TestIndexedLibraryRemoteAccess(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "第一回：桃園.txt")
 	content := "三國演義"
-	tos := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v2/fileManage/fileDownload" || r.URL.Query().Get("paths") != path || r.Header.Get("Cookie") != "sid=test" {
+	tosMux := http.NewServeMux()
+	tosMux.HandleFunc("/v2/desktop/init", func(w http.ResponseWriter, r *http.Request) {
+		ck, err := r.Cookie("TMSESSNAME")
+		if err != nil || ck.Value != testAdminSession {
+			_, _ = w.Write([]byte(`{"is_login":false,"code":false}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"is_login":true,"code":true,"data":{"tosuser":"qaq","user_role":0}}`))
+	})
+	tosMux.HandleFunc("/v2/fileManage/fileDownload", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("paths") != path || !strings.Contains(r.Header.Get("Cookie"), "TMSESSNAME="+testAdminSession) {
 			t.Error("unexpected delegated request")
 			w.WriteHeader(403)
 			return
 		}
 		io.WriteString(w, content)
-	}))
+	})
+	tos := httptest.NewServer(tosMux)
 	defer tos.Close()
-	host, tmp, nas := newLibraryServer(t, tos.URL)
+	host, tmp, nas, lsrv := newLibraryServer(t, tos.URL)
+	tn := lsrv.TenantFor("qaq")
 	nas.SetRoots([]nasfs.Root{{Path: root, Mode: "ro"}})
-	lib := filepath.Join(tmp, "library.json")
+	lib := tn.libraryPath
 	if err := library.Save(lib, library.Roots{Paths: []string{root}}); err != nil {
 		t.Fatal(err)
 	}
-	store, err := search.Open(filepath.Join(tmp, "search.db"))
+	store, err := search.Open(filepath.Join(tmp, "users", "qaq", "search.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -341,7 +258,8 @@ func TestIndexedLibraryRemoteAccess(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		req.Header.Set("Cookie", "sid=test")
+		req.Header.Set("Cookie", testTOSCookie())
+		req.Header.Set("X-Csrf-Token", testTOSCSRF)
 		resp, err := host.Client().Do(req)
 		if err != nil {
 			t.Fatal(err)
@@ -372,8 +290,7 @@ func TestLibraryRootsPagination(t *testing.T) {
 	}
 	folders := `{"is_login":true,"code":true,"data":[` + strings.Join(rows, ",") + `]}`
 	tos := fakeTOS(t, folders)
-	ts, _, nas := newLibraryServer(t, tos.URL)
-	_ = nas
+	ts, _, _, _ := newLibraryServer(t, tos.URL)
 
 	get := func(qs string) (int, []tosShare, int) {
 		resp, err := ts.Client().Get(ts.URL + "/api/library/roots" + qs)

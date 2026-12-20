@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 
-import { request } from "./api";
+import { API_BASE, request } from "./api";
 import UiIcon from "./UiIcon.vue";
 
 interface Skill {
@@ -12,6 +12,8 @@ interface Skill {
 }
 
 const skills = ref<Skill[]>([]);
+// 技能安装是全局资源（authz Phase C）：仅 TOS 管理员可见安装入口
+const isAdmin = ref(false);
 const loading = ref(true);
 const busy = ref(false);
 const error = ref("");
@@ -25,6 +27,12 @@ const filteredSkills = computed(() => {
 });
 
 async function load() {
+  try {
+    const meta = await fetch(API_BASE + "/api/auth", { credentials: "include" }).then((r) => r.json());
+    isAdmin.value = !!meta.user?.admin;
+  } catch {
+    /* identity unknown: hide the admin entry (fail closed) */
+  }
   loading.value = true;
   error.value = "";
   try {
@@ -85,7 +93,7 @@ onMounted(load);
       <div v-if="error" class="notice" data-error="true" role="alert">{{ error }}<button class="ghost" :disabled="busy || loading" @click="load">刷新列表</button></div>
       <p v-if="savedFlash" class="notice" role="status">{{ savedFlash }}</p>
 
-      <section aria-labelledby="install-label" class="surface install-card">
+      <section v-if="isAdmin" aria-labelledby="install-label" class="surface install-card">
         <span class="install-icon"><UiIcon name="upload" /></span>
         <div class="install-text">
           <h2 id="install-label" class="section-title">安装技能</h2>

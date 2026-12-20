@@ -132,7 +132,7 @@ func TestReadSessionMessagesProjection(t *testing.T) {
 func TestReapIfIdle(t *testing.T) {
 	dir := t.TempDir()
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	m := NewManager("", "", dir, "", "", "", "", dir, "", logger)
+	m := NewManager("", "", "", dir, "", "", "", "", dir, "", logger)
 
 	newTestChild := func() *Session {
 		stdin := &nopWriteCloser{w: io.Discard}

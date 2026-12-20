@@ -2,6 +2,7 @@
 // (persisted locally and on the host so the agent speaks the same language),
 // or "auto", which follows the browser language.
 import { reactive } from "vue";
+import { API_BASE } from "./api";
 
 type Dict = Record<string, string>;
 
@@ -76,7 +77,16 @@ const zh: Dict = {
   libShareNone: "没有匹配的共享文件夹",
   libSelected: "已选",
   libShareCount: "共 {n} 个",
-  libNoTos: "未检测到 TOS 登录会话：请先登录 TOS 网页后从桌面打开 pagent，或在设置中配置 TOS 账号。",
+  libNoTos: "未检测到 TOS 登录会话：请先登录 TOS 网页后从桌面打开 pagent。",
+  needTosLogin: "需要 TOS 登录 · Sign in",
+  needTosLoginTop: "尚未登录 TOS，或登录会话已过期。请登录后返回 pagent。",
+  needTosLoginIframe: "尚未登录 TOS，或登录会话已过期。请在 TOS 桌面完成登录后重试。",
+  goTosLogin: "前往 TOS 登录",
+  retryAuth: "重试",
+  reloadPage: "刷新页面",
+  notAuthorized: "无权限 · Not authorized",
+  notAuthorizedAs: "当前用户 {name} 尚未获得 pagent 的使用授权，请联系 NAS 管理员在 控制面板 → 访问权限 → 应用程序 中授权。",
+  notAuthorizedHint: "当前 TOS 用户尚未获得 pagent 的使用授权，请联系 NAS 管理员授权。",
   libNone: "还没有选择任何共享文件夹。",
   libKindAll: "全部",
   libKindDocument: "文档",
@@ -173,7 +183,16 @@ const en: Dict = {
   libShareNone: "No matching shares",
   libSelected: "Selected",
   libShareCount: "{n} total",
-  libNoTos: "No TOS session detected: log in to the TOS web UI and open pagent from its desktop, or configure a TOS account in Settings.",
+  libNoTos: "No TOS session detected: log in to the TOS web UI and open pagent from its desktop.",
+  needTosLogin: "TOS sign-in required",
+  needTosLoginTop: "You are not logged in to TOS, or the session has expired. Sign in and come back.",
+  needTosLoginIframe: "You are not logged in to TOS, or the session has expired. Sign in on the TOS desktop and retry.",
+  goTosLogin: "Go to TOS login",
+  retryAuth: "Retry",
+  reloadPage: "Reload",
+  notAuthorized: "Not authorized",
+  notAuthorizedAs: "The current user {name} has not been granted access to pagent. Ask the NAS administrator to authorize it under Control Panel → Privileges → Applications.",
+  notAuthorizedHint: "The current TOS user has not been granted access to pagent. Ask the NAS administrator to authorize it.",
   libNone: "No shared folder selected yet.",
   libKindAll: "All",
   libKindDocument: "Documents",
@@ -227,7 +246,7 @@ export async function setLocale(pref: string) {
   document.documentElement.lang = i18n.resolved;
   try { localStorage.setItem("pagent-locale", pref); } catch { /* private mode */ }
   try {
-    await fetch("/api/ui-prefs", {
+    await fetch(API_BASE + "/api/ui-prefs", {
       method: "PUT",
       headers: { "Content-Type": "application/json", "X-Pagent-Client": "web" },
       body: JSON.stringify({ locale: pref }),
@@ -241,7 +260,7 @@ export async function initI18n() {
   try { pref = localStorage.getItem("pagent-locale") ?? ""; } catch { /* */ }
   if (!pref) {
     try {
-      const resp = await fetch("/api/ui-prefs");
+      const resp = await fetch(API_BASE + "/api/ui-prefs");
       if (resp.ok) pref = (await resp.json()).locale ?? "";
     } catch { /* offline */ }
   }

@@ -14,7 +14,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/ericbyz/pagent/internal/agent"
@@ -22,8 +21,10 @@ import (
 	"github.com/ericbyz/pagent/internal/authz"
 	"github.com/ericbyz/pagent/internal/automation"
 	"github.com/ericbyz/pagent/internal/config"
+	"github.com/ericbyz/pagent/internal/embedcfg"
 	"github.com/ericbyz/pagent/internal/jobs"
 	"github.com/ericbyz/pagent/internal/media"
+	"github.com/ericbyz/pagent/internal/modelcfg"
 	"github.com/ericbyz/pagent/internal/nasfs"
 	"github.com/ericbyz/pagent/internal/policy"
 	"github.com/ericbyz/pagent/internal/search"
@@ -31,34 +32,27 @@ import (
 )
 
 // Server serves the JSON API under /api/ and the web UI from assets.
+// Per-user state lives in Tenants (authz Phase C); what remains here is
+// process-global and admin-managed: model providers, the embedding config,
+// V2 spaces/registry, the media store and its scheduler.
 type Server struct {
 	cfg       config.Config
-	policy    atomic.Pointer[policy.Engine]
-	manager   *agent.Manager
 	modelPath string
-	nas       *nasfs.Service
-	tosPath   string
-	tos       tosSession
-	auto      *automation.Store
 	handler   http.Handler
 
-	// semantic search (nil in minimal deployments)
-	search      *search.Indexer
-	embedPath   string
-	libraryPath string
-	sessionPath string
-	// uiPrefsPath archives the UI language so the agent matches it
-	uiPrefsPath string
+	// V2 global index spaces (nil in minimal deployments) — admin-managed;
+	// the global indexer instance backs them. User searches go through the
+	// per-tenant indexers instead.
+	search   *search.Indexer
+	embedPath string
 
-	// AI manager (V2 Model Registry; nil in minimal deployments)
+	// AI manager (V2 Model Registry; nil in minimal deployments) — admin
 	aiMgr *ai.Manager
 	log   *slog.Logger
 
-	// V2 job scheduler persistence (nil in minimal deployments)
-	jobsStore *jobs.Store
-
-	// V2 media manager (nil in minimal deployments)
+	// V2 media manager + its scheduler store (global, admin-managed)
 	mediaStore  *media.Store
+	mediaJobs   *jobs.Store
 	mediaSubmit func(path, kind, name string, size, mtime int64, lowCPU bool) (string, error)
 
 	// stopCh is closed when the process begins shutting down; SSE handlers
@@ -67,33 +61,18 @@ type Server struct {
 	stopCh chan struct{}
 
 	// auth state: the independent permission layer (internal/authz) owns
-	// sessions, the TOS validation cache, CSRF, the login limiter and the
-	// scoped-confirmation grants; adminPath points at its password file.
-	// secretKey is the TOS credential encryption handle (SEC-6).
-	adminPath string
-	authz     *authz.Service
-	grants    *authz.Grants
+	// TOS identity resolution, CSRF and the scoped-confirmation grants.
+	authz  *authz.Service
 
-	// pendingUI tracks unanswered extension_ui_request events (the policy
-	// confirmation dialogs) so they can be replayed to reconnecting browsers
-	// and cancelled on timeout, abort or session switch (SEC-8).
-	uiMu      sync.Mutex
-	uiPending map[string]uiPending
+	// tenants: lazily-built per-user runtimes (chat manager, fence,
+	// indexer, jobs, automations, policy, grants, chat event hub)
+	tenantsMu sync.Mutex
+	tenants   map[string]*Tenant
 
-	// event hub (P1-9): one tap per live pi session feeds a sequence-
-	// numbered ring buffer; SSE clients attach to the hub so an open page
-	// neither spawns pi nor dies with an idle-reaped child.
-	evMu       sync.Mutex
-	evClients  map[chan loggedEvent]struct{}
-	eventLog   []loggedEvent
-	eventBytes int
-	eventSeq   int64
-	tapSession *agent.Session
-
-	// secretKey lazily loads/creates DataDir/.hostkey for encrypting stored
-	// TOS credentials.
-	secretKey  []byte
-	secretOnce sync.Once
+	// policyPreset seeds a fresh tenant's engine
+	policyPreset string
+	policyAllow  []string
+	policyDeny   []string
 }
 
 // uiPending is one unanswered extension UI request.
@@ -107,53 +86,39 @@ type uiPending struct {
 // New builds the handler tree. assets is the root of the built web UI
 // (web.Dist() in production); manager and nas may be nil in minimal
 // deployments, which makes the chat/fs endpoints answer 503.
-func New(cfg config.Config, logger *slog.Logger, assets fs.FS, manager *agent.Manager, nas *nasfs.Service) *Server {
+func New(cfg config.Config, logger *slog.Logger, assets fs.FS) *Server {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	s := &Server{
-		cfg:         cfg,
-		log:         logger,
-		manager:     manager,
-		modelPath:   cfg.ModelPath,
-		nas:         nas,
-		tosPath:     cfg.TOSConfigPath,
-		auto:        automation.NewStore(filepath.Join(cfg.DataDir, "automations.json")),
-		embedPath:   filepath.Join(cfg.DataDir, "embed.cfg.json"),
-		uiPrefsPath: filepath.Join(cfg.DataDir, "ui.json"),
-		adminPath:   filepath.Join(cfg.DataDir, "admin.json"),
-		uiPending:   map[string]uiPending{},
-		evClients:   map[chan loggedEvent]struct{}{},
-		stopCh:      make(chan struct{}),
+		cfg:          cfg,
+		log:          logger,
+		modelPath:    cfg.ModelPath,
+		embedPath:    filepath.Join(cfg.DataDir, "embed.cfg.json"),
+		tenants:      map[string]*Tenant{},
+		policyPreset: cfg.PolicyPreset,
+		policyAllow:  cfg.PolicyAllow,
+		policyDeny:   cfg.PolicyDeny,
+		stopCh:       make(chan struct{}),
 	}
 
 	// independent permission layer (internal/authz)
-	s.authz = authz.NewService(s.adminPath)
+	s.authz = authz.NewService()
 	s.authz.TOS.Base = s.tosBaseURL
-	s.grants = authz.NewGrants()
-
-	s.policy.Store(policy.NewV2(policy.Preset(cfg.PolicyPreset), cfg.PolicyAllow, cfg.PolicyDeny, nil, s.grants))
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /api/policy", s.handleGetPolicy)
-	mux.HandleFunc("PUT /api/policy", s.handlePutPolicy)
-	mux.HandleFunc("GET /api/policy/grants", s.handleGetGrants)
-	mux.HandleFunc("POST /api/policy/grants", s.handlePostGrant)
-	mux.HandleFunc("DELETE /api/policy/grants", s.handleDeleteGrants)
+	mux.HandleFunc("GET /api/policy", s.tHandler((*Tenant).handleGetPolicy))
+	mux.HandleFunc("PUT /api/policy", s.tHandler((*Tenant).handlePutPolicy))
+	mux.HandleFunc("GET /api/policy/grants", s.tHandler((*Tenant).handleGetGrants))
+	mux.HandleFunc("POST /api/policy/grants", s.tHandler((*Tenant).handlePostGrant))
+	mux.HandleFunc("DELETE /api/policy/grants", s.tHandler((*Tenant).handleDeleteGrants))
 	mux.HandleFunc("GET /api/health", s.handleHealth)
 	mux.HandleFunc("GET /api/version", s.handleVersion)
 	mux.HandleFunc("POST /api/bridge/policy", s.handleBridgePolicy)
 	mux.HandleFunc("GET /api/auth", s.handleGetAuth)
-	mux.HandleFunc("POST /api/auth/login", s.handleAuthLogin)
-	mux.HandleFunc("POST /api/auth/logout", s.handleAuthLogout)
-	mux.HandleFunc("PUT /api/auth/password", s.handleAuthPassword)
-	if s.nas != nil {
-		s.registerFSRoutes(mux)
-		s.registerSkillsRoutes(mux)
-	}
-	if s.auto != nil {
-		s.registerAutomationRoutes(mux)
-	}
+	s.registerFSRoutes(mux)
+	s.registerSkillsRoutes(mux)
+	s.registerAutomationRoutes(mux)
 	s.registerChatRoutes(mux)
 	s.registerSearchRoutes(mux)
 	s.registerLibraryRoutes(mux)
@@ -176,7 +141,29 @@ func New(cfg config.Config, logger *slog.Logger, assets fs.FS, manager *agent.Ma
 }
 
 // Handler returns the fully wired handler, for tests and for custom servers.
+// It serves the user surface (platform proxy / portal route on the socket).
 func (s *Server) Handler() http.Handler { return s.handler }
+
+// BridgeHandler returns a handler for the loopback TCP listener. In
+// production it only exposes the endpoints the pi bridge needs
+// (authz.BridgeAllowed + health); anything else answers 404 so the LAN
+// cannot reach the API on the port. With PAGENT_DEV_USER set (development
+// checkouts) the full handler is exposed instead — see devSubject.
+func (s *Server) BridgeHandler() http.Handler {
+	if os.Getenv(authz.DevUserEnv) != "" {
+		return s.handler
+	}
+	guard := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !bridgeAllowed(r.URL.Path) && r.URL.Path != "/api/health" {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+	return guard(s.handler)
+}
 
 // Run listens on the configured port until ctx is cancelled, then shuts down
 // gracefully.
@@ -216,11 +203,16 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
-// SetPolicyRules swaps in policy-v2 parameter rules (loaded by cmd/pagent
-// from the runtime override file) and restarts the engine with them.
+// SetPolicyRules seeds future tenants with policy-v2 parameter rules
+// (loaded by cmd/pagent from the global override file). Each tenant keeps
+// its own engine; existing tenants are updated in place.
 func (s *Server) SetPolicyRules(rules []policy.Rule) {
-	cur := s.policy.Load()
-	s.policy.Store(policy.NewV2(cur.Preset(), cur.AllowList(), cur.DenyList(), rules, s.grants))
+	s.tenantsMu.Lock()
+	defer s.tenantsMu.Unlock()
+	for _, t := range s.tenants {
+		cur := t.policy.Load()
+		t.policy.Store(policy.NewV2(cur.Preset(), cur.AllowList(), cur.DenyList(), rules, t.grants))
+	}
 }
 
 func (s *Server) handleVersion(w http.ResponseWriter, _ *http.Request) {
@@ -247,16 +239,36 @@ func (s *Server) handleBridgePolicy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing tool"})
 		return
 	}
-	v := s.policy.Load().Decide(req.Tool, req.Input)
+	// the gate is called by the pi child (bridge token) and, in tests and
+	// future client tooling, by an authenticated user
+	t := s.tenantFromBridge(r)
+	if t == nil {
+		t = s.tenantOf(r)
+	}
+	if t == nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unknown bridge token"})
+		return
+	}
+	v := t.policy.Load().Decide(req.Tool, req.Input)
 	writeJSON(w, http.StatusOK, v)
 }
 
+// userPrefsPath is the per-user UI preference file (language).
+func (s *Server) userPrefsPath(r *http.Request) string {
+	return filepath.Join(TenantDir(s.cfg.DataDir, subjectName(r)), "ui.json")
+}
+
+// subjectName extracts the TOS username from the request ("" when absent).
+func subjectName(r *http.Request) string {
+	return authz.SubjectNameFrom(r.Context())
+}
+
 // handleGetUiPrefs returns the archived UI preferences (language).
-func (s *Server) handleGetUiPrefs(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleGetUiPrefs(w http.ResponseWriter, r *http.Request) {
 	var out struct {
 		Locale string `json:"locale"`
 	}
-	if data, err := os.ReadFile(s.uiPrefsPath); err == nil {
+	if data, err := os.ReadFile(s.userPrefsPath(r)); err == nil {
 		_ = json.Unmarshal(data, &out)
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -277,20 +289,21 @@ func (s *Server) handlePutUiPrefs(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "locale must be auto, zh-CN or en"})
 		return
 	}
+	path := s.userPrefsPath(r)
 	data, _ := json.MarshalIndent(map[string]string{"locale": in.Locale}, "", "  ")
-	tmp := s.uiPrefsPath + ".tmp"
+	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o644); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	if err := os.Rename(tmp, s.uiPrefsPath); err != nil {
+	if err := os.Rename(tmp, path); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
 	// the reply language rides on the pi child's env; bounce it so the next
 	// turn spawns with the new instruction
-	if s.manager != nil {
-		s.manager.Restart()
+	if t := s.tenantOf(r); t != nil {
+		t.manager.Restart()
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true, "restarted": true})
 }
@@ -348,4 +361,187 @@ func (r *statusRecorder) Flush() {
 	if f, ok := r.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
+}
+
+// ---- tenants (authz Phase C) ----
+
+// nasRoots maps config roots to fence roots (see cmd/pagent serve).
+func nasRoots(in []config.FSRoot) []nasfs.Root {
+	out := make([]nasfs.Root, 0, len(in))
+	for _, r := range in {
+		out = append(out, nasfs.Root{Path: r.Path, Mode: r.Mode})
+	}
+	return out
+}
+
+// tenantOf resolves (and lazily builds) the calling user's runtime.
+func (s *Server) tenantOf(r *http.Request) *Tenant {
+	name := subjectName(r)
+	if name == "" {
+		return nil
+	}
+	s.tenantsMu.Lock()
+	if t, ok := s.tenants[name]; ok {
+		s.tenantsMu.Unlock()
+		t.Touch()
+		return t
+	}
+	s.tenantsMu.Unlock()
+	t := s.tenantsGet(name)
+	if t == nil {
+		return nil
+	}
+	s.startTenant(t)
+	t.Touch()
+	return t
+}
+
+// tenantsGet builds (or returns) the tenant outside the registry lock.
+func (s *Server) tenantsGet(name string) *Tenant {
+	s.tenantsMu.Lock()
+	defer s.tenantsMu.Unlock()
+	if t, ok := s.tenants[name]; ok {
+		return t
+	}
+	importEmbed := func(ctx context.Context, userEmbedPath string) error {
+		if s.aiMgr == nil {
+			return nil
+		}
+		userCfg, _ := embedcfg.Load(userEmbedPath)
+		if userCfg.BaseURL == "" {
+			return nil
+		}
+		return s.aiMgr.SyncEmbeddingConfig(ctx, userCfg)
+	}
+	// build outside the lock via a tiny copy of Get's body
+	t := newTenant(s.cfg, name, s.log, importEmbed)
+	t.stopCh = s.stopCh
+	t.srv = s
+	s.tenants[name] = t
+	return t
+}
+
+// startTenant wires per-tenant background loops: the automation scheduler,
+// the pi idle reaper and interrupted-scan resume.
+func (s *Server) startTenant(t *Tenant) {
+	runner := func(ctx context.Context, prompt string) (string, error) {
+		cur, err := modelcfg.Load(s.modelPath)
+		if err != nil {
+			return "", err
+		}
+		// NoSession: a scheduled prompt must not drop a JSONL into the
+		// sessions directory every run. NonInteractive: a scheduled run has
+		// nobody to confirm with, so confirm-gated tools are denied (SEC-8).
+		sess, err := agent.Spawn(agent.SpawnOptions{
+			PiPath: t.cfg.PiBinary, BridgePath: t.cfg.BridgePath,
+			SessionsDir: t.cfg.SessionsDir, WorkDir: t.cfg.WorkDir,
+			HostURL: t.cfg.HostURL(), AgentDir: t.cfg.AgentDir,
+			Model: cur.DefaultModelID(), NoSession: true, DataDir: t.cfg.DataDir,
+			Owner: t.name, Interactive: false, ModelEnvs: modelcfg.EnvVars(cur),
+		}, t.log)
+		if err != nil {
+			return "", err
+		}
+		defer sess.Close()
+		return sess.PromptAndWait(ctx, prompt, 5*time.Minute)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.schedCancel = cancel
+	automation.NewScheduler(t.auto, runner).Start(ctx)
+	t.manager.StartIdleReaper(ctx)
+	// EXPERIMENT: resume disabled to isolate the windows handle leak
+	_ = t.ix
+}
+
+// tenantFromBridge resolves the pi child's owner from its token.
+func (s *Server) tenantFromBridge(r *http.Request) *Tenant {
+	tok := r.Header.Get(bridgeHeader)
+	owner, ok := agent.ValidBridgeToken(tok)
+	if !ok || owner == "" {
+		return nil
+	}
+	return s.tenantsGet(owner)
+}
+
+// TenantFor returns (building if needed) the named user's runtime. Test
+// and admin tooling hook — handlers use tenantOf instead.
+func (s *Server) TenantFor(name string) *Tenant { return s.tenantsGet(name) }
+
+// CloseTenants releases every tenant's handles (shutdown, tests). On
+// Windows, Defender briefly locks freshly written files and modernc sqlite
+// releases the main db asynchronously — the per-tenant db (and WAL
+// sidecars) is probe-removed so the test TempDir cleanup cannot race.
+// Production (Linux) never calls this.
+func (s *Server) CloseTenants() {
+	s.tenantsMu.Lock()
+	defer s.tenantsMu.Unlock()
+	for _, t := range s.tenants {
+		t.Close()
+		deadline := time.Now().Add(2 * time.Second)
+		for _, suffix := range []string{"search.db", "search.db-wal", "search.db-shm"} {
+			dbPath := filepath.Join(t.dir, suffix)
+			for {
+				err := os.Remove(dbPath)
+				if err == nil || os.IsNotExist(err) || time.Now().After(deadline) {
+					break
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+		}
+	}
+	s.tenants = map[string]*Tenant{}
+}
+
+// SetSearch installs the GLOBAL indexer backing the admin index-space
+// endpoints (V2 §6). User searches go through per-tenant indexers.
+func (s *Server) SetSearch(ix *search.Indexer) { s.search = ix }
+
+// tHandler adapts a per-tenant handler for the mux: it resolves the
+// caller's tenant and 503s when there is none (unauthenticated bridge).
+func (s *Server) tHandler(h func(*Tenant, http.ResponseWriter, *http.Request)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		t := s.tenantOf(r)
+		if t == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "no session"})
+			return
+		}
+		h(t, w, r)
+	}
+}
+
+// requireAdminHandler adapts a per-tenant handler behind the admin gate
+// (global resources: model providers, skills installs, embedding config).
+func (s *Server) requireAdminHandler(h func(*Tenant, http.ResponseWriter, *http.Request)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		t := s.tenantOf(r)
+		if t == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "no session"})
+			return
+		}
+		if !s.subjectAdmin(r) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "仅管理员可以修改全局设置"})
+			return
+		}
+		h(t, w, r)
+	}
+}
+
+// subjectAdmin reports whether the request's subject is a TOS administrator.
+func (s *Server) subjectAdmin(r *http.Request) bool {
+	sub := authz.SubjectFrom(r.Context())
+	return sub != nil && sub.Admin
+}
+
+// requireAdmin resolves the tenant and gates on the TOS admin role.
+func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) *Tenant {
+	t := s.tenantOf(r)
+	if t == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "no session"})
+		return nil
+	}
+	if !s.subjectAdmin(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "仅管理员可以修改全局设置"})
+		return nil
+	}
+	return t
 }

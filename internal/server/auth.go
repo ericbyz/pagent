@@ -1,61 +1,30 @@
 package server
 
-// HTTP transport for authentication (SEC-1/2/3 in docs/review-2026-12-17.md).
+// HTTP transport for authentication (SEC-1/2/3 + authz Phase C in
+// docs/review-2026-12-17.md and architecture.md「鉴权与凭据」).
 //
-// All logic lives in internal/authz (the independent permission layer);
-// this file is the thin adapter: wire constants, the authWrap middleware,
-// cookie writing and the auth endpoints. See docs/architecture.md
-// 「权限层目标形态」— later phases move the tool policy and file fence
-// behind the same Decision interface.
+// There is no local account: a human request is authenticated by the
+// platform session cookies it carries (resolved into a Subject via
+// internal/authz), a pi child by its per-spawn token. All decisions live
+// in internal/authz; this file is the thin adapter (middleware, context,
+// the identity endpoint).
 
 import (
-	"encoding/json"
 	"net"
 	"net/http"
+	"os"
 	"strings"
-	"time"
 
 	"github.com/ericbyz/pagent/internal/agent"
 	"github.com/ericbyz/pagent/internal/authz"
 )
 
 const (
-	sessionCookie = "pagent_session"
-	clientHeader  = "X-Pagent-Client" // forces CORS preflight; blocks simple-form CSRF
-	bridgeHeader  = "X-Pagent-Token"
-
-	confirmTimeout = 2 * time.Minute // unanswered extension UI requests die here
+	clientHeader = "X-Pagent-Client" // forces CORS preflight; blocks simple-form CSRF
+	bridgeHeader = "X-Pagent-Token"
 )
 
-// ---- thin delegations onto the authz service (method shapes kept so the
-// rest of the server package and the tests are untouched) ----
-
-func (s *Server) adminPasswordSet() bool { return s.authz.Admin.PasswordSet() }
-
-func (s *Server) verifyAdminPassword(password string) bool {
-	return s.authz.Admin.Verify(password)
-}
-
-func (s *Server) saveAdminPassword(password string) error {
-	return s.authz.Admin.SetPassword(password)
-}
-
-func (s *Server) newWebSession() (token string, expiry time.Time) {
-	return s.authz.Sessions.New()
-}
-
-func (s *Server) validWebSession(token string) bool {
-	return s.authz.Sessions.Valid(token)
-}
-
-func (s *Server) dropWebSession(token string) {
-	s.authz.Sessions.Drop(token)
-}
-
-func (s *Server) tosOK(cookieHeader string) bool {
-	return s.authz.TOS.Valid(cookieHeader)
-}
-
+// bridgeAllowed reports whether a path is within the bridge token scope.
 func bridgeAllowed(path string) bool {
 	return authz.BridgeAllowed(path)
 }
@@ -68,23 +37,14 @@ func sameHost(origin, host string) bool {
 	return authz.SameHost(origin, host)
 }
 
-func (s *Server) loginLimiterAllow(ip string) bool {
-	return s.authz.Limiter.Allow(ip)
-}
-
-func (s *Server) loginLimiterFail(ip string) {
-	s.authz.Limiter.Fail(ip)
-}
-
 // ---- middleware ----
 
 // authWrap enforces authentication and CSRF for /api/*. /api/health and
-// the SPA shell stay open.
+// the identity probe stay open; everything outside /api/ is the SPA shell.
 func (s *Server) authWrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
-		if p == "/api/health" || p == "/api/auth" || p == "/api/auth/login" ||
-			p == "/api/auth/password" || p == "/api/auth/logout" {
+		if p == "/api/health" || p == "/api/auth" {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -92,7 +52,7 @@ func (s *Server) authWrap(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r) // SPA shell
 			return
 		}
-		principal, ok := s.authenticate(w, r)
+		principal, sub, ok := s.authenticate(w, r)
 		if !ok {
 			return
 		}
@@ -100,136 +60,92 @@ func (s *Server) authWrap(next http.Handler) http.Handler {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-site request rejected"})
 			return
 		}
+		if sub != nil {
+			r = r.WithContext(authz.WithSubject(r.Context(), sub))
+		}
 		next.ServeHTTP(w, r)
 	})
 }
 
-// authenticate resolves the request principal: bridge token (scoped),
-// local admin session, or TOS cookie passthrough. Failure renders the
-// 401 body (transport concern, kept here).
-func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (string, bool) {
-	// 1. bridge token, scoped
+// authenticate resolves the request principal: bridge token (scoped,
+// belongs to a live pi child) or the TOS session the browser presents.
+// On success it reports the principal name and — for humans — the Subject.
+// Failure has already written the response (401/403).
+func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (string, *authz.Subject, bool) {
+	// 1. bridge token, scoped — carries its owner so handlers resolve the
+	// right tenant (authz Phase C)
 	if tok := r.Header.Get(bridgeHeader); tok != "" {
-		if agent.ValidBridgeToken(tok) && bridgeAllowed(r.URL.Path) {
-			return authz.BridgePrincipal, true
+		if owner, ok := agent.ValidBridgeToken(tok); ok && bridgeAllowed(r.URL.Path) {
+			var sub *authz.Subject
+			if owner != "" {
+				sub = &authz.Subject{Name: owner, Cookie: ""}
+			}
+			return authz.BridgePrincipal, sub, true
 		}
 	}
-	// 2. local admin session
-	if c, err := r.Cookie(sessionCookie); err == nil && s.validWebSession(c.Value) {
-		return authz.UserPrincipal, true
+	// 2. TOS session → Subject (admin, or a user the platform authorized
+	// for this app — the control-panel per-user grant)
+	if ck := r.Header.Get("Cookie"); ck != "" {
+		if sub, err := s.authz.TOS.Identify(ck, r.Header.Get("X-Csrf-Token")); err == nil {
+			if !sub.Admin && !s.authz.TOS.AppAccess(ck, r.Header.Get("X-Csrf-Token"), "pagent") {
+				writeJSON(w, http.StatusForbidden, map[string]any{
+					"error":  "forbidden",
+					"reason": "app_not_authorized",
+					"user":   sub.Identity(),
+				})
+				return "", nil, false
+			}
+			return authz.UserPrincipal, sub, true
+		}
 	}
-	// 3. TOS cookie passthrough
-	if ck := r.Header.Get("Cookie"); ck != "" && s.tosOK(ck) {
-		return authz.UserPrincipal, true
+	// 3. development identity: only on loopback and only when explicitly
+	// enabled via the environment (never set on deployed units).
+	if dev := devSubject(r); dev != nil {
+		return authz.UserPrincipal, dev, true
 	}
-	writeJSON(w, http.StatusUnauthorized, map[string]any{
-		"error":        "unauthorized",
-		"password_set": s.adminPasswordSet(),
-	})
-	return "", false
+	writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+	return "", nil, false
 }
 
-func isLoopback(r *http.Request) bool {
+// devSubject honors PAGENT_DEV_USER for loopback requests (development
+// checkouts have no TOS to talk to). Nil when the env is unset or the
+// request is not from loopback.
+func devSubject(r *http.Request) *authz.Subject {
+	name := strings.TrimSpace(os.Getenv(authz.DevUserEnv))
+	if name == "" {
+		return nil
+	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		return false
+		return nil
 	}
 	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	if ip == nil || !ip.IsLoopback() {
+		return nil
+	}
+	return &authz.Subject{Name: name, Role: 0, Admin: true}
 }
 
-func clientIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
-}
-
-// ---- endpoints ----
-
-// handleGetAuth reports the login surface for the UI (no secrets).
-func (s *Server) handleGetAuth(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
-		"password_set": s.adminPasswordSet(),
-		"tos_enabled":  s.loadTOS().Valid(),
-	})
-}
-
-// handleAuthLogin exchanges the admin password for a session cookie.
-func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		Password string `json:"password"`
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4*1024)).Decode(&in); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
-		return
-	}
-	if !s.loginLimiterAllow(clientIP(r)) {
-		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "尝试过于频繁，请稍后再试"})
-		return
-	}
-	if !s.verifyAdminPassword(in.Password) {
-		s.loginLimiterFail(clientIP(r))
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "密码不正确"})
-		return
-	}
-	token, expiry := s.newWebSession()
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookie,
-		Value:    token,
-		Path:     "/",
-		Expires:  expiry,
-		HttpOnly: true,
-		SameSite: http.SameSiteStrictMode,
-		// No Secure flag: the UI is served over plain HTTP on the LAN.
-	})
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-}
-
-func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
-	if c, err := r.Cookie(sessionCookie); err == nil {
-		s.dropWebSession(c.Value)
-	}
-	http.SetCookie(w, &http.Cookie{
-		Name: sessionCookie, Value: "", Path: "/", MaxAge: -1,
-		HttpOnly: true, SameSite: http.SameSiteStrictMode,
-	})
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-}
-
-// handleAuthPassword sets or changes the admin password. Allowed when
-// already authenticated (middleware passed), or as bootstrap: no password
-// configured yet and the request is either from loopback or carries a
-// valid TOS session (same rule as normal access, minus the fallback).
-func (s *Server) handleAuthPassword(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		Password string `json:"password"`
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4*1024)).Decode(&in); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
-		return
-	}
-	if l := len(in.Password); l < 6 || l > 128 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "密码长度需为 6–128 个字符"})
-		return
-	}
-	authenticated := false
-	if c, err := r.Cookie(sessionCookie); err == nil && s.validWebSession(c.Value) {
-		authenticated = true
-	} else if ck := r.Header.Get("Cookie"); ck != "" && s.tosOK(ck) {
-		authenticated = true
-	}
-	if !authenticated {
-		if s.adminPasswordSet() || !(isLoopback(r) || s.tosOK(r.Header.Get("Cookie"))) {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+// handleGetAuth reports the identity surface for the UI (no secrets):
+// {authenticated:false} when no valid session, else the resolved user.
+func (s *Server) handleGetAuth(w http.ResponseWriter, r *http.Request) {
+	if ck := r.Header.Get("Cookie"); ck != "" {
+		if sub, err := s.authz.TOS.Identify(ck, r.Header.Get("X-Csrf-Token")); err == nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"authenticated": true,
+				"user":          sub.Identity(),
+			})
 			return
 		}
-		// bootstrap: first password, from loopback or a valid TOS session
 	}
-	if err := s.saveAdminPassword(in.Password); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	if dev := devSubject(r); dev != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"authenticated": true,
+			"user":          dev.Identity(),
+		})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"authenticated": false,
+	})
 }

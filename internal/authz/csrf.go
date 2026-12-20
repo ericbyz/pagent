@@ -1,6 +1,7 @@
 package authz
 
 import (
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -73,10 +74,24 @@ func CSRF(r *http.Request, principal, clientHeader string) bool {
 }
 
 // SameHost reports whether an Origin header points at the request host.
+// Ports are compared when both sides carry one; a proxy that strips the
+// port from Host still passes as long as the hostname matches exactly.
 func SameHost(origin, host string) bool {
 	u, err := url.Parse(origin)
 	if err != nil || u.Host == "" {
 		return false
 	}
-	return u.Host == host
+	if u.Host == host {
+		return true
+	}
+	oh, op := u.Hostname(), u.Port()
+	hh, hp := splitHostPort(host)
+	return oh != "" && oh == hh && (op == "" || hp == "" || op == hp)
+}
+
+func splitHostPort(host string) (string, string) {
+	if h, p, err := net.SplitHostPort(host); err == nil {
+		return h, p
+	}
+	return host, ""
 }

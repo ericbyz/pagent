@@ -145,6 +145,115 @@ deny 清单在所有模式下优先；宿主不可达时阻止工具执行。运
 
 ### 鉴权与凭据
 
+#### M0 真机勘察结论（2026-12-20，TOS 7.0.1536 实测，authz Phase C 依据）
+
+平台身份与鉴权机制（全部经真机验证，探针 `cmd/m0probe`/`cmd/m0sockprobe` 一次性
+用后删）：
+
+- **会话 Cookie**：固定名 `TMSESSNAME`（HttpOnly）+ `X-Csrf-Token` +
+  `tos_current_username`，~30 天有效期；平台 nginx（8181）把整个 Cookie 头
+  **原样透传**给 socket 应用（/v2/proxy 与 portal 两类块均验证）。
+- **登录 API**：`POST /v2/login` 两次（先取 `X-Rsa-Token` 头的 base64 PEM 公钥，
+  再提交 RSA-PKCS1v15 加密密码）；CSRF 两步：首请求 403 发 `X-Csrf-Token` cookie，
+  带头重试即 200。**登出 `PUT /v2/logout`**，旧 cookie 三处（login/state、
+  desktop/init、twm_authentication）立即失效。
+- **身份解析**：`GET /v2/desktop/init` → `data.tosuser`（用户名）+
+  `data.user_role`（0=管理员，2=普通用户 default）。`/v2/login/state` 只有布尔。
+- **应用授权（官方模型）**：管理员默认可开一切应用；普通用户按应用授权。
+  判定端点 `GET /v2/app/check_access/<app_id>` → bool（带本人会话调用）。
+  存储 = PostgreSQL `tos` 库 `app_access_user(app_id, username=<数字uid>, is_allow)`；
+  授权 UI 在 控制面板→访问权限→应用程序，写 API `POST /app/access/set`
+  （**不带 /v2 前缀**，载荷 `{app_id, list:{user:[{username:<uid>,is_allow}], group:[]}}`；
+  未注册应用可先 SQL 建行，注册后走 UI）。普通用户对未授权应用：check_access=false、
+  `twm_authentication` 401。
+- **平台鉴权服务**：`twm_authentication`（127.0.0.1:5057），`GET /validate/<path>`
+  + 请求头 `X-Original-AppId`/`X-Original-URI`，按调用者 Cookie 判定：200 通过 /
+  401 + `X-Auth-Url`（`http://<host>:<port>:/tos/?id=<app>#/`）。
+- **nginx 级门（AppAccessControl 模式）**：系统应用模板在
+  `/etc/nginx/AppAccessControl/AppAccessControl-<App>.conf`（`auth_request
+  /auth-<App>` → 5057/validate，`error_page 401 = @redirect_to_auth` → 302 登录页）。
+  第三方应用可在**自己的 conf.d 文件里复刻**（已实测：自带 auth_request 内部位置 +
+  唯一命名的 `@redirect_to_auth_<app>`，nginx -t 通过，语义 302/200 正确）——
+  注意命名位置不能与 CloudSync 的 `@redirect_to_auth` 重名。
+- **代理通道行为**：conf.d 先于 nginx-extend include，故应用自己的
+  `location ~ ^/v2/proxy/<app_id>/(.*)` 正则可覆盖通用 `/v2/(.*)` 转发；
+  socket 应用走 `proxy_pass http://unix:/var/api/<app>.sock:/$1`。
+  SSE 实测首字节 3ms 流式无缓冲（`proxy_max_temp_file_size 0` +
+  `proxy_read_timeout 600s` 下 30s 流无中断）；25MB 上传 / 20MB 下载无碍
+  （`client_max_body_size` 按位置设，nginx 默认 1M）。
+- **共享夹与文件接口**：可见共享 `GET /v2/folder/list`（普通用户只见被授权的）；
+  ACL 回读 `GET /v2/folder/res/acl/user?path=<绝对路径>&type=share|folder` →
+  `{user:[...],group:[...]}`；文件写 API（M3 写工具用）：
+  `/fileManage/CreateFolder`、`/fileManage/folderRename`、`/fileManage/moveFiles`、
+  `/fileManage/folder/del`、`/fileManage/delFolders`（均在 /v2 下）。
+- **运维坑**：TOS 把 coreutils `install` 换成了自家安装器（postinst 用 cp）；
+  nginx 以非 root 业务用户运行（VM 上为 twmtest），conf.d 可写、重载
+  `nginx -s reload` 免 sudo；`sudo systemctl reload nginx` 反而要求交互 TTY。
+- **应用注册**：应用中心/应用权限面板只列已注册应用（`@apps` 元数据）；
+  仅 dpkg -i 而未注册不出现在 授权面板/启动台。iframe 模式打包（M1）即走正规注册。
+
+#### M1 实施结论（2026-12-20，v0.3.0 已部署 VM 验收）
+
+- **监听面**：用户流量走 `/var/api/pagent.sock`（HTTP-over-unix-socket，
+  二进制启动时 `mkdir+chmod 0666`）；`127.0.0.1:18260` 仅回环且只暴露
+  `authz.BridgeAllowed` 白名单端点 + health（其余 404）。`PAGENT_DEV_USER`
+  仅回环可用，出厂 unit 不设置（validate.py 断言）。
+- **sandbox 三个坑（全部实测踩过）**：① `/var/api` 在 TOS 上是**指向
+  /tmp/api 的符号链接**——列进 `ReadWritePaths` 会让 mount namespace 直接
+  失败（exit 226/NAMESPACE）；② `ProtectSystem=strict` 把 /tmp 也置只读，
+  socket 建不起来（bind: read-only）→ 必须用真实路径 `-/tmp/api` 授权，
+  `-` 容忍不存在；③ `PrivateTmp=false`（socket 要落在宿主 /tmp/api 才能
+  被平台 nginx 解析；平台自家应用如 CloudSync 甚至完全无沙箱）。
+- **nginx 门**：`nginx/pagent.conf` 自带 AppAccessControl 模式的
+  auth_request（/auth-pagent → 5057/validate）+ 唯一命名
+  `@redirect_to_auth_pagent`。**不要信任 X-Auth-Url**：twm_authentication
+  发出的地址是 `http://<host>:<port>:/tos/`（畸形双冒号，Chromium
+  ERR_INVALID_REDIRECT）——门里自建 302 `$scheme://$http_host/tos/?id=pagent#/`。
+- **会话复用陷阱**：TOS 登录**复用同一个 TMSESSNAME 值**（登录只是服务端
+  重新绑定用户）。twm_authentication 对该值有短暂负缓存 → 刚登录完几秒内
+  打开应用可能被 302，属平台行为，等待即可（pagent 自身 Identify 缓存
+  60s 正/15s 负，逻辑上不受影响，因为 cookie 值未变时服务端身份已重绑……
+  实测负缓存来源是平台侧）。
+- **验收矩阵（三账号）**：未登录 302 登录页/API 401；伪造与缺
+  X-Csrf-Token 401；pagother（未授权）API 403；paguser（平台已授权、
+  M1 仅管理员）API 403 + 前端「无权限」层（含用户名，§8.9 语义：停止
+  渲染不回退登录）；管理员全通——页面加载、`/api/auth` 返回
+  `{user:{name,role,admin}}`、身份卡显示 当前用户/角色、SSE 在线；
+  TOS 登出即时 401/302；restart 后 socket 重建一切恢复。
+- **删除面**：本地密码（PBKDF2/admin.json）、本地会话 cookie、登录限速、
+  存储的 TOS 账号（tos.cfg.json/.hostkey/RSA 登录/AES 封装）全部移除；
+  `/api/auth/login` `/api/auth/password` `/api/auth/logout` 端点删除；
+  `GET /api/auth` 变身份探针。
+
+#### M2 实施结论（2026-12-20，v0.3.1 已部署 VM 验收）
+
+- **Tenant（internal/server/tenant.go）**：每 TOS 用户一套运行时，数据根
+  `data/users/<name>/`（workspace、pi-home、sessions、skills、library.json、
+  automations.json、tos.session.json、policy.override.json、search.db、
+  embed.cfg.json），构建时懒加载（TenantFor/tenantOf），自带
+  automation 调度器 + pi 空闲回收 + 断点续扫。租户 db 构建即
+  `db.Migrate`（V2 job 表——否则 job handler 500 "no such table"）。
+- **全局管理员资源**：模型 providers（PUT /api/models）、embedding 配置
+  （PUT /api/embed——写全局 embed.cfg.json 并应用到所有租户 ix）、V2
+  空间/注册表、媒体库、技能安装——`requireAdminHandler` 门禁；
+  普通用户 PUT → 403「仅管理员可以修改全局设置」。
+- **门禁翻转**：authenticate 接受 `admin || AppAccess`（平台
+  `/v2/app/check_access/pagent` 判定，60s/15s 缓存）——已授权普通用户
+  全面可用；未授权 403（前端「无权限」层）。
+- **bridge token → owner**：`agent.NewBridgeToken(owner)` 注册表携带属主，
+  /api/bridge/policy 按属主租户的策略引擎裁决；/api/policy、聊天事件、
+  会话、资料库、自动化、ui-prefs 全部按租户隔离。
+- **前端**：非管理员隐藏「模型管理」导航与技能安装卡（/api/auth 的
+  `user.admin` 驱动）；身份卡显示 当前用户/角色。
+- **验收（VM 三账号）**：twmtest 全功能 + 模型管理可见；paguser（已授权）
+  在线可用、无 403、设置无模型管理入口、PUT models 403；pagother（未授权）
+  403。租户目录 data/users/{paguser,twmtest} 隔离创建。
+- **已知取舍**：全局 embedding 配置（管理员设置，租户构建时导入各自
+  embed.cfg.json）；「先配置一个模型」按钮对未配置 NAS 的普通用户仍指向
+  模型管理（管理员职责）——首次部署由管理员完成模型配置。
+
+#### 当前鉴权（改造前，端口模式）
+
 - 所有 /api/*（health、SPA 壳与登录端点除外）必须通过鉴权：TOS 会话
   Cookie 透传（经 /v2/login/state 校验，正 60s 负 15s 缓存）或本地管理
   口令（data/admin.json，PBKDF2-SHA256，POST /api/auth/login 发会话

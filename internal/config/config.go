@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 )
 
 // Config is the host configuration, stored at /etc/pagent/config.json on TOS.
@@ -43,8 +44,10 @@ type Config struct {
 	// SessionsDir holds pi's persisted conversation JSONL trees.
 	SessionsDir string `json:"sessions_dir,omitempty"`
 
-	// TOSConfigPath holds the optional TOS bridge credentials state.
-	TOSConfigPath string `json:"tos_config_path,omitempty"`
+	// TOSBaseURL is the TOS web origin pagent validates sessions against.
+	// Empty uses the platform default (http://127.0.0.1:8181) — the NAS's
+	// own web listener on loopback. Override only for split deployments.
+	TOSBaseURL string `json:"tos_base_url,omitempty"`
 
 	// FSRoots are additional browsable trees for the agent's NAS tools.
 	// The workdir is always read-write; roots default to read-only unless
@@ -165,9 +168,6 @@ func Load(path string) (Config, error) {
 		// switches presets in Settings (deny-list always wins)
 		cfg.PolicyPreset = "balanced"
 	}
-	if cfg.TOSConfigPath == "" {
-		cfg.TOSConfigPath = cfg.DataDir + "/tos.cfg.json"
-	}
 	if cfg.Port < 1 || cfg.Port > 65535 {
 		return cfg, fmt.Errorf("invalid port %d", cfg.Port)
 	}
@@ -189,6 +189,18 @@ func (c Config) EnsureDirs() error {
 		}
 	}
 	return nil
+}
+
+// TOSBase resolves the TOS web origin: PAGENT_TOS_BASE_URL overrides, then
+// the config file value, then the platform default (its own web listener).
+func (c Config) TOSBase() string {
+	if base := os.Getenv("PAGENT_TOS_BASE_URL"); base != "" {
+		return strings.TrimRight(base, "/")
+	}
+	if base := strings.TrimSpace(c.TOSBaseURL); base != "" {
+		return strings.TrimRight(base, "/")
+	}
+	return "http://127.0.0.1:8181"
 }
 
 // HostURL is the bridge callback, independent of the TOS account endpoint.

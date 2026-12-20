@@ -165,8 +165,15 @@ def main() -> int:
             return err(f"config.ini platform != {platform}: {cfg.get('platform')}")
         if cfg.get("id") != APP_ID:
             return err(f"config.ini id != {APP_ID}")
-        if f":{UI_PORT}" not in cfg.get("path", ""):
-            return err(f"config.ini path port != {UI_PORT}: {cfg.get('path')}")
+        # .sock access mode (Phase C): iframe + platform proxy route; the
+        # port never appears in config.ini anymore
+        if cfg.get("type") != "iframe" or cfg.get("path") != f"/{APP_ID}/" or cfg.get("open_path"):
+            return err(f"config.ini must be iframe .sock mode with path /{APP_ID}/: "
+                       f"type={cfg.get('type')} path={cfg.get('path')} open_path={cfg.get('open_path')}")
+        if f"./usr/local/{APP_ID}/nginx/{APP_ID}.conf" not in payloads:
+            return err("nginx/<app>.conf missing from payload (.sock mode)")
+        if f"./usr/local/{APP_ID}/webui.bz2" not in payloads:
+            return err("webui.bz2 missing from payload (mandatory in .sock mode)")
 
         # config seed port must match
         seed = json.loads(

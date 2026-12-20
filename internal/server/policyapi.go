@@ -16,8 +16,8 @@ import (
 var policyMu sync.Mutex
 
 // handleGetPolicy returns the effective policy (runtime engine values).
-func (s *Server) handleGetPolicy(w http.ResponseWriter, _ *http.Request) {
-	e := s.policy.Load()
+func (t *Tenant) handleGetPolicy(w http.ResponseWriter, _ *http.Request) {
+	e := t.policy.Load()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"preset": string(e.Preset()),
 		"allow":  e.AllowList(),
@@ -58,7 +58,7 @@ func (e *badRule) Error() string { return e.msg }
 // handlePutPolicy switches the runtime policy and persists it as a state
 // override (the data dir is writable under ProtectSystem=strict; /etc is
 // not). The override wins over config.json on the next start.
-func (s *Server) handlePutPolicy(w http.ResponseWriter, r *http.Request) {
+func (t *Tenant) handlePutPolicy(w http.ResponseWriter, r *http.Request) {
 	policyMu.Lock()
 	defer policyMu.Unlock()
 
@@ -83,14 +83,14 @@ func (s *Server) handlePutPolicy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	current := s.policy.Load()
+	current := t.policy.Load()
 	if in.Allow == nil {
 		in.Allow = current.AllowList()
 	}
 	if in.Deny == nil {
 		in.Deny = current.DenyList()
 	}
-	engine := policy.NewV2(policy.Preset(in.Preset), in.Allow, in.Deny, in.Rules, s.grants)
+	engine := policy.NewV2(policy.Preset(in.Preset), in.Allow, in.Deny, in.Rules, t.grants)
 
 	override := struct {
 		PolicyPreset string        `json:"policy_preset"`
@@ -108,7 +108,7 @@ func (s *Server) handlePutPolicy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	path := filepath.Join(s.cfg.DataDir, "policy.override.json")
+	path := filepath.Join(t.cfg.DataDir, "policy.override.json")
 	if err := os.WriteFile(path+".tmp", append(data, '\n'), 0o644); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -118,7 +118,7 @@ func (s *Server) handlePutPolicy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, map[string]string{"error": err.Error()})
 		return
 	}
-	s.policy.Store(engine)
+	t.policy.Store(engine)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":     true,
 		"preset": string(engine.Preset()),
@@ -128,8 +128,8 @@ func (s *Server) handlePutPolicy(w http.ResponseWriter, r *http.Request) {
 // ---- scoped grants API (policy v2) ----
 
 // handleGetGrants lists live scoped grants (diagnostics / Settings UI).
-func (s *Server) handleGetGrants(w http.ResponseWriter, _ *http.Request) {
-	grants := s.grants.Active()
+func (t *Tenant) handleGetGrants(w http.ResponseWriter, _ *http.Request) {
+	grants := t.grants.Active()
 	if grants == nil {
 		grants = []authz.Grant{}
 	}
@@ -140,7 +140,7 @@ func (s *Server) handleGetGrants(w http.ResponseWriter, _ *http.Request) {
 // ("allow this folder for the session", "allow this command once", ...).
 // Validation is strict: an absolute path prefix or an explicit tool/class
 // matcher is required so a grant can never mean "everything".
-func (s *Server) handlePostGrant(w http.ResponseWriter, r *http.Request) {
+func (t *Tenant) handlePostGrant(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Tool       string `json:"tool"`
 		PathPrefix string `json:"path_prefix"`
@@ -187,12 +187,12 @@ func (s *Server) handlePostGrant(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "scope must be once/session/timed"})
 		return
 	}
-	s.grants.Add(g)
+	t.grants.Add(g)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 // handleDeleteGrants clears every scoped grant (logout / Settings reset).
-func (s *Server) handleDeleteGrants(w http.ResponseWriter, _ *http.Request) {
-	s.grants.Clear()
+func (t *Tenant) handleDeleteGrants(w http.ResponseWriter, _ *http.Request) {
+	t.grants.Clear()
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

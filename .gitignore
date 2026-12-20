@@ -16,6 +16,9 @@ node_modules/
 .DS_Store
 Thumbs.db
 
+# test-created tenant state (tests build tenants under the package dir)
+internal/server/users/
+
 # built frontend/bridge assets (CI and build.sh produce them)
 web/dist/*
 !web/dist/.keep

@@ -66,7 +66,7 @@ func TestDeviceRAG(t *testing.T) {
 			t.Errorf("%s: %+v", c.q, hits)
 		}
 	}
-	srv := New(config.Config{DataDir: dir, PolicyPreset: "read-only"}, nil, fstest.MapFS{}, nil, nil)
+	srv := New(config.Config{DataDir: dir, PolicyPreset: "read-only"}, nil, fstest.MapFS{})
 	srv.SetSearch(ix)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
@@ -108,7 +108,7 @@ func TestPoemLookup(t *testing.T) {
 	lib := filepath.Join(dir, "library.json")
 	check(library.Save(lib, library.Roots{Paths: []string{root}}))
 	ix := search.New(filepath.Join(app, "data/search.db"), filepath.Join(app, "data/embed.cfg.json"), lib, nil)
-	srv := New(config.Config{DataDir: dir, PolicyPreset: "read-only"}, nil, fstest.MapFS{}, nil, nil)
+	srv := New(config.Config{DataDir: dir, PolicyPreset: "read-only"}, nil, fstest.MapFS{})
 	srv.SetSearch(ix)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()

@@ -13,8 +13,18 @@ Environment=PAGENT_CONFIG=/usr/local/pagent/data/config.json
 Environment=PI_CODING_AGENT_DIR=/usr/local/pagent/data/pi-home
 WorkingDirectory=/usr/local/pagent/data/workspace
 # root-run pre-start: the App Center installer may leave the data tree
-# root-owned; fix it before dropping to the pagent user
+# root-owned; fix it before dropping to the pagent user. /var/api must
+# exist and be writable by the service user BEFORE it starts — the binary
+# listens on /var/api/pagent.sock for the platform proxy (guide §8.7.1)
+# but cannot create the directory itself (it runs unprivileged).
 ExecStartPre=+/usr/local/pagent/bin/fixperms
+ExecStartPre=+/bin/sh -c 'mkdir -p /var/api && chown pagent:pagent /var/api 2>/dev/null || true'
+# NOTE: /var/api is a SYMLINK to /tmp/api on TOS (world-writable 1777).
+# Never list /var/api itself in ReadWritePaths — symlinked paths fail the
+# mount namespace (226) — and keep PrivateTmp=false so the socket lands in
+# the HOST /tmp/api where the platform nginx resolves it. The grant names
+# the real target ("-" tolerates boxes where it does not exist yet);
+# ProtectSystem=strict would otherwise keep /tmp read-only.
 ExecStart=/usr/local/pagent/bin/pagent serve
 TimeoutStartSec=60
 TimeoutStopSec=15
@@ -24,7 +34,7 @@ TimeoutStopSec=15
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=read-only
-PrivateTmp=true
+PrivateTmp=false
 PrivateDevices=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
@@ -38,7 +48,7 @@ SystemCallArchitectures=native
 
 # pagent writes all state under its own data tree only (shipped by the deb);
 # /home and the storage volume stay read-only for indexing and agent reads
-ReadWritePaths=/usr/local/pagent/data
+ReadWritePaths=/usr/local/pagent/data -/tmp/api
 
 # plan.md risk control (低配 ARM): a pi child idles at ~100 MB; the idle
 # reaper closes unused ones and this caps the worst case (host + child +

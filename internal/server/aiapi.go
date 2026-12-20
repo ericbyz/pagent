@@ -27,7 +27,7 @@ func (s *Server) SetAI(m *ai.Manager) { s.aiMgr = m }
 func (s *Server) registerAIRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/ai/models", s.handleAIModels)
 	mux.HandleFunc("GET /api/ai/capabilities", s.handleAICapabilities)
-	mux.HandleFunc("PUT /api/ai/capabilities/{name}", s.handleAISetDefault)
+	mux.HandleFunc("PUT /api/ai/capabilities/{name}", s.requireAdminWrap(s.handleAISetDefault))
 }
 
 func (s *Server) handleAIModels(w http.ResponseWriter, r *http.Request) {

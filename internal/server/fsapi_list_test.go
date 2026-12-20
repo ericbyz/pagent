@@ -15,22 +15,30 @@ import (
 	"github.com/ericbyz/pagent/internal/config"
 	"github.com/ericbyz/pagent/internal/library"
 	"github.com/ericbyz/pagent/internal/nasfs"
-	"github.com/ericbyz/pagent/internal/tosbridge"
 )
 
-// A service account usually has no OS read on TOS-managed shares: the list
-// must fall back to the delegated file-manager API, authorized by library
+// The pi child (and any sessionless caller behind the bridge) has no OS
+// read on TOS-managed shares: the list must fall back to the delegated
+// file-manager API as the owner's captured session, authorized by library
 // membership (the same gate the indexer uses).
 func TestFSListDelegatedToTOS(t *testing.T) {
 	listed := ""
 	mux := http.NewServeMux()
+	mux.HandleFunc("/v2/desktop/init", func(w http.ResponseWriter, r *http.Request) {
+		ck, err := r.Cookie("TMSESSNAME")
+		if err != nil || ck.Value != testAdminSession {
+			_, _ = w.Write([]byte(`{"is_login":false,"code":false}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"is_login":true,"code":true,"data":{"tosuser":"qaq","user_role":0}}`))
+	})
 	mux.HandleFunc("/v2/fileManage/list", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Cookie") == "" {
-			w.Write([]byte(`{"code":false,"msg":"no session"}`))
+			_, _ = w.Write([]byte(`{"code":false,"msg":"no session"}`))
 			return
 		}
 		listed = r.URL.Query().Get("path")
-		w.Write([]byte(`{"code":true,"data":{"total":2,"data":[
+		_, _ = w.Write([]byte(`{"code":true,"data":{"total":2,"data":[
 			{"name":"nasa.mp4","f_type":"file","size":1234,"m_time_stamp":1700000000,"hidden":false},
 			{"name":"sub","f_type":"folder","size":0,"m_time_stamp":1700000001,"hidden":false}]}}`))
 	})
@@ -40,23 +48,17 @@ func TestFSListDelegatedToTOS(t *testing.T) {
 	tmp := t.TempDir()
 	cfg := config.Config{
 		Port: 0, DataDir: tmp,
-		WorkDir:       filepath.Join(tmp, "workspace"),
-		TOSConfigPath: filepath.Join(tmp, "tos.cfg.json"),
+		WorkDir: filepath.Join(tmp, "workspace"),
 	}
-	// bridge base recorded without credentials: the cookie path must serve
-	if err := tosbridge.SaveConfig(cfg.TOSConfigPath, tosbridge.Config{
-		Enabled: false, BaseURL: tos.URL,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	// the browser session is what serves the read (no stored account)
+	cfg.TOSBaseURL = tos.URL
 	assets := fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("x")}}
-	nas := nasfs.NewService(filepath.Join(tmp, "workspace"), nil)
-	srv := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), assets, nil, nas)
-	libPath := filepath.Join(tmp, "library.json")
-	srv.SetLibraryPath(libPath)
+	srv := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), assets)
+	tn := srv.TenantFor("qaq")
+	libPath := tn.libraryPath
 
 	root := t.TempDir() // fenced; "private" does not exist on local disk
-	nas.SetRoots([]nasfs.Root{{Path: root, Mode: "ro"}})
+	tn.nas.SetRoots([]nasfs.Root{{Path: root, Mode: "ro"}})
 	if err := library.Save(libPath, library.Roots{Paths: []string{
 		filepath.ToSlash(filepath.Join(root, "private")),
 	}}); err != nil {
@@ -64,8 +66,8 @@ func TestFSListDelegatedToTOS(t *testing.T) {
 	}
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
-	tok, _ := srv.newWebSession()
-	ts.Client().Transport = authedTransport{inner: ts.Client().Transport, cookie: tok}
+	t.Cleanup(srv.CloseTenants)
+	ts.Client().Transport = authedTransport{inner: ts.Client().Transport, cookie: testTOSCookie()}
 
 	target := filepath.ToSlash(filepath.Join(root, "private"))
 	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/fs/list",

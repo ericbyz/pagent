@@ -89,56 +89,45 @@ func (c *Client) FMReadContext(ctx context.Context, path string, maxBytes int64)
 	return raw, nil
 }
 
-// OpenFile authenticates as the TOS user. The caller owns the response body.
+// OpenFile reads a file as the TOS user. The caller owns the response body.
 // Streaming avoids applying the JSON API response cap to large downloads.
 func (c *Client) OpenFile(ctx context.Context, path string) (io.ReadCloser, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for attempt := 0; attempt < 2; attempt++ {
-		if !c.loggedIn {
-			if err := c.Login(); err != nil {
-				return nil, err
-			}
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.url("/v2/fileManage/fileDownload?paths="+url.QueryEscape(path)), nil)
-		if err != nil {
-			return nil, err
-		}
-		resp, err := c.send(req)
-		if err != nil {
-			return nil, err
-		}
-		expired := resp.StatusCode == 401 || resp.StatusCode == 403
-		if resp.StatusCode == 200 {
-			if resp.Header.Get("Content-Disposition") != "" || !strings.Contains(resp.Header.Get("Content-Type"), "application/json") {
-				return resp.Body, nil
-			}
-			raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-			resp.Body.Close()
-			if err != nil {
-				return nil, err
-			}
-			expired = isAuthFailure(raw)
-			if !expired {
-				var reply struct {
-					Code *bool
-					Msg  string
-				}
-				if json.Unmarshal(raw, &reply) == nil && reply.Code != nil && !*reply.Code {
-					return nil, fmt.Errorf("TOS refused file read: %.160s", reply.Msg)
-				}
-				return nil, errors.New("unexpected TOS download response")
-			}
-		} else {
-			resp.Body.Close()
-		}
-		if !expired {
-			return nil, fmt.Errorf("TOS download HTTP %d", resp.StatusCode)
-		}
-		if c.pwd == "" {
-			return nil, errors.New("TOS session expired or access denied")
-		}
-		c.loggedIn = false
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.url("/v2/fileManage/fileDownload?paths="+url.QueryEscape(path)), nil)
+	if err != nil {
+		return nil, err
 	}
-	return nil, errors.New("TOS download denied after login")
+	resp, err := c.send(req)
+	if err != nil {
+		return nil, err
+	}
+	expired := resp.StatusCode == 401 || resp.StatusCode == 403
+	if resp.StatusCode == 200 {
+		if resp.Header.Get("Content-Disposition") != "" || !strings.Contains(resp.Header.Get("Content-Type"), "application/json") {
+			return resp.Body, nil
+		}
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		expired = isAuthFailure(raw)
+		if !expired {
+			var reply struct {
+				Code *bool
+				Msg  string
+			}
+			if json.Unmarshal(raw, &reply) == nil && reply.Code != nil && !*reply.Code {
+				return nil, fmt.Errorf("TOS refused file read: %.160s", reply.Msg)
+			}
+			return nil, errors.New("unexpected TOS download response")
+		}
+	} else {
+		resp.Body.Close()
+	}
+	if expired {
+		return nil, errors.New("TOS session expired or access denied")
+	}
+	return nil, fmt.Errorf("TOS download HTTP %d", resp.StatusCode)
 }

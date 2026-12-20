@@ -2,6 +2,7 @@
 // turns them into renderable messages (docs/json.md is the wire reference).
 import { reactive } from "vue";
 
+import { API_BASE } from "./api";
 import { sanitizeMarkdown, renderMarkdown } from "./markdown";
 
 export interface ToolRun {
@@ -286,7 +287,7 @@ function escapeHtml(s: string): string {
 /** Load the persisted transcript from the host. */
 export async function loadHistory() {
   try {
-    const resp = await fetch("/api/chat/history");
+    const resp = await fetch(API_BASE + "/api/chat/history");
     if (!resp.ok) return;
     const data = await resp.json();
     const messages = (data?.messages ?? []) as any[];

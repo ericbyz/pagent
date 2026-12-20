@@ -72,6 +72,9 @@ type Session struct {
 
 // SpawnOptions describes one pi RPC child.
 type SpawnOptions struct {
+	// Owner is the TOS username the session runs for (bridge token scope).
+	Owner string
+
 	PiPath      string
 	BridgePath  string
 	SessionsDir string // persisted-conversation directory
@@ -158,7 +161,7 @@ func Spawn(o SpawnOptions, logger *slog.Logger) (*Session, error) {
 	}
 	cmd := exec.CommandContext(runCtx, o.PiPath, args...)
 	cmd.Dir = o.WorkDir
-	bridgeToken, releaseToken := NewBridgeToken()
+	bridgeToken, releaseToken := NewBridgeToken(o.Owner)
 	cmd.Env = append(os.Environ(),
 		"PI_CODING_AGENT_DIR="+o.AgentDir,
 		"PAGENT_HOST_URL="+o.HostURL,
@@ -536,6 +539,7 @@ func joinLines(lines []string) string {
 type Manager struct {
 	mu           sync.Mutex
 	session      *Session
+	owner        string // TOS username this manager serves (Phase C)
 	piPath       string
 	bridgePath   string
 	sessionsDir  string
@@ -553,8 +557,9 @@ type Manager struct {
 	logger       *slog.Logger
 }
 
-func NewManager(piPath, bridgePath, sessionsDir, workDir, agentDir, hostURL, defaultModel, dataDir, modelPath string, logger *slog.Logger) *Manager {
+func NewManager(owner, piPath, bridgePath, sessionsDir, workDir, agentDir, hostURL, defaultModel, dataDir, modelPath string, logger *slog.Logger) *Manager {
 	return &Manager{
+		owner:        owner,
 		piPath:       piPath,
 		bridgePath:   bridgePath,
 		sessionsDir:  sessionsDir,

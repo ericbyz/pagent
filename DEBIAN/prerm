@@ -3,10 +3,13 @@ set -e
 APPID="pagent"
 case "$1" in
     remove|deconfigure)
+        systemctl stop "pagent.service" 2>/dev/null || true
         pkill -u "${APPID}" 2>/dev/null || true
         sleep 1
-        systemctl stop "pagent.service" 2>/dev/null || true
         systemctl disable "pagent.service" 2>/dev/null || true
+        rm -f /var/api/pagent.sock 2>/dev/null || true
+        rm -f /etc/nginx/conf.d/pagent.conf 2>/dev/null || true
+        nginx -s reload 2>/dev/null || true
         ;;
     upgrade|failed-upgrade) ;;
     *) ;;

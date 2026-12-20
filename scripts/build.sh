@@ -96,6 +96,7 @@ build_platform() {
              "${staging}/usr/local/${APP_ID}/bridge" \
              "${staging}/usr/local/${APP_ID}/images/icons" \
              "${staging}/usr/local/${APP_ID}/init.d" \
+             "${staging}/usr/local/${APP_ID}/nginx" \
              "${staging}/usr/local/${APP_ID}/packaging-extras" \
              "${staging}/usr/local/${APP_ID}/resources/skills" \
              "${staging}/usr/local/${APP_ID}/data/workspace" \
@@ -133,6 +134,12 @@ build_platform() {
     install -m 644 images/icons/pagent.svg "${staging}/usr/local/${APP_ID}/images/icons/pagent.svg"
     install -m 644 init.d/pagent.service "${staging}/usr/local/${APP_ID}/init.d/pagent.service"
     install -m 644 packaging-extras/pagent.config.default "${staging}/usr/local/${APP_ID}/packaging-extras/pagent.config.default"
+    # .sock access mode (guide §8.3.2.2): nginx include + webui.bz2 archive.
+    # The platform copies nginx/<app>.conf to conf.d on App Center installs;
+    # webui.bz2 is the fallback page source the platform can serve itself.
+    install -m 644 nginx/pagent.conf "${staging}/usr/local/${APP_ID}/nginx/pagent.conf"
+    echo "  webui.bz2 (tar -cj of web/dist)"
+    tar -cjf "${staging}/usr/local/${APP_ID}/webui.bz2" -C web/dist .
 
     # ---- builtin skills (read-only layer for the agent) ----
     cp -r skills/builtin/. "${staging}/usr/local/${APP_ID}/resources/skills/"

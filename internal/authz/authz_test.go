@@ -2,126 +2,178 @@ package authz
 
 import (
 	"net/http"
-	"os"
-	"path/filepath"
-	"runtime"
+	"net/http/httptest"
 	"testing"
-	"time"
 )
 
-func TestLocalAdminRoundTrip(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "admin.json")
-	a := OpenLocalAdmin(path)
-	if a.PasswordSet() {
-		t.Fatal("fresh store must have no password")
+// fakeTOS serves /v2/desktop/init the way the platform does: sessions are
+// the TMSESSNAME values in `live`, mapping to (name, role).
+func fakeTOS(t *testing.T, live map[string]identity) *httptest.Server {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v2/desktop/init", func(w http.ResponseWriter, r *http.Request) {
+		ck, err := r.Cookie("TMSESSNAME")
+		if err != nil {
+			_, _ = w.Write([]byte(`{"is_login":false,"code":false,"msg":"please login"}`))
+			return
+		}
+		id, ok := live[ck.Value]
+		if !ok {
+			_, _ = w.Write([]byte(`{"is_login":false,"code":false,"msg":"please login"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"is_login":true,"code":true,"data":{"tosuser":"` +
+			id.name + `","user_role":` + itoa(id.role) + `}}`))
+	})
+	return httptest.NewServer(mux)
+}
+
+type identity struct {
+	name string
+	role int
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
 	}
-	if a.Verify("whatever") {
-		t.Fatal("verify without password must fail")
+	digits := ""
+	for n > 0 {
+		digits = string(rune('0'+n%10)) + digits
+		n /= 10
 	}
-	if err := a.SetPassword("hunter22"); err != nil {
+	return digits
+}
+
+func TestIdentifyAdminSession(t *testing.T) {
+	tos := fakeTOS(t, map[string]identity{"sess1": {"qaq", 0}})
+	defer tos.Close()
+	v := NewTOSValidator()
+	v.Base = func() string { return tos.URL }
+
+	sub, err := v.Identify("TMSESSNAME=sess1; X-Csrf-Token=ct", "ct")
+	if err != nil {
+		t.Fatalf("identify: %v", err)
+	}
+	if !sub.Admin || sub.Name != "qaq" || sub.Role != 0 || sub.Cookie == "" {
+		t.Errorf("subject = %+v", sub)
+	}
+	// the request-level CSRF header is optional (browser fetch always sends
+	// it; non-browser callers may omit it)
+	sub, err = v.Identify("TMSESSNAME=sess1; X-Csrf-Token=ct", "")
+	if err != nil {
+		t.Fatalf("identify without csrf header: %v", err)
+	}
+	if !sub.Admin {
+		t.Errorf("role 0 must be admin: %+v", sub)
+	}
+}
+
+func TestIdentifyNormalUserRole(t *testing.T) {
+	tos := fakeTOS(t, map[string]identity{"sess2": {"paguser", 2}})
+	defer tos.Close()
+	v := NewTOSValidator()
+	v.Base = func() string { return tos.URL }
+
+	sub, err := v.Identify("TMSESSNAME=sess2; X-Csrf-Token=ct", "ct")
+	if err != nil {
+		t.Fatalf("identify: %v", err)
+	}
+	if sub.Admin || sub.Name != "paguser" || sub.Role != 2 {
+		t.Errorf("subject = %+v", sub)
+	}
+}
+
+func TestIdentifyChannelContract(t *testing.T) {
+	tos := fakeTOS(t, map[string]identity{"sess1": {"qaq", 0}})
+	defer tos.Close()
+	v := NewTOSValidator()
+	v.Base = func() string { return tos.URL }
+
+	// §8.10: both cookies mandatory in the passthrough header
+	if _, err := v.Identify("TMSESSNAME=sess1", ""); err == nil {
+		t.Error("missing X-Csrf-Token cookie accepted")
+	}
+	if _, err := v.Identify("X-Csrf-Token=ct", ""); err == nil {
+		t.Error("missing TMSESSNAME accepted")
+	}
+	if _, err := v.Identify("", ""); err == nil {
+		t.Error("empty header accepted")
+	}
+	// request-level csrf header must equal the cookie value
+	if _, err := v.Identify("TMSESSNAME=sess1; X-Csrf-Token=ct", "wrong"); err == nil {
+		t.Error("csrf mismatch accepted")
+	}
+}
+
+func TestIdentifyFailClosed(t *testing.T) {
+	tos := fakeTOS(t, map[string]identity{"sess1": {"qaq", 0}})
+	defer tos.Close()
+	v := NewTOSValidator()
+	v.Base = func() string { return tos.URL }
+
+	if _, err := v.Identify("TMSESSNAME=ghost; X-Csrf-Token=ct", ""); err == nil {
+		t.Error("unknown session accepted")
+	}
+	// TOS unreachable = rejection (no fallback, ever)
+	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+	down.Close()
+	v2 := NewTOSValidator()
+	v2.Base = func() string { return down.URL }
+	if _, err := v2.Identify("TMSESSNAME=sess1; X-Csrf-Token=ct", ""); err == nil {
+		t.Error("unreachable TOS accepted")
+	}
+	// no base configured = rejection
+	v3 := NewTOSValidator()
+	if _, err := v3.Identify("TMSESSNAME=sess1; X-Csrf-Token=ct", ""); err == nil {
+		t.Error("unset base accepted")
+	}
+}
+
+func TestIdentifyCache(t *testing.T) {
+	live := map[string]identity{"sess1": {"qaq", 0}}
+	tos := fakeTOS(t, live)
+	defer tos.Close()
+	v := NewTOSValidator()
+	v.Base = func() string { return tos.URL }
+
+	if _, err := v.Identify("TMSESSNAME=sess1; X-Csrf-Token=ct", ""); err != nil {
 		t.Fatal(err)
 	}
-	if info, err := os.Stat(path); err == nil && runtime.GOOS != "windows" {
-		if info.Mode().Perm() != 0o600 {
-			t.Fatalf("admin.json mode %v, want 0600", info.Mode().Perm())
-		}
+	// session revoked server-side: the positive cache still serves it
+	delete(live, "sess1")
+	if _, err := v.Identify("TMSESSNAME=sess1; X-Csrf-Token=ct", ""); err != nil {
+		t.Fatalf("cached subject lost: %v", err)
 	}
-	if !a.Verify("hunter22") || a.Verify("hunter23") {
-		t.Fatal("verify mismatch")
-	}
-	// reopen: state is file-backed
-	if !OpenLocalAdmin(path).Verify("hunter22") {
-		t.Fatal("reopened store lost the password")
+	// a different header bypasses the cache and must fail
+	if _, err := v.Identify("TMSESSNAME=sess1; X-Csrf-Token=ct2", ""); err == nil {
+		t.Error("revoked session accepted via cache-miss")
 	}
 }
 
-func TestSessionsLifecycle(t *testing.T) {
-	s := NewSessions(50 * time.Millisecond)
-	tok, exp := s.New()
-	if !s.Valid(tok) || exp.Before(time.Now()) {
-		t.Fatalf("fresh token invalid: %v", exp)
+func TestSameHostPortTolerance(t *testing.T) {
+	cases := []struct{ origin, host string; want bool }{
+		{"http://nas:8181", "nas:8181", true},      // exact
+		{"http://nas:8181", "nas", true},           // proxy stripped the port
+		{"http://nas", "nas:8181", true},           // origin without port
+		{"https://nas", "nas:8181", true},          // scheme ignored (proxy offload)
+		{"http://evil:8181", "nas:8181", false},    // different hostname
+		{"http://nas:9999", "nas:8181", false},     // both ports, different
+		{"http://nas.evil.com", "nas", false},      // suffix match must not pass
 	}
-	s.Drop(tok)
-	if s.Valid(tok) {
-		t.Fatal("dropped token still valid")
-	}
-	time.Sleep(60 * time.Millisecond)
-	if s.Valid(tok) {
-		t.Fatal("expired token still valid")
-	}
-	if s.Valid("") {
-		t.Fatal("empty token valid")
-	}
-}
-
-func TestTOSValidatorCachesAndHonorsBase(t *testing.T) {
-	v := NewTOSValidator()
-	v.Base = func() string {
-		return "http://127.0.0.1:1" // nothing listens; validation fails
-	}
-	if v.Valid("ck=1") {
-		t.Fatal("unreachable TOS must not validate")
-	}
-	v.Base = func() string { return "" }
-	if v.Valid("ck=1") {
-		t.Fatal("empty base must not validate")
-	}
-}
-
-func TestCSRFRules(t *testing.T) {
-	mk := func(modify func(*http.Request)) *http.Request {
-		r, _ := http.NewRequest(http.MethodPost, "http://nas:18260/api/policy", nil)
-		r.Host = "nas:18260"
-		r.Header.Set("X-Pagent-Client", "web")
-		r.Header.Set("Origin", "http://nas:18260")
-		r.Header.Set("Sec-Fetch-Site", "same-origin")
-		if modify != nil {
-			modify(r)
-		}
-		return r
-	}
-	if !CSRF(mk(nil), UserPrincipal, "X-Pagent-Client") {
-		t.Fatal("same-origin POST with client header rejected")
-	}
-	if CSRF(mk(func(r *http.Request) { r.Header.Del("X-Pagent-Client") }), UserPrincipal, "X-Pagent-Client") {
-		t.Fatal("missing client header accepted")
-	}
-	if CSRF(mk(func(r *http.Request) { r.Header.Set("Origin", "http://evil.example") }), UserPrincipal, "X-Pagent-Client") {
-		t.Fatal("cross-origin accepted")
-	}
-	if CSRF(mk(func(r *http.Request) { r.Header.Set("Sec-Fetch-Site", "cross-site") }), UserPrincipal, "X-Pagent-Client") {
-		t.Fatal("cross-site fetch accepted")
-	}
-	if !CSRF(mk(nil), BridgePrincipal, "X-Pagent-Client") {
-		t.Fatal("bridge principal must skip CSRF")
-	}
-	if !CSRF(mk(func(r *http.Request) { r.Method = http.MethodGet }), UserPrincipal, "X-Pagent-Client") {
-		t.Fatal("GET must skip CSRF")
-	}
-}
-
-func TestBridgeScope(t *testing.T) {
-	for _, ok := range []string{"/api/bridge/policy", "/api/fs/list", "/api/search", "/api/library/media"} {
-		if !BridgeAllowed(ok) {
-			t.Errorf("%s should be bridge-allowed", ok)
-		}
-	}
-	for _, no := range []string{"/api/auth/login", "/api/models", "/api/search/spaces", "/api/library/roots"} {
-		if BridgeAllowed(no) {
-			t.Errorf("%s must NOT be bridge-allowed", no)
+	for _, tc := range cases {
+		if got := SameHost(tc.origin, tc.host); got != tc.want {
+			t.Errorf("SameHost(%q, %q) = %v, want %v", tc.origin, tc.host, got, tc.want)
 		}
 	}
 }
 
-func TestLoginLimiterWindow(t *testing.T) {
-	l := NewLoginLimiter()
-	for i := 0; i < loginMaxFails; i++ {
-		l.Fail("1.2.3.4")
+func TestSanitizeName(t *testing.T) {
+	if SanitizeName("qaq") != "qaq" {
+		t.Error("plain name changed")
 	}
-	if l.Allow("1.2.3.4") {
-		t.Fatal("limit exceeded but allowed")
-	}
-	if !l.Allow("5.6.7.8") {
-		t.Fatal("other IP blocked")
+	// the traversal run collapses to a single placeholder — no separator survives
+	if got := SanitizeName("../etc"); got != "_etc" {
+		t.Errorf("path traversal kept: %q", got)
 	}
 }
