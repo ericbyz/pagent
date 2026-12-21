@@ -3,6 +3,7 @@ package server
 import (
 	"io"
 	"log/slog"
+	"path/filepath"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -30,6 +31,63 @@ func testTOSCookie() string {
 
 func testUserTOSCookie() string {
 	return "TMSESSNAME=" + testUserSession + "; X-Csrf-Token=" + testTOSCSRF
+}
+
+// newUserClient returns a client authenticated as the authorized normal
+// user (paguser, role 2) — the role the per-user tenant tests exercise.
+// authedClient is a tiny wrapper giving tests Get/Post/Put with the
+// identity/CSRF headers already injected by the transport.
+type authedClient struct {
+	client *http.Client
+	base   string
+	t      *testing.T
+}
+
+func (a *authedClient) Get(path string) *http.Response {
+	a.t.Helper()
+	resp, err := a.client.Get(a.base + path)
+	if err != nil {
+		a.t.Fatalf("GET %s: %v", path, err)
+	}
+	return resp
+}
+
+func (a *authedClient) Post(path, body string) *http.Response {
+	a.t.Helper()
+	resp, err := a.client.Post(a.base+path, "application/json", strings.NewReader(body))
+	if err != nil {
+		a.t.Fatalf("POST %s: %v", path, err)
+	}
+	return resp
+}
+
+func (a *authedClient) Put(path, body string) *http.Response {
+	a.t.Helper()
+	req, err := http.NewRequest(http.MethodPut, a.base+path, strings.NewReader(body))
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := a.client.Do(req)
+	if err != nil {
+		a.t.Fatalf("PUT %s: %v", path, err)
+	}
+	return resp
+}
+
+// newUserClient returns a client authenticated as the authorized normal
+// user (paguser, role 2) — the role the per-user tenant tests exercise.
+func newUserClient(t *testing.T, ts *httptest.Server) *authedClient {
+	t.Helper()
+	c := &http.Client{Transport: authedTransport{inner: http.DefaultTransport, cookie: testUserTOSCookie()}}
+	return &authedClient{client: c, base: ts.URL, t: t}
+}
+
+// newAuthedClient returns a client authenticated as the fake TOS admin.
+func newAuthedClient(t *testing.T, ts *httptest.Server, cookie string) *authedClient {
+	t.Helper()
+	c := &http.Client{Transport: authedTransport{inner: http.DefaultTransport, cookie: cookie}}
+	return &authedClient{client: c, base: ts.URL, t: t}
 }
 
 // fakeTOS speaks enough of the TOS web API for the fixtures: identity from
@@ -119,7 +177,7 @@ func newAuthedTestServer(t *testing.T) (*httptest.Server, *Server) {
 		"assets/app.js": &fstest.MapFile{Data: []byte("console.log('app')")},
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	cfg := config.Config{Port: 0, DataDir: testDir(t)}
+	cfg := config.Config{Port: 0, DataDir: testDir(t), ModelPath: filepath.Join(testDir(t), "models.cfg.json")}
 	cfg.TOSBaseURL = fakeTOS(t, `{"is_login":true,"code":true,"data":[]}`).URL
 	srv := New(cfg, logger, assets)
 	ts := httptest.NewServer(srv.Handler())
