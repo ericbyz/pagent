@@ -12,6 +12,9 @@ node_modules/
 /pagent
 /pagent.exe
 
+# transient test files (a fixture with an empty ModelPath writes CWD/.tmp)
+.tmp
+
 # editors/os
 .DS_Store
 Thumbs.db
