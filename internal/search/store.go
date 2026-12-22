@@ -553,7 +553,11 @@ func (s *Store) hybridIn(ctx context.Context, q []float32, query string, k int, 
 		if !allowed(h.Path) {
 			return
 		}
-		if prev, ok := c.best[h.Path]; ok && prev.Score >= h.Score {
+		if prev, ok := c.best[h.Path]; ok {
+			if prev.Score >= h.Score {
+				return
+			}
+			c.best[h.Path] = h // improve the best hit, keep one order entry
 			return
 		}
 		c.best[h.Path] = h
@@ -675,6 +679,15 @@ func (s *Store) hybridIn(ctx context.Context, q []float32, query string, k int, 
 	}
 	fusedBy := map[string]*fused{}
 	channels := []*channel{kw, sem, fname}
+	// order holds one entry per file after put()'s dedup; rank by the best
+	// score so RRF ranks reflect channel quality rather than scan order
+	for _, c := range channels {
+		order := c.order
+		sort.SliceStable(order, func(i, j int) bool {
+			return c.best[order[i]].Score > c.best[order[j]].Score
+		})
+		c.order = order
+	}
 	for _, c := range channels {
 		for rank, path := range c.order {
 			contribution := 1.0 / float64(rrfK+rank+1)

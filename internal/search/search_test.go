@@ -102,6 +102,54 @@ func TestHybridLongDocument(t *testing.T) {
 	}
 }
 
+// TestHybridExactMatchBeatsChunkHeavyFile guards the RRF fusion against
+// per-chunk double counting: a file whose chunks arrive in strictly
+// improving cosine order must not collect one contribution per chunk and
+// outrank a small file's exact keyword hit.
+func TestHybridExactMatchBeatsChunkHeavyFile(t *testing.T) {
+	root := t.TempDir()
+	tmp := t.TempDir()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	needle := "qqzzecho"
+	note := filepath.Join(root, "note.txt")
+	check(os.WriteFile(note, []byte(needle+strings.Repeat("f", 30)), 0o644))
+	// book.txt spans exactly chunkSize/(chunkSize-chunkOverlap) chunks; each
+	// chunk carries more 'q' characters than the previous one, so every
+	// chunk improves the file's best cosine and used to append another
+	// fusion entry per improvement.
+	cells := make([]string, 0, 40)
+	for i := 0; i < 40; i++ {
+		cells = append(cells, strings.Repeat("q", 4*(i+1))+strings.Repeat("f", chunkSize-chunkOverlap-4*(i+1)))
+	}
+	book := filepath.Join(root, "book.txt")
+	check(os.WriteFile(book, []byte(strings.Join(cells, "")), 0o644))
+
+	lib := filepath.Join(tmp, "library.json")
+	saveRoots(t, lib, root)
+	emb := stubEmbeddings()
+	defer emb.Close()
+	cfg := filepath.Join(tmp, "embed.json")
+	check(os.WriteFile(cfg, []byte(`{"base_url":"`+emb.URL+`","model":"stub"}`), 0600))
+	ix := New(filepath.Join(tmp, "index.db"), cfg, lib, nil)
+	ctx := context.Background()
+	if err := ix.begin(ctx, ix.Roots(), false); err != nil {
+		t.Fatal(err)
+	}
+	if ix.Status().Chunks < 41 {
+		t.Fatalf("expected both files indexed, got %d chunks", ix.Status().Chunks)
+	}
+	hits, err := ix.Query(ctx, needle, 5)
+	check(err)
+	if len(hits) == 0 || hits[0].Path != note || hits[0].Match != "keyword" {
+		t.Fatalf("exact keyword hit lost to chunk-heavy file: %+v", hits)
+	}
+}
+
 func TestClassify(t *testing.T) {
 	cases := map[string]string{
 		"notes.md": KindDocument, "REPORT.PDF": KindDocument, "song.MP3": KindAudio,
