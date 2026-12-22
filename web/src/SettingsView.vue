@@ -42,14 +42,16 @@ const matchingTab = computed(() => {
 });
 const ready = ref({ models: false, tos: false, policy: false });
 
-// 模型管理 (providers, embedding) is admin-only (authz Phase C); normal
-// users never see the entry until their identity loads as administrator.
+// 模型管理: everyone may ADD providers (Phase C product rule 新增可以，
+// 管理不行 — the server enforces append-only); 设为默认/编辑/删除 controls
+// are hidden per row for non-admins via canManageModels.
 interface NavItem { key: string; label: string; icon: "model" | "send" | "stop" | "refresh" | "download" | "chat" | "files" | "file" | "skills" | "automations" | "settings" | "plus" | "close" | "edit" | "trash" | "disk" | "search" | "sun" | "display" | "shield" | "info" | "upload" | "layers" }
 interface NavGroup { label: string; items: NavItem[] }
 
 const groups: NavGroup[] = [
   { label: "通用", items: [
     { key: "appearance", label: "外观", icon: "sun" },
+    { key: "models", label: "模型管理", icon: "model" },
   ] },
   { label: "系统与安全", items: [
     { key: "tos", label: "TOS 身份", icon: "display" },
