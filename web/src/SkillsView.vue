@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from "vue";
 
 import { API_BASE, request } from "./api";
+import { confirmDialog } from "./dialog";
 import UiIcon from "./UiIcon.vue";
 
 interface Skill {
@@ -79,9 +80,14 @@ async function upload() {
   }
 }
 
-function remove(name: string) {
-  if (!confirm(`卸载技能「${name}」？`)) return;
-  void update(() => request("/api/skills/" + encodeURIComponent(name), { method: "DELETE" }), `已卸载 ${name}`);
+async function remove(name: string) {
+  const ok = await confirmDialog({
+    title: "卸载技能",
+    message: `「${name}」卸载后将不可用，同名内置技能会恢复生效。`,
+    confirmLabel: "卸载",
+    danger: true,
+  });
+  if (ok) void update(() => request("/api/skills/" + encodeURIComponent(name), { method: "DELETE" }), `已卸载 ${name}`);
 }
 
 onMounted(load);

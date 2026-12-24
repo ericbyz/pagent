@@ -27,3 +27,4 @@ web/dist/*
 !web/dist/.keep
 bridge/dist/
 *.exe
+.devdata/

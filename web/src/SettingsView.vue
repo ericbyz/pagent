@@ -6,9 +6,11 @@ import { computed, onMounted, ref, watch } from "vue";
 import { API_BASE, jsonRequest, request } from "./api";
 import { i18n, setLocale } from "./i18n";
 import PSelect from "./pSelect.vue";
+import PToggle from "./pToggle.vue";
+import PProgress from "./PProgress.vue";
+import { confirmDialog } from "./dialog";
 import LocalModelRow from "./LocalModelRow.vue";
 import ModelDownloads from "./ModelDownloads.vue";
-import PToggle from "./pToggle.vue";
 import UiIcon from "./UiIcon.vue";
 
 interface Provider {
@@ -375,8 +377,14 @@ async function loadEmbed() {
   } catch (e) { embedLoadError.value = (e as Error).message; }
 }
 
-function disableEmbed() {
-  if (window.confirm("停用后会停止当前索引任务，清除检索服务配置，并暂停语义检索和本地媒体识别。确定停用？")) void saveEmbed(true);
+async function disableEmbed() {
+  const ok = await confirmDialog({
+    title: "停用语义检索？",
+    message: "停用后会停止当前索引任务，清除检索服务配置，并暂停语义检索和本地媒体识别。",
+    confirmLabel: "停用",
+    danger: true,
+  });
+  if (ok) void saveEmbed(true);
 }
 
 async function saveEmbed(disable = false) {
@@ -663,7 +671,7 @@ onMounted(() => {
               <template #details>
                 <ModelDownloads :model="m.id" />
                 <template v-if="catalog.job.model === m.id">
-                  <progress v-if="catalog.job.running" :max="m.size" :value="catalog.job.bytes" aria-label="下载进度" />
+                  <PProgress v-if="catalog.job.running" :max="m.size" :value="catalog.job.bytes" aria-label="下载进度" />
                   <span v-if="catalog.job.error" class="err" role="alert">{{ catalog.job.error }}</span>
                 </template>
               </template>
@@ -728,10 +736,12 @@ onMounted(() => {
               :model="m" :profile="mediaProfiles[m.id]" :active="mediaState.media_ready" />
           </div>
           <div class="s-card">
-            <label class="s-row"><div class="s-info"><div class="s-title">低负载识别</div>
-              <div class="s-sub">将媒体推理从双线程调整为单线程。在此浏览器下次开始索引时生效。</div></div>
-              <input type="checkbox" v-model="lowCPU" />
-            </label>
+            <div class="s-row">
+              <div class="s-info"><div class="s-title">低负载识别</div>
+                <div class="s-sub">将媒体推理从双线程调整为单线程。在此浏览器下次开始索引时生效。</div>
+              </div>
+              <PToggle v-model="lowCPU" aria-label="低负载识别" />
+            </div>
           </div>
           <p v-if="!mediaState" class="s-desc">暂未获取媒体状态</p>
           <p v-else-if="!mediaState.media_ready" class="s-desc">请检查媒体组件并启用本地检索模型。<button class="ghost" @click="modelTab = 'retrieval'; source = 'local'">前往语义检索 →</button></p>
@@ -795,7 +805,7 @@ onMounted(() => {
  .settings-page.settings-page { grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr); }
  .model-tabs button { padding:.5rem .4rem; font-size:.85rem; }
 }
-.local-row progress { width: 100%; height: .5rem; accent-color: var(--accent); }
+.local-row .pbar { width: 100%; margin-block: .35rem; }
 .local-row button, .local-row .status-tag { flex:none; }
 .settings-page { flex: 1; display: grid; grid-template-columns: 13rem minmax(0, 1fr); min-height: 0; }
 .set-nav { min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: .85rem; border-right: 1px solid var(--border); background: var(--bg); padding: 1rem .75rem; }

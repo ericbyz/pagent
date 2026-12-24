@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import { i18n } from "./i18n";
+import PProgress from "./PProgress.vue";
 const props = defineProps<{ step: {elapsed?:number; stage:string; done:number; total:number}; low:boolean }>();
 const en = computed(() => i18n.resolved === "en");
 const labels: Record<string,string[]> = {
@@ -16,9 +17,9 @@ const labels: Record<string,string[]> = {
     · {{ step.elapsed || 0 }} {{ en ? "s" : "秒" }}
     <template v-if="step.total">
       · {{ step.done }} / {{ step.total }} {{ step.stage === "speech" ? (en ? "segments" : "段") : (en ? "frames" : "帧") }}
-      <progress :max="step.total" :value="step.done" />
+      <PProgress :max="step.total" :value="step.done" />
     </template>
-    <progress v-else />
+    <PProgress v-else />
   </div>
 </template>
-<style scoped>progress { display:block; width:100%; accent-color:var(--accent); margin:.5rem 0; }</style>
+<style scoped>.pbar { margin:.5rem 0; }</style>

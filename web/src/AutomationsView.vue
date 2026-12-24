@@ -2,6 +2,8 @@
 import { computed, nextTick, onMounted, ref } from "vue";
 
 import { jsonRequest, request } from "./api";
+import { confirmDialog } from "./dialog";
+import PModal from "./PModal.vue";
 import PToggle from "./pToggle.vue";
 import UiIcon from "./UiIcon.vue";
 
@@ -22,7 +24,7 @@ const busy = ref(false);
 const error = ref("");
 const savedFlash = ref("");
 const result = ref<{ name: string; text: string; at: string } | null>(null);
-const resultDialog = ref<HTMLDialogElement | null>(null);
+const resultDialog = ref<InstanceType<typeof PModal> | null>(null);
 const runningId = ref("");
 const draft = ref({ name: "", interval_m: 60, prompt: "" });
 const validDraft = computed(() => draft.value.name.trim() && draft.value.prompt.trim() &&
@@ -78,8 +80,14 @@ function setEnabled(task: Task, enabled: boolean) {
   void persist(tasks.value.map((item) => item.id === task.id ? { ...item, enabled } : item), enabled ? "任务已启用" : "任务已停用");
 }
 
-function remove(task: Task) {
-  if (confirm(`删除任务「${task.name}」？`)) {
+async function remove(task: Task) {
+  const ok = await confirmDialog({
+    title: "删除定时任务",
+    message: `「${task.name}」将被删除，任务历史一并清除。`,
+    confirmLabel: "删除",
+    danger: true,
+  });
+  if (ok) {
     void persist(tasks.value.filter((item) => item.id !== task.id), "任务已删除");
   }
 }
@@ -94,7 +102,7 @@ async function runNow(task: Task) {
     const body = await response.json();
     result.value = { name: task.name, text: body.text || "本次运行没有返回内容。", at: new Date().toLocaleString() };
     await nextTick();
-    resultDialog.value?.showModal();
+    resultDialog.value?.open();
   } catch (e) {
     error.value = (e as Error).message;
   } finally {
@@ -151,14 +159,13 @@ onMounted(load);
       </div>
     </div>
 
-    <dialog ref="resultDialog" class="result-dialog surface" aria-labelledby="result-title" @close="result = null">
+    <PModal ref="resultDialog" :title="result?.name" wide @close="result = null">
       <template v-if="result">
-        <h2 id="result-title" class="section-title">{{ result.name }}</h2>
         <p class="task-meta">{{ result.at }}</p>
         <pre class="run-result">{{ result.text }}</pre>
-        <form method="dialog" class="task-actions"><button class="primary">关闭</button></form>
+        <div class="task-actions"><button class="primary" @click="resultDialog?.close()">关闭</button></div>
       </template>
-    </dialog>
+    </PModal>
   </div>
 </template>
 
@@ -179,7 +186,5 @@ onMounted(load);
 .task-result pre, .run-result { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--canvas); border-radius: .55rem; padding: .7rem; font: .86rem/1.6 var(--mono); }
 .task-result pre { max-height: 14rem; overflow: auto; margin: .5rem 0 0; }
 .task-actions { justify-content: flex-end; }
-.result-dialog { width: min(38rem, calc(100vw - 2rem)); max-height: 85dvh; color: var(--text); padding: 1.15rem; }
-.result-dialog::backdrop { background: #08140eb0; }
-.result-dialog .task-meta { margin-top: .35rem; }
+.run-result { margin: 0; }
 </style>

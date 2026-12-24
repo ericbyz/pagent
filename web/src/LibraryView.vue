@@ -7,6 +7,8 @@ import CopyText from "./CopyText.vue";
 import LibraryIndex from "./LibraryIndex.vue";
 import IndexBadges, { type FileIndex } from "./IndexBadges.vue";
 import LibraryPager from "./LibraryPager.vue";
+import PModal from "./PModal.vue";
+import PSelect from "./pSelect.vue";
 import UiIcon from "./UiIcon.vue";
 
 interface Share {
@@ -60,8 +62,8 @@ const resultPage = ref(1);
 const browserPanel = ref<HTMLElement>();
 const roots = ref<string[]>([]);
 const activeRoot = ref("");
-const picker = ref<HTMLDialogElement>();
-const previewDialog = ref<HTMLDialogElement>();
+const picker = ref<InstanceType<typeof PModal>>();
+const previewDialog = ref<InstanceType<typeof PModal>>();
 const showIndex = ref(false);
 const indexRunning = ref(false);
 const modelReady = ref<boolean | null>(null);
@@ -91,6 +93,15 @@ const kind = ref<Kind>("");
 let filterTimer = 0;
 
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)));
+
+const rootOptions = computed(() => [
+  { value: "", label: `${t("allShares")} (${roots.value.length})` },
+  ...roots.value.map((root) => ({ value: root, label: root })),
+]);
+const searchModeOptions = computed(() => [
+  { value: "filename", label: t("matchName") },
+  { value: "content", label: t("libContent") },
+]);
 
 const searchQ = ref("");
 const searching = ref(false);
@@ -153,7 +164,7 @@ function openPicker() {
   rootsError.value = "";
   // The paginated response only contains selected flags for this page.
   selected.value = new Set(roots.value);
-  picker.value?.showModal();
+  picker.value?.open();
   void loadRoots();
 }
 
@@ -357,7 +368,7 @@ async function openPreview(row: FileRow, fallback = "") {
   excerpt.value = fallback;
   preview.value = row;
   previewLoading.value = false;
-  previewDialog.value?.showModal();
+  previewDialog.value?.open();
   previewText.value = "";
   previewError.value = "";
   const isText = row.kind === "document" && !row.name.toLowerCase().endsWith(".pdf");
@@ -409,11 +420,8 @@ onUnmounted(() => {
       <div class="scope-bar">
         <label class="scope-select">
           <UiIcon name="files" />
-          <select class="field" :value="activeRoot" :aria-label="t('libFolders')" :disabled="!roots.length"
-            @change="enterRoot(($event.target as HTMLSelectElement).value)">
-            <option value="">{{ t("allShares") }} ({{ roots.length }})</option>
-            <option v-for="root in roots" :key="root" :value="root">{{ root }}</option>
-          </select>
+          <PSelect :model-value="activeRoot" :options="rootOptions" :aria-label="t('libFolders')"
+            :disabled="!roots.length" @update:model-value="enterRoot" />
         </label>
         <div class="actions">
           <button class="ghost outline" :disabled="!countsReady || indexRunning" @click="openPicker">
@@ -432,11 +440,7 @@ onUnmounted(() => {
         </button>
       </div>
 
-      <dialog ref="picker" class="surface modal" :aria-label="t('libPickFolders')" @close="onPickerClose">
-        <div class="list-toolbar">
-          <h2 class="section-title">{{ t("libPickFolders") }}</h2>
-          <button class="icon-button" :aria-label="t('cancel')" @click="picker?.close()"><UiIcon name="close" /></button>
-        </div>
+      <PModal ref="picker" :title="t('libPickFolders')" wide @close="onPickerClose">
         <div class="picker">
           <p class="hint">{{ t("libPickHint") }}</p>
           <div class="picker-head">
@@ -477,17 +481,15 @@ onUnmounted(() => {
             </button>
           </div>
         </div>
-      </dialog>
+      </PModal>
 
       <LibraryIndex :expanded="showIndex" :roots="activeRoot ? [activeRoot] : roots"
         @refresh="refreshLibrary" @shares="openPicker" @status="(running, ready) => { indexRunning = running; modelReady = ready }" />
 
       <section ref="browserPanel" class="surface file-list" :aria-label="t('libTitle')" :aria-busy="listLoading || searching">
         <form class="lib-search" @submit.prevent="runSearch">
-          <select v-model="searchMode" class="field" :aria-label="t('libSearchMode')" @change="resetQuery">
-            <option value="filename">{{ t("matchName") }}</option>
-            <option value="content">{{ t("libContent") }}</option>
-          </select>
+          <PSelect v-model="searchMode" class="mode-select" :options="searchModeOptions"
+            :aria-label="t('libSearchMode')" @update:model-value="resetQuery" />
           <div class="search-field">
             <UiIcon name="search" />
             <input v-model="searchQ" class="field" :placeholder="searchMode === 'filename' ? t('libFilter') : t('searchPlaceholder')"
@@ -556,14 +558,14 @@ onUnmounted(() => {
         <LibraryPager v-if="pager.total > pageSize && !pager.busy" v-bind="pager" @page="gotoPage" @size="setPageSize" />
       </section>
 
-      <dialog ref="previewDialog" class="surface modal preview" :aria-label="preview?.name" @close="preview = null; ++previewRequest">
-        <template v-if="preview">
-          <div class="list-toolbar">
-            <h2 class="preview-name" :title="preview.path">{{ preview.name }}</h2>
+      <PModal ref="previewDialog" class="preview" wide :title="preview?.name" @close="preview = null; ++previewRequest">
+        <template #actions>
+          <template v-if="preview">
             <CopyText v-if="previewText || excerpt" :text="previewText || excerpt" />
             <a class="ghost" :href="downloadUrl(preview.path)" :aria-label="t('libDownload')" :title="t('libDownload')"><UiIcon name="download" /></a>
-            <button class="icon-button" :aria-label="t('libClose')" @click="previewDialog?.close()"><UiIcon name="close" /></button>
-          </div>
+          </template>
+        </template>
+        <template v-if="preview">
           <IndexBadges :index="preview.index" />
           <p class="preview-path">{{ preview.path }}</p>
           <template v-if="previewError && excerpt">
@@ -574,7 +576,7 @@ onUnmounted(() => {
           <p v-else-if="previewLoading" class="empty-state" role="status">…</p>
           <textarea v-else class="field preview-text" :value="previewText" readonly :aria-label="preview.name" spellcheck="false"></textarea>
         </template>
-      </dialog>
+      </PModal>
     </div>
   </div>
 </template>
@@ -597,8 +599,6 @@ onUnmounted(() => {
 .stat:hover { border-color:var(--accent); }
 .stat[aria-pressed=true] { background:var(--accent-soft); border-color:var(--accent); }
 .stat[aria-pressed=true] :is(strong,span) { color:var(--accent); }
-.modal { padding:0; width:min(50rem,94vw); color:var(--text); max-height:85dvh; }
-.modal::backdrop { background:#101f204d; }
 .lib-search { padding:1rem; }
 .search-field { flex:1; min-width:0; position:relative; }
 .search-field > .ui-icon { position:absolute; top:50%; left:.7rem; transform:translateY(-50%); color:var(--text-dim); pointer-events:none; }
@@ -610,7 +610,7 @@ onUnmounted(() => {
 .list-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .65rem; padding: .8rem 1rem; }
 .section-title { margin: 0; font-size: 1rem; }
 .file-list { min-width: 0; overflow: hidden; }
-.picker { display: grid; gap: .55rem; padding: .6rem 1rem .9rem; background: var(--bg-side); }
+.picker { display: grid; gap: .55rem; }
 .picker-head { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; }
 .picker-head .search-field { flex: 1 1 14rem; min-width: 0; position: relative; }
 .share-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 19rem), 1fr)); gap: .5rem; }
@@ -654,11 +654,9 @@ onUnmounted(() => {
 .hit-main > :not(.badges) { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .hit-main > span:last-child { white-space:pre-wrap; overflow-wrap:anywhere; }
 .hit-main > span:not(.badges) { color: var(--text-dim); font-size: .85rem; }
-.preview { padding: 0 .9rem .9rem; min-width: 0; }
-.preview .list-toolbar { padding-inline: 0; }
-.preview-name { flex: 1; min-width: 4rem; margin: 0; font-size: 1rem; overflow-wrap: anywhere; }
+.preview { display: grid; gap: .55rem; }
 .preview-text { display: block; width: 100%; min-height: 16rem; height: clamp(16rem, 42vh, 36rem); resize: vertical; font: .9rem/1.55 var(--mono); background: var(--canvas); }
-.preview .notice { margin-top: .65rem; }
+.preview-path { font-size:.85rem; color:var(--text-dim); margin:0; overflow-wrap:anywhere; }
 .pager { display: flex; align-items: center; justify-content: center; gap: .9rem; padding: .7rem 1rem .9rem; border-top: 1px solid var(--border); }
 .pager-info { color: var(--text-dim); font-size: .82rem; font-variant-numeric: tabular-nums; }
 .pager .ghost { min-height: 2rem; font-size: .82rem; }

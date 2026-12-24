@@ -3,6 +3,7 @@ import MediaProgress from "./MediaProgress.vue";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { request, jsonRequest } from "./api";
 import { i18n } from "./i18n";
+import PProgress from "./PProgress.vue";
 import UiIcon from "./UiIcon.vue";
 
 const props = defineProps<{ roots: string[]; expanded: boolean }>();
@@ -183,14 +184,14 @@ async function action(stop: boolean) {
         </div>
       </div>
       <template v-if="job.phase === 'discovering' || job.phase === 'waiting'">
-        <progress v-if="job.directory_total" :max="job.directory_total" :value="job.directory_done" />
-        <progress v-else />
+        <PProgress v-if="job.directory_total" :max="job.directory_total" :value="job.directory_done" />
+        <PProgress v-else />
         <div v-if="job.directory_total" class="line">
           <strong>{{ tr("当前目录", "This folder") }} {{ job.directory_done.toLocaleString() }} / {{ job.directory_total.toLocaleString() }} · {{ Math.floor(100 * job.directory_done / job.directory_total) }}%</strong>
           <span v-if="job.phase !== 'waiting' && job.directory_done < job.directory_total">{{ tr("本目录剩余", "Folder ETA") }} {{ duration(job.directory_eta) }}</span>
         </div>
       </template>
-      <progress v-else :max="job.total || 1" :value="job.done" />
+      <PProgress v-else :max="job.total || 1" :value="job.done" />
       <div class="line">
         <span>{{ tr("累计列出", "Listed") }} {{ job.listed.toLocaleString() }}</span>
         <strong v-if="job.phase === 'discovering' || job.phase === 'waiting'">{{ tr("可索引文件", "Eligible files") }} {{ job.total }}</strong>
@@ -208,7 +209,7 @@ async function action(stop: boolean) {
       <MediaProgress v-if="job.media_step?.stage" :step="job.media_step" :low="job.low_cpu" />
       <div v-if="job.phase === 'indexing' && job.parts > 1" class="hint">
         {{ tr("当前文件分块", "Current file chunks") }} {{ job.parts_done }} / {{ job.parts }}
-        <progress :value="job.parts_done" :max="job.parts" />
+        <PProgress :value="job.parts_done" :max="job.parts" />
       </div>
       <p v-if="job.last_failure" class="hint">{{ job.last_failure }}</p>
       <div v-if="job.current && job.phase !== 'waiting'" class="hint">{{ job.current }}</div>

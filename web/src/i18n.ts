@@ -137,6 +137,9 @@ const zh: Dict = {
   libEncrypted: "已加密",
   libHidden: "隐藏",
   download: "下载",
+  dialogConfirm: "确认",
+  dialogClose: "关闭",
+  save: "保存",
   preview: "预览",
 };
 
@@ -268,6 +271,9 @@ const en: Dict = {
   libEncrypted: "encrypted",
   libHidden: "hidden",
   download: "Download",
+  dialogConfirm: "Confirm",
+  dialogClose: "Close",
+  save: "Save",
   preview: "Preview",
 };
 

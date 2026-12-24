@@ -12,6 +12,8 @@ import LibraryView from "./LibraryView.vue";
 import AutomationsView from "./AutomationsView.vue";
 import ChatTurn from "./ChatTurn.vue";
 import PSelect from "./pSelect.vue";
+import PDialogHost from "./PDialogHost.vue";
+import { confirmDialog, promptDialog } from "./dialog";
 import UiIcon from "./UiIcon.vue";
 
 interface Provider {
@@ -345,16 +347,22 @@ async function loadSessions() {
 }
 
 async function renameSession(s: { path: string; title: string }) {
-  const name = window.prompt(t("renameTitle"), s.title);
-  if (!name || !name.trim()) return;
+  const name = await promptDialog({ title: t("renameTitle"), value: s.title, confirmLabel: t("save") });
+  if (!name) return;
   await changeSession(async () => {
-    await jsonRequest("/api/chat/session/rename", "POST", { path: s.path, name: name.trim() });
+    await jsonRequest("/api/chat/session/rename", "POST", { path: s.path, name });
     if (activeSession.value?.path !== s.path) await showSession();
   });
 }
 
 async function deleteSession(s: { path: string; title: string; current: boolean }) {
-  if (!window.confirm(`${t("deleteTitle")} · ${s.title}?`)) return;
+  const ok = await confirmDialog({
+    title: t("deleteTitle"),
+    message: s.title,
+    confirmLabel: t("deleteTitle"),
+    danger: true,
+  });
+  if (!ok) return;
   await changeSession(async () => {
     await request("/api/chat/sessions?path=" + encodeURIComponent(s.path), { method: "DELETE" });
     if (s.current) {
@@ -491,9 +499,9 @@ onBeforeUnmount(() => {
           <h2>{{ t("needTosLogin") }}</h2>
           <p class="auth-hint">{{ inIframe ? t("needTosLoginIframe") : t("needTosLoginTop") }}</p>
           <div class="auth-actions">
-            <button type="button" @click="checkAuth()">{{ t("retryAuth") }}</button>
-            <a v-if="!inIframe" :href="tosLoginUrl()">{{ t("goTosLogin") }}</a>
-            <a href="javascript:void 0" @click="reloadPage()">{{ t("reloadPage") }}</a>
+            <button type="button" class="primary" @click="checkAuth()">{{ t("retryAuth") }}</button>
+            <a v-if="!inIframe" class="ghost outline" :href="tosLoginUrl()">{{ t("goTosLogin") }}</a>
+            <button type="button" class="ghost outline" @click="reloadPage()">{{ t("reloadPage") }}</button>
           </div>
         </div>
       </div>
@@ -506,10 +514,12 @@ onBeforeUnmount(() => {
             {{ authUser?.name ? t("notAuthorizedAs").replace("{name}", authUser.name) : t("notAuthorizedHint") }}
           </p>
           <div class="auth-actions">
-            <button type="button" @click="checkAuth()">{{ t("retryAuth") }}</button>
+            <button type="button" class="primary" @click="checkAuth()">{{ t("retryAuth") }}</button>
           </div>
         </div>
       </div>
+
+      <PDialogHost />
 
       <div v-if="sessionError" class="notice session-error" data-error="true" role="alert">
         {{ sessionError }}
@@ -794,32 +804,26 @@ onBeforeUnmount(() => {
 .mode-hint { color: var(--text-dim); font-size: .78rem; }
 
 
-/* auth layer */
+/* auth layer: shares the unified modal look (.p-modal tokens) */
 .auth-layer {
   position: fixed; inset: 0; z-index: 60;
-  background: rgba(10, 14, 20, .55);
+  background: rgb(8 14 12 / .55); backdrop-filter: blur(3px);
   display: flex; align-items: center; justify-content: center;
+  animation: p-backdrop-in .16s ease-out;
 }
 .auth-card {
-  background: var(--panel, #fff); color: inherit;
-  border: 1px solid var(--line, #d5dbe4); border-radius: 12px;
-  padding: 1.4rem 1.6rem; width: min(24rem, 92vw);
+  background: var(--bg); color: var(--text);
+  border: 1px solid var(--border); border-radius: var(--radius);
+  box-shadow: 0 24px 64px #00000059, 0 4px 16px #0000002e;
+  padding: 1.5rem 1.6rem; width: min(24rem, 92vw);
   display: flex; flex-direction: column; gap: .6rem;
+  animation: p-modal-in .16s ease-out;
 }
-.auth-icon { width: 2.2rem; height: 2.2rem; }
-.auth-card h2 { margin: 0; font-size: 1.05rem; }
-.auth-hint { margin: 0; font-size: .82rem; opacity: .8; }
-.auth-form { display: flex; gap: .5rem; }
-.auth-form input {
-  flex: 1; padding: .45rem .6rem; border: 1px solid var(--line, #d5dbe4);
-  border-radius: 8px; background: transparent; color: inherit;
-}
-.auth-form button, .auth-actions button {
-  padding: .45rem .9rem; border-radius: 8px; cursor: pointer;
-  border: 1px solid var(--line, #d5dbe4); background: transparent; color: inherit;
-}
-.auth-error { margin: 0; font-size: .8rem; color: #c0392b; }
-.auth-actions { display: flex; gap: .9rem; align-items: center; font-size: .82rem; }
+.auth-icon { width: 2.2rem; height: 2.2rem; border-radius: .6rem; background: var(--accent-soft); }
+.auth-card h2 { margin: 0; font-size: 1.05rem; letter-spacing: -.02em; }
+.auth-hint { margin: 0; font-size: .85rem; color: var(--text-dim); overflow-wrap: anywhere; }
+.auth-actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .4rem; }
+.auth-actions a { text-decoration: none; }
 
 @media (max-width: 40rem) {
   .app[data-page="files"] { flex-direction: column; }
