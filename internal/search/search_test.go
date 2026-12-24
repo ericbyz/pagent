@@ -16,6 +16,30 @@ import (
 	"github.com/ericbyz/pagent/internal/library"
 )
 
+func TestEmbeddingOutageStillSearchesText(t *testing.T) {
+	tmp, root := t.TempDir(), writeTree(t)
+	lib := filepath.Join(tmp, "library.json")
+	saveRoots(t, lib, root)
+	cfg := filepath.Join(tmp, "embed.json")
+	emb := stubEmbeddings()
+	defer emb.Close()
+	if err := os.WriteFile(cfg, []byte(`{"base_url":"`+emb.URL+`","model":"test"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ix := New(filepath.Join(tmp, "search.db"), cfg, lib, nil)
+	ctx := context.Background()
+	if err := ix.begin(ctx, ix.Roots(), false); err != nil {
+		t.Fatal(err)
+	}
+	emb.Close()
+	for query, want := range map[string]int{"30 days": 1, "会议纪要": 0} {
+		hits, degraded, err := ix.QueryWithStatus(ctx, query, 5, "", "")
+		if err != nil || !degraded || len(hits) != want || (want > 0 && hits[0].Match != "keyword") {
+			t.Fatalf("%s: degraded=%v hits=%v error=%v", query, degraded, hits, err)
+		}
+	}
+}
+
 func TestModelChangeDoesNotReuseSameDimension(t *testing.T) {
 	tmp := t.TempDir()
 	root := writeTree(t)

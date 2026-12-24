@@ -813,7 +813,6 @@ onMounted(() => {
 .nav-item:hover { background: var(--bg-hover); }
 .nav-item[aria-current] { background: var(--accent-soft); color: var(--accent); font-weight: 650; }
 .nav-ext { margin-left: auto; color: var(--text-dim); }
-.set-content { max-width: 60rem; }
 .set-fields { margin: 0; border: 0; min-inline-size: 0; padding: 0; }
 .set-content > .notice { margin-bottom: .75rem; }
 .s-section + .s-section { margin-top: 1.4rem; }

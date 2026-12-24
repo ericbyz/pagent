@@ -52,6 +52,7 @@ type Tenant struct {
 	policy    atomic.Pointer[policy.Engine]
 	libraryPath string
 	sessionPath string
+	chatCookie atomic.Pointer[string] // verified TOS chat session, in memory only
 
 	// chat event plumbing (one hub per tenant; P1-9 semantics unchanged)
 	evMu       sync.Mutex

@@ -163,11 +163,11 @@ export function nasTools(host: HostClient): ToolSpec[] {
         ["path", "query"],
       ),
       run: async (h, i) => {
-        const hits = await h.fs<{ path: string; line: number; text: string }[]>("search", {
+        const hits = await h.fsGet<{ path: string; line: number; text: string }[] | null>("search", {
           path: String(i.path),
           query: String(i.query),
         });
-        if (hits.length === 0) return "no matches";
+        if (!hits?.length) return "no matches";
         return hits.map((x) => `${x.path}:${x.line}: ${x.text}`).join("\n");
       },
     },

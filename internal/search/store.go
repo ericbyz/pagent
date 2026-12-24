@@ -21,8 +21,9 @@ import (
 
 // Store is the SQLite-backed chunk index.
 type Store struct {
-	db    *sql.DB
-	model string // legacy per-file tag: hex(sha256(baseURL + 0x00 + model))
+	db        *sql.DB
+	modelName string // display name only, never the embedding endpoint or credentials
+	model     string // legacy per-file tag: hex(sha256(baseURL + 0x00 + model))
 
 	// V2 space routing (architecture-v2.md §6). writeSpace receives
 	// chunk_embeddings rows on every write ("" = legacy-only mode, old
@@ -58,6 +59,15 @@ func Open(path string) (*Store, error) {
 		"CREATE TRIGGER IF NOT EXISTS cleanup_media AFTER DELETE ON chunks BEGIN DELETE FROM media_text WHERE path=OLD.path; END",
 		"CREATE TABLE IF NOT EXISTS file_models (path TEXT PRIMARY KEY, model TEXT NOT NULL)",
 		"CREATE TRIGGER IF NOT EXISTS cleanup_file_model AFTER DELETE ON chunks BEGIN DELETE FROM file_models WHERE path=OLD.path; END",
+		// Additional provenance is committed with the vectors. Old libraries
+		// keep working without a destructive migration or a full rescan.
+		`CREATE TABLE IF NOT EXISTS file_index_details (
+			path TEXT PRIMARY KEY, model_name TEXT NOT NULL,
+			file_size INTEGER NOT NULL, parts INTEGER NOT NULL,
+			media_profile TEXT NOT NULL
+		)`,
+		`CREATE TRIGGER IF NOT EXISTS cleanup_index_details AFTER DELETE ON file_models
+			BEGIN DELETE FROM file_index_details WHERE path=OLD.path; END`,
 		// library manifest: every recognized file in the selected folders,
 		// including media that has no text content to embed yet
 		`CREATE TABLE IF NOT EXISTS files (
@@ -202,6 +212,10 @@ func (s *Store) UpsertPath(chunks []Chunk) error {
 }
 
 func (s *Store) replacePath(chunks []Chunk, media *string) error {
+	return s.writeIndex(chunks, media, "")
+}
+
+func (s *Store) writeIndex(chunks []Chunk, media *string, profile string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -212,6 +226,11 @@ func (s *Store) replacePath(chunks []Chunk, media *string) error {
 			return err
 		}
 		if _, err := tx.Exec("INSERT OR REPLACE INTO file_models(path,model) VALUES(?,?)", chunks[0].Path, s.model); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO file_index_details(path,model_name,file_size,parts,media_profile)
+			SELECT path,?,size,?,? FROM files WHERE path=? AND mtime=?`,
+			s.modelName, len(chunks), profile, chunks[0].Path, chunks[0].MTime); err != nil {
 			return err
 		}
 		if media != nil {
@@ -280,11 +299,12 @@ func (s *Store) DeletePaths(paths []string) error {
 
 // FileRow is one library manifest entry.
 type FileRow struct {
-	Path  string `json:"path"`
-	Name  string `json:"name"`
-	Kind  string `json:"kind"` // document | audio | video | image | other
-	Size  int64  `json:"size"`
-	MTime int64  `json:"mtime"` // unix seconds
+	Path  string     `json:"path"`
+	Name  string     `json:"name"`
+	Kind  string     `json:"kind"` // document | audio | video | image | other
+	Size  int64      `json:"size"`
+	MTime int64      `json:"mtime"` // unix seconds
+	Index *FileIndex `json:"index,omitempty"`
 }
 
 // UpsertFiles replaces the manifest rows in one transaction.
@@ -298,6 +318,20 @@ func (s *Store) UpsertFiles(rows []FileRow) error {
 	}
 	defer tx.Rollback() //nolint:errcheck
 	for _, r := range rows {
+		// TOS timestamps have second precision. A size change in the same
+		// second must invalidate even legacy vectors before updating files.
+		var size int64
+		err := tx.QueryRow("SELECT size FROM files WHERE path=? AND mtime=?", r.Path, r.MTime).Scan(&size)
+		if err != nil && err != sql.ErrNoRows {
+			return err
+		}
+		if err == nil && size != r.Size {
+			for _, table := range []string{"chunks", "chunk_embeddings"} {
+				if _, err := tx.Exec("DELETE FROM "+table+" WHERE path=?", r.Path); err != nil {
+					return err
+				}
+			}
+		}
 		if _, err := tx.Exec(
 			`INSERT INTO files(path, name, kind, size, mtime) VALUES(?,?,?,?,?)
 			 ON CONFLICT(path) DO UPDATE SET name=excluded.name, kind=excluded.kind,
@@ -394,7 +428,21 @@ func (s *Store) ListFiles(roots []string, kind, q string, limit, offset int) ([]
 		}
 		out = append(out, r)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	paths := make([]string, len(out))
+	for i := range out {
+		paths[i] = out[i].Path
+	}
+	labels, err := s.indexLabels(paths)
+	if err != nil {
+		return nil, err
+	}
+	for i := range out {
+		out[i].Index = labels[out[i].Path]
+	}
+	return out, nil
 }
 
 // countByKind supports both scan statistics and the filtered browser.
@@ -426,31 +474,6 @@ func (s *Store) CountFiles(roots []string, kind, q string) (int, error) {
 	return n, err
 }
 
-// KnownMtimes returns path → (mtime, chunk count) for incremental scans.
-func (s *Store) KnownMtimes(media bool) (map[string]int64, error) {
-	query := "SELECT path, mtime, COUNT(*) FROM chunks JOIN file_models USING(path) WHERE model=?"
-	if media {
-		query += ` AND NOT EXISTS (SELECT 1 FROM files f WHERE f.path=chunks.path AND f.kind IN ('audio','image','video')
-   AND NOT EXISTS (SELECT 1 FROM media_text m WHERE m.path=f.path AND m.mtime=chunks.mtime))`
-	}
-	rows, err := s.db.Query(query+" GROUP BY path", s.model)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := map[string]int64{}
-	for rows.Next() {
-		var p string
-		var mt int64
-		var n int
-		if err := rows.Scan(&p, &mt, &n); err != nil {
-			return nil, err
-		}
-		out[p] = mt
-	}
-	return out, rows.Err()
-}
-
 // Count reports the number of indexed chunks.
 func (s *Store) Count() (int, error) {
 	// route with the reader: space reads count per-space coverage, legacy
@@ -469,12 +492,13 @@ func (s *Store) Count() (int, error) {
 
 // Hit is one search result.
 type Hit struct {
-	Part  int     `json:"part,omitempty"`
-	Match string  `json:"match,omitempty"`
-	Path  string  `json:"path"`
-	Score float64 `json:"score"`
-	Text  string  `json:"text"`
-	MTime int64   `json:"mtime"`
+	Index *FileIndex `json:"index,omitempty"`
+	Part  int        `json:"part,omitempty"`
+	Match string     `json:"match,omitempty"`
+	Path  string     `json:"path"`
+	Score float64    `json:"score"`
+	Text  string     `json:"text"`
+	MTime int64      `json:"mtime"`
 }
 
 // ErrNoIndex is returned when the index has no chunks yet.

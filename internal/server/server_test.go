@@ -300,6 +300,18 @@ func TestBridgeTokenScope(t *testing.T) {
 		t.Errorf("bridge/policy with token: status = %d, want 200", resp.StatusCode)
 	}
 
+	info, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/bridge/info", nil)
+	info.Header.Set(bridgeHeader, token)
+	result, err := http.DefaultClient.Do(info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(result.Body)
+	result.Body.Close()
+	if err != nil || result.StatusCode != 200 || !strings.Contains(string(body), "\"version\"") || strings.Contains(string(body), "workdir") {
+		t.Fatalf("unexpected bridge info: %d %s %v", result.StatusCode, body, err)
+	}
+
 	// token does not grant user endpoints
 	for _, path := range []string{"/api/policy", "/api/chat/sessions", "/api/version"} {
 		req, _ := http.NewRequest(http.MethodGet, ts.URL+path, nil)

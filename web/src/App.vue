@@ -437,7 +437,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="app">
+  <div class="app" :data-page="tab">
     <aside class="sidebar">
       <div class="side-head">
         <span class="brand-mark"><img :src="brand" width="24" height="24" alt="" /></span>
@@ -658,7 +658,7 @@ onBeforeUnmount(() => {
 .conn[data-on="true"] { color: var(--accent); background: var(--accent-soft); }
 .session-error { margin: .65rem var(--page-gutter) 0; }
 .list { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 1.35rem; padding: 1.5rem var(--page-gutter); }
-.list > * { width: 100%; max-width: 50rem; margin-inline: auto; }
+.list > * { width: 100%; min-width: 0; }
 .list[data-empty="true"] { justify-content: safe center; }
 .empty { padding-block: 1rem; }
 .hero-mark {
@@ -711,7 +711,7 @@ onBeforeUnmount(() => {
 }
 .thinking summary { cursor: pointer; }
 .thinking div { white-space: pre-wrap; margin-top: .3rem; }
-.tool-flow { margin: .2rem 0 .55rem; max-width: 34rem; }
+.tool-flow { margin: .2rem 0 .55rem; min-width: 0; }
 .flow-label {
   font-size: .72rem; color: var(--text-dim);
   text-transform: uppercase; letter-spacing: .06em;
@@ -771,7 +771,7 @@ onBeforeUnmount(() => {
 .confirm-msg { overflow-wrap: anywhere; }
 .confirm-input .field { width: 100%; }
 .confirm-actions { flex-wrap: wrap; }
-.composer-wrap { flex: none; width: 100%; max-width: calc(50rem + var(--page-gutter) * 2); margin-inline: auto; padding: .55rem var(--page-gutter) .9rem; }
+.composer-wrap { flex: none; width: 100%; min-width: 0; padding: .55rem var(--page-gutter) .9rem; }
 .err-line { margin-bottom: .55rem; max-height: 7rem; overflow: auto; }
 .composer {
   display: flex; align-items: flex-end; gap: .6rem; padding: .55rem;
@@ -821,4 +821,18 @@ onBeforeUnmount(() => {
 .auth-error { margin: 0; font-size: .8rem; color: #c0392b; }
 .auth-actions { display: flex; gap: .9rem; align-items: center; font-size: .82rem; }
 
+@media (max-width: 40rem) {
+  .app[data-page="files"] { flex-direction: column; }
+  .app[data-page="files"] .sidebar {
+    flex-direction: row; width: 100%; padding: .45rem; gap: .15rem; overflow-x: auto;
+  }
+  .app[data-page="files"] :is(.side-head, .new-chat, .side-sessions) { display: none; }
+  .app[data-page="files"] .side-nav { display: flex; flex: 1; }
+  .app[data-page="files"] .side-item {
+    flex-direction: column; gap: .15rem; padding: .3rem .55rem; font-size: .8rem;
+    white-space: nowrap; justify-content: center;
+  }
+  .app[data-page="files"] .side-foot { padding: 0; border: 0; }
+  .app[data-page="files"] .topbar { min-height: 3rem; }
+}
 </style>

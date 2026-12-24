@@ -39,7 +39,7 @@ export class HostClient {
   }
 
   async info(): Promise<HostInfo> {
-    return this.get<HostInfo>("/api/version");
+    return this.get<HostInfo>("/api/bridge/info");
   }
 
   async decide(req: PolicyRequest): Promise<PolicyVerdict> {
@@ -63,9 +63,13 @@ export class HostClient {
   }
 
   /** Semantic search over the host's embedding index. */
-  async search<T = Record<string, unknown>>(query: Record<string, string>): Promise<T> {
+  async search<T>(query: Record<string, string>): Promise<{ hits: T; degraded: boolean }> {
     const qs = new URLSearchParams(query).toString();
-    return this.get<T>(`/api/search?${qs}`);
+    const resp = await this.fetchWithTimeout("/api/search?" + qs, { method: "GET" });
+    return {
+      hits: await this.parse<T>(resp),
+      degraded: resp.headers.get("X-Pagent-Search-Mode") === "lexical",
+    };
   }
 
   private async get<T>(path: string): Promise<T> {

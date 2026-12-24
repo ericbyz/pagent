@@ -249,7 +249,7 @@ func (t *Tenant) handleSearch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	ctx := r.Context()
-	hits, err := t.ix.QueryIn(ctx, q, limit, r.URL.Query().Get("root"), r.URL.Query().Get("kind"))
+	hits, degraded, err := t.ix.QueryWithStatus(ctx, q, limit, r.URL.Query().Get("root"), r.URL.Query().Get("kind"))
 	if err == search.ErrLibraryRoot {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
@@ -257,6 +257,9 @@ func (t *Tenant) handleSearch(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
+	}
+	if degraded {
+		w.Header().Set("X-Pagent-Search-Mode", "lexical")
 	}
 	if hits == nil {
 		hits = []search.Hit{}

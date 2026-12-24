@@ -40,6 +40,13 @@ func (s *Server) handleTOSGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ck := stripSessionCookie(r.Header.Get("Cookie"))
+	if tenant := s.tenantFromBridge(r); tenant != nil {
+		// A child cannot supply a different session via request headers.
+		ck = ""
+		if active := tenant.chatCookie.Load(); active != nil {
+			ck = *active
+		}
+	}
 	if ck == "" {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "no TOS session"})
 		return

@@ -244,6 +244,7 @@ func (ix *Indexer) storeFor(cfg embedcfg.Config) (*Store, func(), error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	st.modelName = cfg.Model
 	st.model = fmt.Sprintf("%x", sha256.Sum256([]byte(strings.TrimRight(cfg.BaseURL, "/")+"\x00"+cfg.Model)))
 	// V2 routing: reads come from the bound space when it is a NEW
 	// (chunk_embeddings-backed) one; legacy bindings keep the old scan.
@@ -322,7 +323,7 @@ func Embed(ctx context.Context, cfg embedcfg.Config, inputs []string) ([][]float
 		}
 	}
 	for i, v := range vecs {
-		if v == nil {
+		if len(v) == 0 {
 			return nil, fmt.Errorf("embeddings: missing vector %d", i)
 		}
 	}
@@ -375,13 +376,20 @@ func (ix *Indexer) Browse(root, kind, q string, limit, offset int) ([]FileRow, m
 }
 
 func (ix *Indexer) QueryIn(ctx context.Context, q string, limit int, root, kind string) ([]Hit, error) {
+	hits, _, err := ix.QueryWithStatus(ctx, q, limit, root, kind)
+	return hits, err
+}
+
+// QueryWithStatus reports when an embedding failure limited the search
+// to filenames and indexed text, including when they yield no hits.
+func (ix *Indexer) QueryWithStatus(ctx context.Context, q string, limit int, root, kind string) ([]Hit, bool, error) {
 	roots, err := ix.libraryRoots(root)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	cfg, ok := ix.Config()
 	var vector []float32
-	var embedErr error
+	var degraded bool
 	if ok {
 		timeout, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
@@ -389,19 +397,29 @@ func (ix *Indexer) QueryIn(ctx context.Context, q string, limit int, root, kind 
 		if err == nil {
 			vector = vecs[0]
 		} else {
-			embedErr = err
+			degraded = true
 		}
 	}
 	st, done, err := ix.storeFor(cfg)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer done()
 	hits, err := st.hybridIn(ctx, vector, q, limit, roots, kind)
-	if err == nil && len(hits) == 0 && embedErr != nil {
-		return nil, embedErr
+	if err == nil && len(hits) > 0 {
+		paths := make([]string, len(hits))
+		for i := range hits {
+			paths[i] = hits[i].Path
+		}
+		labels, e := st.indexLabels(paths)
+		if e != nil {
+			return nil, false, e
+		}
+		for i := range hits {
+			hits[i].Index = labels[hits[i].Path]
+		}
 	}
-	return hits, err
+	return hits, degraded, err
 }
 
 // Config returns the current embedding config; ok=false when unset.
@@ -735,7 +753,7 @@ func fileChunks(ctx context.Context, path, kind, name string, size int64, client
 // indexOne writes the manifest row and, when a model is configured, the
 // content vectors for one file.
 func indexOne(ctx context.Context, st *Store, cfg embedcfg.Config, modelOK bool,
-	path, name, kind string, size, mt int64, chunks []string, media *string, advance func(int)) error {
+	path, name, kind string, size, mt int64, chunks []string, media *string, profile string, advance func(int)) error {
 	if err := st.UpsertFiles([]FileRow{{
 		Path: path, Name: name, Kind: kind, Size: size, MTime: mt,
 	}}); err != nil {
@@ -766,7 +784,7 @@ func indexOne(ctx context.Context, st *Store, cfg embedcfg.Config, modelOK bool,
 			})
 		}
 	}
-	return st.replacePath(batch, media)
+	return st.writeIndex(batch, media, profile)
 }
 
 // skipFMName mirrors the local walk's skip rules for TOS listings.

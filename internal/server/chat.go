@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ericbyz/pagent/internal/agent"
+	"github.com/ericbyz/pagent/internal/authz"
 	"github.com/ericbyz/pagent/internal/modelcfg"
 )
 
@@ -236,6 +237,12 @@ func (t *Tenant) handleChatPrompt(w http.ResponseWriter, r *http.Request) {
 	sess := t.requireSession(w, r)
 	if sess == nil {
 		return
+	}
+	// The pi child has only its owner-scoped bridge token. Keep the
+	// verified user's TOS cookie on the host, never in the child or prompt.
+	if sub := authz.SubjectFrom(r.Context()); sub != nil && sub.Name == t.name {
+		ck := stripSessionCookie(sub.Cookie)
+		t.chatCookie.Store(&ck)
 	}
 	if err := sess.Prompt(r.Context(), in.Message); err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})

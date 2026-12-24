@@ -114,6 +114,11 @@ func New(cfg config.Config, logger *slog.Logger, assets fs.FS) *Server {
 	mux.HandleFunc("DELETE /api/policy/grants", s.tHandler((*Tenant).handleDeleteGrants))
 	mux.HandleFunc("GET /api/health", s.handleHealth)
 	mux.HandleFunc("GET /api/version", s.handleVersion)
+	// The bridge already knows its own workspace. Keep /api/version
+	// and the host's workdir outside the bridge scope.
+	mux.HandleFunc("GET /api/bridge/info", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"version": version.Version, "pi": version.Pi})
+	})
 	mux.HandleFunc("POST /api/bridge/policy", s.handleBridgePolicy)
 	mux.HandleFunc("GET /api/auth", s.handleGetAuth)
 	s.registerFSRoutes(mux)

@@ -385,7 +385,11 @@ func (ix *Indexer) process(ctx context.Context, paths []string, opts MediaOption
 		return err
 	}
 	defer closeStore()
-	known, err := st.KnownMtimes(media)
+	var profiles map[string]string
+	if media {
+		profiles = mediaProfiles()
+	}
+	known, err := st.savedIndexes()
 	if err != nil {
 		return err
 	}
@@ -475,8 +479,9 @@ func (ix *Indexer) process(ctx context.Context, paths []string, opts MediaOption
 				seen[e.Path] = true
 				ix.mu.Lock()
 				ix.progress.Total++
-				refresh := media && opts.Refresh && kind != KindDocument
-				if mt, ok := known[e.Path]; ok && mt == e.MTime && !refresh {
+				saved, ok := known[e.Path]
+				mediaOK := !media || kind == KindDocument || (!opts.Refresh && saved.canReuseMedia(profiles[kind]))
+				if ok && saved.matches(e.MTime, e.Size, kind) && saved.embedded && mediaOK {
 					ix.progress.Skipped++
 					ix.progress.Done++
 				} else {
@@ -550,19 +555,28 @@ func (ix *Indexer) process(ctx context.Context, paths []string, opts MediaOption
 					}
 				}
 				chunks, readErr = fileChunks(ctx, f.Path, f.Kind, f.Name, f.Size, f.client)
-				if media && f.Kind != KindDocument {
-					res, err := ix.extractMedia(ctx, f, opts.LowCPU)
-					if err != nil {
-						readErr = err
+				if media && f.Kind != KindDocument && readErr == nil {
+					saved := known[f.Path]
+					var text string
+					if !opts.Refresh && saved.matches(f.MTime, f.Size, f.Kind) && saved.canReuseMedia(profiles[f.Kind]) {
+						// Embedding model changed. Reuse only the matching local
+						// transcript, never the old model's vectors.
+						readErr = st.db.QueryRow("SELECT text FROM media_text WHERE path=? AND mtime=?", f.Path, f.MTime).Scan(&text)
 					} else {
-						text := res.Text()
+						res, err := ix.extractMedia(ctx, f, opts.LowCPU)
+						readErr = err
+						if err == nil {
+							text = res.Text()
+							if ix.mediaSink != nil {
+								ix.mediaSink(f.Path, f.Kind, f.Size, f.MTime, res)
+							}
+						}
+					}
+					if readErr == nil {
 						transcript = &text
 						if text != "" {
 							chunks = append(chunks, chunkText(text)...)
 						}
-						// structured annotations land in the V2 media store
-						// (best-effort; indexing must not depend on it)
-						ix.mediaSink(f.Path, f.Kind, f.Size, f.MTime, res)
 					}
 				}
 			}
@@ -581,7 +595,7 @@ func (ix *Indexer) process(ctx context.Context, paths []string, opts MediaOption
 			ix.sampled = time.Since(ix.processing)
 			ix.mu.Unlock()
 		}
-		if err := indexOne(ctx, st, cfg, modelOK && readErr == nil, f.Path, f.Name, f.Kind, f.Size, f.MTime, chunks, transcript, advance); err != nil {
+		if err := indexOne(ctx, st, cfg, modelOK && readErr == nil, f.Path, f.Name, f.Kind, f.Size, f.MTime, chunks, transcript, profiles[f.Kind], advance); err != nil {
 			return err
 		}
 		ix.mu.Lock()

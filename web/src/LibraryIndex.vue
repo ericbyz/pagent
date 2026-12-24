@@ -5,8 +5,12 @@ import { request, jsonRequest } from "./api";
 import { i18n } from "./i18n";
 import UiIcon from "./UiIcon.vue";
 
-const props = defineProps<{ roots: string[]; overview?: boolean }>();
-const emit = defineEmits(["refresh", "shares"]);
+const props = defineProps<{ roots: string[]; expanded: boolean }>();
+const emit = defineEmits<{
+  refresh: [];
+  shares: [];
+  status: [running: boolean, ready: boolean];
+}>();
 const tr = (zh: string, en: string) => i18n.resolved === "en" ? en : zh;
 interface Progress {
   media_step: {stage:string; done:number; total:number}; low_cpu:boolean; media_empty:number; media: boolean; media_done: number; last_failure: string;
@@ -23,7 +27,7 @@ const running = ref(false);
 const pending = ref(false);
 const error = ref("");
 const lastError = ref("");
-const choosing = ref(false);
+const choosing = ref(true);
 const scope = ref<string[]>([]);
 const parents = ref<string[]>([]);
 const more = ref(0);
@@ -53,9 +57,10 @@ async function poll() {
   const n = ++serial;
   try {
     const result = await (await request("/api/search/status")).json();
-    if (n !== serial) return;
+    if (unmounted || n !== serial) return;
     const finished = running.value && !result.running;
     running.value = result.running;
+    emit("status", running.value, Boolean(result.model_configured));
     mediaReady.value = Boolean(result.media_ready);
     if (!mediaReady.value) media.value = false;
     job.value = result.progress;
@@ -68,19 +73,28 @@ async function poll() {
 }
 onMounted(poll);
 onUnmounted(() => { unmounted = true; clearTimeout(timer); });
-watch(() => props.roots.join("\n"), () => { scope.value = []; parents.value = []; more.value = 0; });
+let browseId = 0;
+watch(() => props.roots.join("\n"), () => {
+  ++browseId;
+  loading.value = false;
+  scope.value = [];
+  parents.value = [];
+  more.value = 0;
+});
 async function browse(next: string[], offset = 0) {
+  const id = ++browseId;
   error.value = "";
   loading.value = true;
   try {
     const path = next[next.length - 1];
     const res = path ? await request("/api/library/folders?path=" + encodeURIComponent(path) + "&offset=" + offset) : null;
     const rows: string[] = res ? await res.json() : [];
+    if (id !== browseId) return;
     folders.value = offset ? folders.value.concat(rows) : rows;
     more.value = Number(res?.headers.get("X-Next-Offset") || 0);
     parents.value = next;
-  } catch (e) { error.value = (e as Error).message; }
-  finally { loading.value = false; }
+  } catch (e) { if (id === browseId) error.value = (e as Error).message; }
+  finally { if (id === browseId) loading.value = false; }
 }
 function toggle(path: string) {
   const had = scope.value.includes(path);
@@ -104,7 +118,7 @@ async function action(stop: boolean) {
       await jsonRequest("/api/search/reindex", "POST", { paths: scope.value, media: media.value, low_cpu: localStorage.getItem("pagent.media.lowCPU") === "1", refresh_media: media.value && refreshMedia.value });
       refreshMedia.value = false;
       running.value = true;
-      choosing.value = false;
+      choosing.value = true;
     }
     await poll();
   } catch (e) { error.value = (e as Error).message; }
@@ -113,19 +127,19 @@ async function action(stop: boolean) {
 </script>
 
 <template>
-  <section v-if="!overview || running" class="surface index-panel">
+  <section v-if="expanded || running" class="surface index-panel">
     <div class="line">
       <h2 class="section-title">{{ tr("文件索引", "File indexing") }}</h2>
       <span class="status-tag" role="status">{{ phase }}</span>
       <button v-if="running" class="ghost outline push" :disabled="pending || job?.phase === 'stopping'" @click="action(true)">{{ tr("停止索引", "Stop") }}</button>
       <template v-else>
         <button class="ghost outline push" @click="roots.length ? choosing = !choosing : emit('shares')">
-          <UiIcon name="files" />{{ choosing ? tr("收起", "Collapse") : tr("选择文件夹", "Choose folders") }}
+          <UiIcon name="files" />{{ choosing ? tr("隐藏目录", "Hide folders") : tr("选择文件夹", "Choose folders") }}
         </button>
         <button class="primary" :disabled="pending || !scope.length" @click="action(false)">{{ tr("开始索引", "Start indexing") }}</button>
       </template>
     </div>
-    <p v-if="!running" class="hint">{{ tr("只处理本次勾选的目录及子目录，跳过未变化的文件。不会自动扫描。", "Only selected folders and children are processed. Unchanged files are skipped. No automatic scans.") }}</p>
+    <p v-if="!running" class="hint">{{ tr("只扫描所选目录及子目录。文件未变且模型相同、索引完整时自动跳过。", "Only selected folders and their children are scanned. Unchanged files with complete indexes for the same model are skipped.") }}</p>
     <div v-if="!running" class="media-options">
       <label class="line">
         <input v-model="media" type="checkbox" :disabled="!mediaReady || pending" />
@@ -184,7 +198,7 @@ async function action(stop: boolean) {
         <strong v-else>{{ job.done }} / {{ job.total }} · {{ job.total ? Math.floor(job.done * 100 / job.total) : 0 }}%</strong>
         <span v-if="job.excluded">{{ tr("已跳过目录", "Skipped folders") }} {{ job.excluded }}</span>
         <span v-if="job.slow && running" class="status-tag">{{ tr("低速", "Slow") }}</span>
-        <span>{{ tr("未变化", "Unchanged") }} {{ job.skipped }}</span>
+        <span>{{ tr("复用已有索引", "Reused indexes") }} {{ job.skipped }}</span>
         <span v-if="job.media">{{ tr("已识别媒体", "Media processed") }} {{ job.media_done }}</span>
         <span v-if="job.media_empty">{{ tr("无识别内容", "Empty results") }} {{ job.media_empty }}</span>
         <span v-if="job.failed">{{ tr("读取失败", "Read errors") }} {{ job.failed }}</span>
