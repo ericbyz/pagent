@@ -292,10 +292,14 @@ func lastEntryID(path string) string {
 }
 
 // SessionMessage is one displayable message projected out of a session
-// file, matching the shape of pi's RPC get_messages data (role + content).
+// file, matching the shape of pi's RPC get_messages data, including
+// the fields needed to match tool results.
 type SessionMessage struct {
-	Role    string          `json:"role"`
-	Content json.RawMessage `json:"content"`
+	Role       string          `json:"role"`
+	Content    json.RawMessage `json:"content"`
+	ToolCallID string          `json:"toolCallId,omitempty"`
+	ToolName   string          `json:"toolName,omitempty"`
+	IsError    bool            `json:"isError,omitempty"`
 }
 
 // ReadSessionMessages returns the messages of a session file in stored
@@ -315,16 +319,13 @@ func ReadSessionMessages(path string, maxMessages int) ([]SessionMessage, error)
 			continue
 		}
 		var probe struct {
-			Type    string `json:"type"`
-			Message struct {
-				Role    string          `json:"role"`
-				Content json.RawMessage `json:"content"`
-			} `json:"message"`
+			Type    string         `json:"type"`
+			Message SessionMessage `json:"message"`
 		}
 		if json.Unmarshal(line, &probe) != nil || probe.Type != "message" {
 			continue
 		}
-		out = append(out, SessionMessage{Role: probe.Message.Role, Content: probe.Message.Content})
+		out = append(out, probe.Message)
 		if maxMessages > 0 && len(out) >= maxMessages {
 			break
 		}

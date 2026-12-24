@@ -17,7 +17,7 @@ func writeSessionFile(t *testing.T, dir, id, name, firstUser string) string {
 		"type": "session",
 		"id":   id,
 	}, {
-		"type": "message",
+		"type":     "message",
 		"id":       "ent0001",
 		"parentId": nil,
 		"message": map[string]any{
@@ -27,7 +27,7 @@ func writeSessionFile(t *testing.T, dir, id, name, firstUser string) string {
 			},
 		},
 	}, {
-		"type": "message",
+		"type":     "message",
 		"id":       "ent0002",
 		"parentId": "ent0001",
 		"message": map[string]any{
@@ -174,4 +174,29 @@ func TestReapIfIdle(t *testing.T) {
 	}
 	m.mu.Unlock()
 	live.Close()
+}
+
+func TestReadSessionToolResults(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tools.jsonl")
+	lines := `{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"read","arguments":{"path":"a"}}]}}
+{"type":"message","message":{"role":"toolResult","toolCallId":"c1","toolName":"read","isError":true,"content":[{"type":"text","text":"denied"}],"details":{"internal":true}}}`
+	if err := os.WriteFile(path, []byte(lines), 0600); err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := ReadSessionMessages(path, 500)
+	if err != nil || len(msgs) != 2 {
+		t.Fatalf("messages=%v err=%v", msgs, err)
+	}
+	got, err := json.Marshal(msgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, part := range []string{`"arguments":{"path":"a"}`, `"toolCallId":"c1"`, `"toolName":"read"`, `"isError":true`, `"text":"denied"`} {
+		if !strings.Contains(string(got), part) {
+			t.Errorf("missing %s in %s", part, got)
+		}
+	}
+	if strings.Contains(string(got), "details") {
+		t.Error("unexpected internal tool details")
+	}
 }

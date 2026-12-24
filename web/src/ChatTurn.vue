@@ -10,7 +10,7 @@ const props = defineProps<{ message: ChatMessage }>();
 const html = computed(() => render(props.message.text, "assistant"));
 
 function toolLabel(status: string): string {
-  return { running: t("toolRunning"), ok: t("toolDone"), error: t("toolFailed") }[status] ?? status;
+  return { running: t("toolRunning"), ok: t("toolDone"), error: t("toolFailed"), unknown: t("toolUnknown") }[status] ?? status;
 }
 </script>
 
@@ -31,7 +31,7 @@ function toolLabel(status: string): string {
           <div class="flow-label">{{ t("toolFlow") }}</div>
           <details v-for="(tool, index) in message.tools" :key="index" class="tool" :data-status="tool.status" :open="tool.status === 'running' || undefined">
             <summary>
-              <span class="tool-icon" aria-hidden="true">{{ tool.status === "running" ? "⟳" : tool.status === "error" ? "✕" : "✓" }}</span>
+              <span class="tool-icon" aria-hidden="true">{{ tool.status === "running" ? "⟳" : tool.status === "error" ? "✕" : tool.status === "unknown" ? "–" : "✓" }}</span>
               <span class="tool-name">{{ tool.name }}</span>
               <span class="tool-state">{{ toolLabel(tool.status) }}</span>
               <span v-if="tool.ms" class="tool-ms">{{ tool.ms >= 1000 ? (tool.ms / 1000).toFixed(1) + "s" : tool.ms + "ms" }}</span>

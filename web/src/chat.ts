@@ -9,7 +9,7 @@ export interface ToolRun {
   toolCallId: string;
   name: string;
   argsPreview: string;
-  status: "running" | "ok" | "error";
+  status: "running" | "ok" | "error" | "unknown";
   output?: string;
   ms?: number; // wall time of the execution phase
   startedAt?: number;
@@ -115,6 +115,64 @@ function providerFailure(error: unknown): string {
   return "模型调用失败，请检查接口地址、模型 ID 和密钥。";
 }
 
+interface Part {
+  type: string;
+  text?: string;
+  thinking?: string;
+  name?: string;
+  toolName?: string;
+  id?: string;
+  arguments?: unknown;
+  input?: unknown;
+}
+
+function contentParts(content: unknown): Part[] {
+  if (typeof content === "string") return [{ type: "text", text: content }];
+  return Array.isArray(content) ? content.filter(p => p && typeof p.type === "string") : [];
+}
+
+function finishTool(run: ToolRun, content: unknown, failed: boolean) {
+  run.status = failed ? "error" : "ok";
+  run.output = contentParts(content).filter(p => p.type === "text")
+    .map(p => p.text ?? "").join("\n").slice(0, 4000);
+}
+
+// Final pi messages have the same content blocks in SSE, RPC and JSONL.
+// Reuse streaming objects so late execution events update the original turn.
+function assistantMessage(content: unknown, streamed?: Map<number, ToolRun>): ChatMessage {
+  const message: ChatMessage = { role: "assistant", text: "", thinking: "", tools: [] };
+  const tools = new Map(streamed);
+  contentParts(content).forEach((part, index) => {
+    if (part.type === "text") message.text += part.text ?? "";
+    if (part.type === "thinking") message.thinking += part.thinking ?? "";
+    if (part.type !== "toolCall") return;
+    const run = tools.get(index) ?? reactive<ToolRun>({
+      toolCallId: "", name: "tool", argsPreview: "", status: streamed ? "running" : "unknown",
+    });
+    if (part.id && part.id !== run.toolCallId) {
+      execByCallId.delete(run.toolCallId);
+      run.toolCallId = part.id;
+    }
+    run.name = part.name ?? part.toolName ?? run.name;
+    const args = part.arguments ?? part.input;
+    if (args != null) run.argsPreview = JSON.stringify(args);
+    if (run.toolCallId && (run.status === "running" || run.status === "unknown")) {
+      execByCallId.set(run.toolCallId, run);
+    }
+    tools.set(index, run);
+  });
+  message.tools = [...tools.values()];
+  return message;
+}
+
+function applyToolResult(result: { toolCallId: string; toolName?: string; content: unknown; isError: boolean }) {
+  const run = execByCallId.get(result.toolCallId);
+  if (!run) return;
+  if (result.toolName) run.name = result.toolName;
+  finishTool(run, result.content, result.isError);
+  execByCallId.delete(result.toolCallId);
+}
+
 /** Handle one raw pi event JSON. Unknown events are ignored. */
 export function handleEvent(raw: string) {
   let ev: any;
@@ -176,7 +234,7 @@ export function handleEvent(raw: string) {
               run.toolCallId = tc.id;
               execByCallId.set(tc.id, run);
             }
-            run.name = tc.toolName ?? run.name;
+            run.name = tc.name ?? tc.toolName ?? run.name;
             run.argsPreview = JSON.stringify(tc.arguments ?? tc.input ?? {});
           }
           break;
@@ -198,14 +256,8 @@ export function handleEvent(raw: string) {
     case "tool_execution_end": {
       const run = execByCallId.get(ev.toolCallId);
       if (run) {
-        run.status = ev.isError ? "error" : "ok";
         if (run.startedAt) run.ms = Date.now() - run.startedAt;
-        const parts = (ev.result?.content ?? []) as { type: string; text?: string }[];
-        run.output = parts
-          .filter((p) => p.type === "text")
-          .map((p) => p.text ?? "")
-          .join("\n")
-          .slice(0, 4000);
+        finishTool(run, ev.result?.content, ev.isError);
         execByCallId.delete(ev.toolCallId);
       }
       break;
@@ -215,33 +267,24 @@ export function handleEvent(raw: string) {
       const role = ev.message?.role;
       if (role === "assistant") {
         // the authoritative message replaces any streamed draft
-        const d = draft;
-        const tools = d ? [...d.tools.values()] : [];
+        const message = assistantMessage(ev.message.content, draft?.tools ?? new Map());
         draft = null;
         chat.liveMessage = null;
-        const parts = (ev.message?.content ?? []) as { type: string; text?: string; thinking?: string }[];
-        let text = "";
-        let thinking = "";
-        for (const p of parts) {
-          if (p.type === "text") text += p.text ?? "";
-          if (p.type === "thinking") thinking += p.thinking ?? "";
-        }
         const failed = ev.message?.stopReason === "error";
-        if (failed && !text) {
+        if (failed && !message.text && !message.tools.length) {
           // failed retries produce empty turns — surface one error instead
           if (!chat.providerError || ev.message.errorMessage) {
             chat.providerError = providerFailure(ev.message);
           }
-        } else if (text || thinking) {
-          chat.messages.push({ role: "assistant", text, thinking, tools });
-        } else if (tools.length > 0) {
-          // tool-only turn (the next message carries the answer text)
-          chat.messages.push({ role: "assistant", text: "", thinking: "", tools });
+        } else if (message.text || message.thinking || message.tools.length) {
+          chat.messages.push(message);
         }
+      } else if (role === "toolResult") {
+        applyToolResult(ev.message);
       } else if (role === "user") {
         // echoed user message: dedupe against optimistic append
         const last = chat.messages[chat.messages.length - 1];
-        const text = (ev.message?.content ?? []).map((p: any) => p.text ?? "").join("");
+        const text = contentParts(ev.message.content).map((p) => p.text ?? "").join("");
         if (!last || last.role !== "user" || last.text !== text) {
           addUserMessage(text);
         }
@@ -290,18 +333,21 @@ export async function loadHistory() {
     const resp = await fetch(API_BASE + "/api/chat/history");
     if (!resp.ok) return;
     const data = await resp.json();
-    const messages = (data?.messages ?? []) as any[];
-    chat.messages = [];
-    for (const m of messages) {
-      const parts = (m.content ?? []) as { type: string; text?: string; thinking?: string }[];
-      if (m.role === "user" || m.role === "assistant") {
-        const text = parts.filter((p) => p.type === "text").map((p) => p.text ?? "").join("");
-        const thinking = parts.filter((p) => p.type === "thinking").map((p) => p.thinking ?? "").join("");
-        if (text || thinking) {
-          chat.messages.push({ role: m.role, text, thinking, tools: [] });
-        }
+    if (!Array.isArray(data?.messages)) return;
+    execByCallId.clear();
+    const messages: ChatMessage[] = [];
+    for (const m of data.messages) {
+      if (m?.role === "toolResult") {
+        applyToolResult(m);
+      } else if (m?.role === "assistant") {
+        const message = assistantMessage(m.content);
+        if (message.text || message.thinking || message.tools.length) messages.push(message);
+      } else if (m?.role === "user") {
+        const text = contentParts(m.content).filter(p => p.type === "text").map(p => p.text).join("");
+        if (text) messages.push({ role: "user", text, thinking: "", tools: [] });
       }
     }
+    chat.messages = messages;
   } catch {
     // offline host: leave the current view as-is
   }
