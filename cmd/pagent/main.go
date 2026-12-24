@@ -161,6 +161,10 @@ func serve(args []string) error {
 		return fmt.Errorf("media store: %w", err)
 	}
 	defer mediaStore.Close()
+	// media model files may live in the worker root (/opt/pagent-media,
+	// root-owned) or the service-writable data tree; the worker subprocess
+	// gets the same fallback via PAGENT_MEDIA_MODELS (see media.Resolve)
+	media.SetModelsDir(filepath.Join(cfg.DataDir, "media"))
 	analyzer := &media.Analyzer{Store: mediaStore, StageDir: cfg.WorkDir, Logger: logger}
 	srv.SetMedia(mediaStore, func(path, kind, name string, size, mtime int64, lowCPU bool) (string, error) {
 		return media.SubmitAnalyze(jobStore, path, kind, name, size, mtime, lowCPU)

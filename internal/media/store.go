@@ -9,7 +9,6 @@ import (
 	"errors"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -396,16 +395,20 @@ func Fingerprints() ModelIdentity {
 }
 
 func fileExists(name string) bool {
-	_, err := os.Stat(filepath.Join(workerRoot(), name))
-	return err == nil
+	_, ok := Resolve(name)
+	return ok
 }
 
 func fileFP(names ...string) string {
 	h := sha256.New()
 	for _, n := range names {
-		f, err := os.Open(filepath.Join(workerRoot(), n))
-		if err != nil {
+		p, ok := Resolve(n)
+		if !ok {
 			return "unverified" // missing file: identity unknown, still honest
+		}
+		f, err := os.Open(p)
+		if err != nil {
+			return "unverified"
 		}
 		if _, err := io.Copy(h, f); err != nil {
 			f.Close()
@@ -415,8 +418,6 @@ func fileFP(names ...string) string {
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
-
-func workerRoot() string { return filepath.Dir(WorkerPath) }
 
 // AssetByID resolves an asset by its stable id.
 func (s *Store) AssetByID(id string) (*Asset, error) {

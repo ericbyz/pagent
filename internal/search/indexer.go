@@ -431,6 +431,7 @@ func (ix *Indexer) Config() (embedcfg.Config, bool) {
 // Status is the API view of the indexer state.
 type Status struct {
 	MediaModels []MediaModel   `json:"media_models"`
+	MediaGate   MediaGate      `json:"media_gate"`
 	Progress    Progress       `json:"progress"`
 	Files       int            `json:"files"`
 	Chunks      int            `json:"chunks"`
@@ -445,7 +446,7 @@ type Status struct {
 // Status reports current counters plus the library shape.
 func (ix *Indexer) Status() Status {
 	_, modelOK := ix.Config()
-	out := Status{MediaModels: mediaModels(),
+	out := Status{MediaModels: mediaModels(), MediaGate: mediaGate(),
 		Progress: ix.snapshot(),
 		Roots:    ix.Roots(),
 		LastErr:  ix.LastErr.Load().(string),

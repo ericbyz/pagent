@@ -24,12 +24,32 @@ func mediaAvailable(base string) bool {
 	if strings.TrimRight(base, "/") != "http://127.0.0.1:18261/v1" {
 		return false
 	}
-	for _, path := range []string{media.WorkerPath, "/usr/bin/ffmpeg", "/usr/bin/ffprobe", "/usr/bin/python3"} {
-		if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
-			return false
-		}
+	return mediaGate().OK()
+}
+
+// MediaGate is the worker-level dependency check behind media recognition:
+// the worker script and its ffmpeg/ffprobe/python3 tooling. These are
+// shipped by the media component package, not downloadable as models.
+type MediaGate struct {
+	Worker  bool `json:"worker"`
+	FFmpeg  bool `json:"ffmpeg"`
+	FFProbe bool `json:"ffprobe"`
+	Python  bool `json:"python"`
+}
+
+func (g MediaGate) OK() bool { return g.Worker && g.FFmpeg && g.FFProbe && g.Python }
+
+func mediaGate() MediaGate {
+	stat := func(path string) bool {
+		info, err := os.Stat(path)
+		return err == nil && info.Mode().IsRegular()
 	}
-	return true
+	return MediaGate{
+		Worker:  stat(media.WorkerPath),
+		FFmpeg:  stat("/usr/bin/ffmpeg"),
+		FFProbe: stat("/usr/bin/ffprobe"),
+		Python:  stat("/usr/bin/python3"),
+	}
 }
 
 // Stage only one file, with a private name. The decoder never receives
@@ -66,16 +86,13 @@ func (ix *Indexer) extractMedia(ctx context.Context, f taskFile, lowCPU bool) (m
 }
 
 type MediaModel struct {
-	ID        string `json:"id"`
-	Size      int64  `json:"size"`
-	Installed bool   `json:"installed"`
+	ID        string   `json:"id"`
+	Size      int64    `json:"size"`
+	Installed bool     `json:"installed"`
+	Missing   []string `json:"missing,omitempty"` // worker-relative files not deployed
 }
 
 func mediaModels() []MediaModel {
-	return modelInventory(filepath.Dir(media.WorkerPath))
-}
-
-func modelInventory(dir string) []MediaModel {
 	const v4 = "runtime/rapidocr_onnxruntime/models/"
 	var out []MediaModel
 	for _, files := range [][]string{
@@ -86,12 +103,14 @@ func modelInventory(dir string) []MediaModel {
 	} {
 		m := MediaModel{ID: files[0], Installed: true}
 		for _, file := range files[1:] {
-			info, err := os.Lstat(filepath.Join(dir, file))
-			if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
-				m.Installed = false
+			if p, ok := media.Resolve(file); ok {
+				if info, err := os.Stat(p); err == nil {
+					m.Size += info.Size()
+				}
 				continue
 			}
-			m.Size += info.Size()
+			m.Installed = false
+			m.Missing = append(m.Missing, file)
 		}
 		out = append(out, m)
 	}

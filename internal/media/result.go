@@ -130,6 +130,11 @@ func Extract(ctx context.Context, o ExtractOptions, progress func(Step)) (Result
 	cmd.Dir = o.StageDir // scratch dir, never the repo
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "LC_ALL=C.UTF-8", "PAGENT_PROGRESS=1",
 		"PAGENT_STRUCTURED=1"}
+	// model fallback dir shared with this package's Resolve (worker root
+	// first, data dir second) — see models.go
+	if modelsDir != "" {
+		cmd.Env = append(cmd.Env, "PAGENT_MEDIA_MODELS="+modelsDir)
+	}
 	if o.LowCPU {
 		cmd.Env = append(cmd.Env, "PAGENT_MEDIA_LOW_CPU=1")
 	}

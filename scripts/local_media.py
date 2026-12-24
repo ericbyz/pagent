@@ -8,6 +8,17 @@ import sys
 
 ROOT = Path(__file__).resolve().parent
 sys.path[:0] = [str(ROOT / "runtime"), "/opt/pagent-embed/runtime"]
+# Model files resolve like the host (media.Resolve in Go): the worker root
+# first, then the service-writable fallback dir passed via PAGENT_MEDIA_MODELS.
+FALLBACK = Path(os.getenv("PAGENT_MEDIA_MODELS", "")) if os.getenv("PAGENT_MEDIA_MODELS") else None
+
+
+def model_path(*parts):
+    rel = Path(*parts)
+    for base in (ROOT, FALLBACK):
+        if base and (base / rel).is_file():
+            return str(base / rel)
+    return str(ROOT / rel)
 THREADS = 1 if os.getenv("PAGENT_MEDIA_LOW_CPU") == "1" else 2
 os.environ.update(OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS=str(THREADS),
                   OPENCV_IO_MAX_IMAGE_PIXELS="36000000")
@@ -50,7 +61,7 @@ def speech(path, duration):
     progress("speech", 0, total)
     import sherpa_onnx
     recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
-        model=str(ROOT / "model.int8.onnx"), tokens=str(ROOT / "tokens.txt"),
+        model=model_path("model.int8.onnx"), tokens=model_path("tokens.txt"),
         language="auto", num_threads=THREADS, use_itn=True)
     for start in range(0, math.ceil(duration), 25):
         raw = subprocess.check_output(
@@ -81,17 +92,21 @@ def vision(path, video, duration):
     from rapidocr_onnxruntime import RapidOCR
     cv2.setNumThreads(1)
     models = {}
-    if not video and (ROOT / "ocr" / "rec.onnx").is_file():
-        models = {"det_model_path": str(ROOT / "ocr/det.onnx"),
-                  "rec_model_path": str(ROOT / "ocr/rec.onnx"),
-                  "rec_keys_path": str(ROOT / "ocr/keys.txt")}
+    # custom small OCR models (worker root or fallback dir) override the
+    # rapidocr_onnxruntime defaults, exactly as before for the root layout
+    has_v6 = (ROOT / "ocr" / "rec.onnx").is_file() or (
+        FALLBACK is not None and (FALLBACK / "ocr" / "rec.onnx").is_file())
+    if not video and has_v6:
+        models = {"det_model_path": model_path("ocr", "det.onnx"),
+                  "rec_model_path": model_path("ocr", "rec.onnx"),
+                  "rec_keys_path": model_path("ocr", "keys.txt")}
     ocr = RapidOCR(intra_op_num_threads=THREADS, inter_op_num_threads=1, **models)
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = THREADS
     opts.inter_op_num_threads = 1
-    model = ort.InferenceSession(str(ROOT / "mobilenet.onnx"), opts,
+    model = ort.InferenceSession(model_path("mobilenet.onnx"), opts,
                                  providers=["CPUExecutionProvider"])
-    labels = (ROOT / "labels.txt").read_text(encoding="utf8").splitlines()
+    labels = Path(model_path("labels.txt")).read_text(encoding="utf8").splitlines()
     seen = set()
     interval = max(30, math.ceil(duration / 24))
     frames = range(0, max(1, math.ceil(duration)), interval)

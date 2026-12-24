@@ -188,6 +188,31 @@ function removeProvider(i: number) {
   else if (expandedIdx.value > i) expandedIdx.value--;
 }
 
+// 删除必须立即生效（用户预期：点删除就是删了，不是改了本地草稿）。
+// 确认弹窗防误触；服务端要求至少保留一个完整 provider。
+async function removeProviderConfirmed(i: number) {
+  const p = list.value[i];
+  if (!p || saving.value) return;
+  const ok = await confirmDialog({
+    title: "删除对话模型",
+    message: `「${p.name || p.model || "未命名"}」将从模型列表移除，正在使用它的对话会退回默认模型。`,
+    confirmLabel: "删除",
+    danger: true,
+  });
+  if (!ok) return;
+  removeProvider(i);
+  await persistModels("已删除");
+}
+
+async function persistModels(feedback: string) {
+  const providers = list.value.map(({ name, base_url, api, model, context, api_key }) => ({
+    name, base_url, api, model, context: context || 0, api_key: api_key || undefined,
+  }));
+  await jsonRequest("/api/models", "PUT", { providers, active: activeIdx.value });
+  await loadModels();
+  savedFlash.value = feedback;
+}
+
 // ---- TOS identity (Phase C: no stored account — pagent acts as the
 // TOS user whose session the browser carries; this card just shows who) ----
 const tosUser = ref<{ name: string; admin: boolean } | null>(null);
@@ -247,11 +272,7 @@ async function save() {
   savedFlash.value = "";
   try {
     if (section === "models") {
-      const providers = list.value.map(({ name, base_url, api, model, context, api_key }) => ({
-        name, base_url, api, model, context: context || 0, api_key: api_key || undefined,
-      }));
-      await jsonRequest("/api/models", "PUT", { providers, active: activeIdx.value });
-      await loadModels();
+      await persistModels("已保存");
     } else if (section === "policy") {
       await jsonRequest("/api/policy", "PUT", {
         preset: policyForm.value.preset,
@@ -294,8 +315,10 @@ interface LocalCatalog {
   models: { id: string; size: number; installed: boolean }[];
   job: { model: string; running: boolean; bytes: number; error: string };
 }
+interface MediaModelInfo { id: string; size: number; installed: boolean; missing?: string[] }
 const mediaState = ref<{
-  media_ready:boolean; running:boolean; media_models:LocalCatalog["models"];
+  media_ready:boolean; running:boolean; media_models:MediaModelInfo[];
+  media_gate?:{worker:boolean;ffmpeg:boolean;ffprobe:boolean;python:boolean};
   progress:{media:boolean; current:string; low_cpu:boolean; media_step:{stage:string;done:number;total:number}}
 }>();
 const mediaProfiles: typeof localProfiles = {
@@ -530,7 +553,8 @@ onMounted(() => {
                 <button v-if="rowEditable(p)" class="ghost" :aria-expanded="expandedIdx === i" @click="toggleEdit(i)">
                   {{ expandedIdx === i ? "收起" : "编辑" }}
                 </button>
-                <button v-if="canManageModels" class="ghost danger-text" @click="removeProvider(i)">删除</button>
+                <button v-if="canManageModels" class="ghost danger-text" :disabled="list.length <= 1 || saving"
+                  :title="list.length <= 1 ? '至少保留一个对话模型' : ''" @click="removeProviderConfirmed(i)">删除</button>
               </span>
             </div>
             <p v-if="list.length === 0" class="empty-line">尚未添加模型。</p>
@@ -731,10 +755,19 @@ onMounted(() => {
       <template v-else-if="active === 'models' && modelTab === 'media'">
         <section class="s-section">
           <p class="s-desc">启用本地语义检索后，以下模型将用于媒体识别。在资料库索引时勾选“本地媒体识别”，模型会按需加载。</p>
+          <template v-if="mediaState && mediaState.media_gate">
+            <p v-if="!mediaState.media_gate.worker" class="notice" data-error="true" role="alert">
+              媒体 worker 未部署（/opt/pagent-media/local_media.py 缺失）：请安装媒体组件包后刷新。
+            </p>
+            <p v-else-if="!mediaState.media_gate.ffmpeg || !mediaState.media_gate.ffprobe" class="notice" data-error="true" role="alert">
+              缺少 ffmpeg / ffprobe：无法解码音视频，请安装媒体组件依赖后刷新。
+            </p>
+          </template>
           <div v-if="mediaState" class="s-card">
             <LocalModelRow v-for="m in mediaState.media_models" :key="m.id"
               :model="m" :profile="mediaProfiles[m.id]" :active="mediaState.media_ready" />
           </div>
+          <p class="s-desc">“未部署”是实际文件检查结果。模型文件放在 <code>/opt/pagent-media</code>（需 root）或数据目录 <code>data/media</code>（服务账号可写，无需 root）：语音转写需 model.int8.onnx + tokens.txt；图片文字识别可用 ocr/ 三个文件或内置 PP-OCRv4；画面分类需 mobilenet.onnx + labels.txt。放入后本页会立即识别，无需重启。</p>
           <div class="s-card">
             <div class="s-row">
               <div class="s-info"><div class="s-title">低负载识别</div>
@@ -744,7 +777,9 @@ onMounted(() => {
             </div>
           </div>
           <p v-if="!mediaState" class="s-desc">暂未获取媒体状态</p>
-          <p v-else-if="!mediaState.media_ready" class="s-desc">请检查媒体组件并启用本地检索模型。<button class="ghost" @click="modelTab = 'retrieval'; source = 'local'">前往语义检索 →</button></p>
+          <p v-else-if="!mediaState.media_ready" class="s-desc">
+            {{ mediaState.media_gate && !mediaState.media_gate.worker ? "先部署媒体组件，" : "" }}再启用本地检索模型后即可开始。<button class="ghost" @click="modelTab = 'retrieval'; source = 'local'">前往语义检索 →</button>
+          </p>
           <template v-else-if="mediaState.running && mediaState.progress.media_step?.stage">
             <p class="s-desc">{{ mediaState.progress.current }}</p>
             <MediaProgress :step="mediaState.progress.media_step" :low="mediaState.progress.low_cpu" />

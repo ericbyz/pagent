@@ -171,7 +171,11 @@ func mediaProfiles() map[string]string {
 	stamp := func(names ...string) string {
 		var b strings.Builder
 		for _, name := range names {
-			if f, err := os.Stat(filepath.Join(filepath.Dir(media.WorkerPath), name)); err == nil {
+			p, ok := media.Resolve(name)
+			if !ok {
+				continue
+			}
+			if f, err := os.Stat(p); err == nil {
 				fmt.Fprintf(&b, "%s=%d/%d;", name, f.Size(), f.ModTime().UnixNano())
 			}
 		}
