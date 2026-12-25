@@ -147,7 +147,22 @@ func New(cfg config.Config, logger *slog.Logger, assets fs.FS) *Server {
 
 // Handler returns the fully wired handler, for tests and for custom servers.
 // It serves the user surface (platform proxy / portal route on the socket).
-func (s *Server) Handler() http.Handler { return s.handler }
+// TerraSync-style portal path: the full app also serves under /pagent/ (page,
+// assets and API share the prefix) so portal-page and open_path deployments
+// need nothing from the gateway beyond a transparent forward of /pagent/*.
+func (s *Server) Handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/pagent" {
+			http.Redirect(w, r, "/pagent/", http.StatusMovedPermanently)
+			return
+		}
+		if r.URL.Path == "/pagent/" || strings.HasPrefix(r.URL.Path, "/pagent/") {
+			http.StripPrefix("/pagent", s.handler).ServeHTTP(w, r)
+			return
+		}
+		s.handler.ServeHTTP(w, r)
+	})
+}
 
 // BridgeHandler returns a handler for the loopback TCP listener. In
 // production it only exposes the endpoints the pi bridge needs
