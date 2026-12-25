@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"os/signal"
 	"path/filepath"
 	"syscall"
@@ -195,6 +196,37 @@ func serve(args []string) error {
 //   - 127.0.0.1:<port> — loopback only, exclusively the pi bridge's
 //     callback endpoints; the LAN gets nothing here (404 guard).
 func serveSockets(ctx context.Context, srv *server.Server, cfg config.Config, logger *slog.Logger) error {
+	// Legacy TCP mode: boxes registered with the platform by port (pre-sock
+	// installs, PrivateTmp units, direct LAN access) keep serving the full
+	// app on TCP; no socket is created. Current packaging never sets this.
+	if strings.EqualFold(os.Getenv("PAGENT_SOCK"), "off") {
+		tcpAddr := fmt.Sprintf(":%d", cfg.Port)
+		tcp, err := net.Listen("tcp", tcpAddr)
+		if err != nil {
+			return fmt.Errorf("listen %s: %w", tcpAddr, err)
+		}
+		full := &http.Server{
+			Handler:           srv.Handler(),
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       120 * time.Second, // keep-alive idle, SSE writes exempt
+		}
+		logger.Info("listening (legacy tcp mode)", "addr", tcpAddr)
+		errCh := make(chan error, 1)
+		go func() { errCh <- full.Serve(tcp) }()
+		select {
+		case err := <-errCh:
+			if errors.Is(err, http.ErrServerClosed) {
+				err = nil
+			}
+			_ = full.Close()
+			return err
+		case <-ctx.Done():
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = full.Shutdown(shutdownCtx)
+			return nil
+		}
+	}
 	sockPath := "/var/api/pagent.sock"
 	if v := os.Getenv("PAGENT_SOCK"); v != "" {
 		sockPath = v
