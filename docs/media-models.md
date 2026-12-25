@@ -33,29 +33,32 @@ worker 目录（`/opt/pagent-media`）下的**实际文件检查**，缺哪个�
    服务账号可写，无需 sudo；指纹/清单/索引失效逻辑同步走该解析器。
 4. 前端"组件缺失"改为"未部署"并附缺失文件清单与部署位置说明。
 
-## 3. 统一模型管理（对齐路线图 §16 "Registry 单轨化"）
+## 3. 在线下载通道（2026-12-25 落地，对齐路线图 §16 "Registry 单轨化"）
 
-现状是三层各自为政：聊天 modelcfg（Go 配置）、语义检索 embed catalog
-（:18261 Python 引脚表 + sha256 + ModelScope/HF 双源）、媒体模型（无任何
-通道，靠手工 root 部署）。目标形态是单一 Registry：
+`internal/media/catalog.go`：引脚表（size + sha256）+ 下载 job + 多镜像
+依次重试，`GET/POST /api/media/local`（读任意用户 / 下载仅管理员），
+落盘到 `<data>/media`（media.Resolve 回退目录，worker 经
+`PAGENT_MEDIA_MODELS` 同步）。UI 与语义检索同款：模型行 + "下载到 NAS"
++ 进度百分比 + 就绪标签。
 
-- **待办 A（媒体在线下载通道）**：仿 embed_catalog 增加 `media catalog`，
-  但**引脚表不能凭空补**——SenseVoice int8 / PP-OCRv6 / MobileNet 的原始
-  artifact 是手工准备的，来源与哈希没有记录（ModelScope 上确认无
-  sherpa-onnx SenseVoice 镜像；RapidAI/RapidOCR 的 v4/v5 mobile onnx 与
-  本仓库期望的 pip 包文件名/哈希未核对）。需要先由设备侧提供原始文件
-  （或确认来源与 sha256），再落引脚表，禁止拍脑袋填哈希。
-- **待办 B**：modelcfg/embedcfg/媒体 catalog → Registry 单轨化
-  （review-2026-12-17 §16 已列）。
-- **临时人工路径（本次已打通）**：管理员将模型文件放入
-  `/usr/local/pagent/data/media/`（或 root 放 `/opt/pagent-media`），
-  设置页媒体 tab 即显示"未部署 → 已就绪"，无需重启服务。
+引脚来源（全部实测核验，禁止拍脑袋填哈希）：
 
-## 4. 31 设备修复步骤（当前无在线下载时的最短路径）
+| 模型 | 上游 | 说明 |
+|---|---|---|
+| SenseVoice INT8 | `csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17`（hf-mirror → HF） | model.int8.onnx 239233841 / c71f0ce0…，tokens.txt 315894 / f449eb28… |
+| RapidOCR Small | `RapidAI/RapidOCR`（ModelScope → hf-mirror） | PP-OCRv4 mobile det/rec + ppocr_keys_v1，哈希逐一核验 |
+| MobileNet V2 | `onnx-community/mobilenet_v2_1.0_224-ONNX`（hf-mirror → HF） | onnx/model.onnx 14002696 / 2e731702… + config.json（labels 走 id2label 回退） |
 
-1. 用原部署渠道拿到 4 组模型文件（同表 1 路径布局）。
-2. `scp` 到 31 后：`sudo cp -a <files> /usr/local/pagent/data/media/`
-   （目录属主 pagent:pagent；或 root 拷到 /opt/pagent-media）。
-3. 刷新设置 → 模型管理 → 媒体识别：四行应全部变为"已就绪/使用中"，
-   `media_gate` 保持全绿。
-4. 在资料库勾选目录 + 本地媒体识别，开始索引验证。
+说明：PP-OCRv6 小模型槽位由 RapidOCR 官方 v4 mobile 转换件替代（worker
+经 ocr/ 覆盖路径加载，与内置 PP-OCRv4 互为备份）；PP-OCRv4 行仍随媒体
+组件运行时（pip 包）提供，不在线下载。
+
+## 4. 31 设备修复步骤
+
+1. 部署新版本后打开 设置 → 模型管理 → 媒体识别，逐个点"下载到 NAS"
+   （语音转写 239MB，视网络几分钟）。
+2. 媒体 worker / ffmpeg 缺失时先安装媒体组件包（顶部一行提示）。
+3. 资料库勾选目录 + 本地媒体识别，开始索引验证。
+
+待办 B：modelcfg/embedcfg/媒体 catalog → Registry 单轨化
+（review-2026-12-17 §16 已列）。

@@ -321,6 +321,25 @@ const mediaState = ref<{
   media_gate?:{worker:boolean;ffmpeg:boolean;ffprobe:boolean;python:boolean};
   progress:{media:boolean; current:string; low_cpu:boolean; media_step:{stage:string;done:number;total:number}}
 }>();
+const catalogJob = ref<{model:string; running:boolean; bytes:number; error:string}>({model:"",running:false,bytes:0,error:""});
+const catalogModels = ref<{id:string; size:number; installed:boolean; missing?:string[]}[]>([]);
+const mediaBusy = ref("");
+// status rows carry local file sizes (0 while missing); progress needs the pin total
+const mediaSize = (m: MediaModelInfo) => catalogModels.value.find((x) => x.id === m.id)?.size || m.size;
+
+async function downloadMedia(id: string) {
+  if (mediaBusy.value) return;
+  mediaBusy.value = id;
+  try {
+    const resp = await jsonRequest("/api/media/local", "POST", { model: id });
+    const data = await resp.json();
+    if (data.job) catalogJob.value = data.job;
+  } catch (e) {
+    mediaError.value = (e as Error).message;
+  } finally {
+    mediaBusy.value = "";
+  }
+}
 const mediaProfiles: typeof localProfiles = {
   "SenseVoice INT8": ["声", "语音转写", "将录音和视频中的语音转成带时间戳的文字"],
   "PP-OCRv6 Small": ["图", "图片文字识别", "提取截图、照片和扫描件中的文字"],
@@ -335,6 +354,7 @@ const embedLoadError = ref("");
 const localError = ref("");
 const localBusy = ref("");
 const localNotice = ref("");
+const mediaError = ref("");
 
 async function refreshLocal() {
   try {
@@ -357,8 +377,15 @@ watch([active, modelTab, () => catalog.value?.job.running ?? false], ([section, 
         const data = await (await request("/api/search/status")).json();
         if (!stopped) mediaState.value = data;
       } catch { if (!stopped) mediaState.value = undefined; }
+      try {
+        const cat = await (await request("/api/media/local")).json();
+        if (!stopped) {
+          if (cat.models) catalogModels.value = cat.models;
+          if (cat.job) catalogJob.value = cat.job;
+        }
+      } catch { /* catalog offline */ }
     }
-    const busy = catalog.value?.job.running || (tab === "media" && mediaState.value?.running);
+    const busy = catalog.value?.job.running || (tab === "media" && (mediaState.value?.running || catalogJob.value.running));
     if (!stopped) timer = window.setTimeout(poll, busy ? 1200 : 8000);
   };
   void poll();
@@ -755,19 +782,27 @@ onMounted(() => {
       <template v-else-if="active === 'models' && modelTab === 'media'">
         <section class="s-section">
           <p class="s-desc">启用本地语义检索后，以下模型将用于媒体识别。在资料库索引时勾选“本地媒体识别”，模型会按需加载。</p>
-          <template v-if="mediaState && mediaState.media_gate">
-            <p v-if="!mediaState.media_gate.worker" class="notice" data-error="true" role="alert">
-              媒体 worker 未部署（/opt/pagent-media/local_media.py 缺失）：请安装媒体组件包后刷新。
-            </p>
-            <p v-else-if="!mediaState.media_gate.ffmpeg || !mediaState.media_gate.ffprobe" class="notice" data-error="true" role="alert">
-              缺少 ffmpeg / ffprobe：无法解码音视频，请安装媒体组件依赖后刷新。
-            </p>
-          </template>
+          <p v-if="mediaError" class="err" role="alert">{{ mediaError }}</p>
+          <p v-if="mediaState?.media_gate && !mediaState.media_gate.worker" class="notice" data-error="true" role="alert">媒体 worker 未部署，请先安装媒体组件包。</p>
           <div v-if="mediaState" class="s-card">
             <LocalModelRow v-for="m in mediaState.media_models" :key="m.id"
-              :model="m" :profile="mediaProfiles[m.id]" :active="mediaState.media_ready" />
+              :model="m" :profile="mediaProfiles[m.id]" :active="mediaState.media_ready">
+              <template v-if="catalogJob.model === m.id && catalogJob.running" #details>
+                <PProgress :value="catalogJob.bytes" :max="m.size" aria-label="下载进度" />
+                <span v-if="catalogJob.error" class="err" role="alert">{{ catalogJob.error }}</span>
+              </template>
+              <span v-if="catalogJob.model === m.id && catalogJob.running" class="status-tag" role="status">
+                {{ Math.floor(100 * catalogJob.bytes / mediaSize(m)) }}%
+              </span>
+              <button v-else-if="!m.installed && m.id !== 'PP-OCRv4'" class="ghost outline" type="button"
+                :disabled="catalogJob.running || !!mediaBusy"
+                @click="downloadMedia(m.id)">
+                {{ mediaBusy === m.id ? "准备中…" : "下载到 NAS" }}
+              </button>
+              <span v-else-if="!m.installed" class="status-tag">未部署</span>
+              <span v-else class="status-tag" data-on="true">就绪</span>
+            </LocalModelRow>
           </div>
-          <p class="s-desc">“未部署”是实际文件检查结果。模型文件放在 <code>/opt/pagent-media</code>（需 root）或数据目录 <code>data/media</code>（服务账号可写，无需 root）：语音转写需 model.int8.onnx + tokens.txt；图片文字识别可用 ocr/ 三个文件或内置 PP-OCRv4；画面分类需 mobilenet.onnx + labels.txt。放入后本页会立即识别，无需重启。</p>
           <div class="s-card">
             <div class="s-row">
               <div class="s-info"><div class="s-title">低负载识别</div>
@@ -777,9 +812,7 @@ onMounted(() => {
             </div>
           </div>
           <p v-if="!mediaState" class="s-desc">暂未获取媒体状态</p>
-          <p v-else-if="!mediaState.media_ready" class="s-desc">
-            {{ mediaState.media_gate && !mediaState.media_gate.worker ? "先部署媒体组件，" : "" }}再启用本地检索模型后即可开始。<button class="ghost" @click="modelTab = 'retrieval'; source = 'local'">前往语义检索 →</button>
-          </p>
+          <p v-else-if="!mediaState.media_ready" class="s-desc">下载模型并启用本地检索后即可开始。<button class="ghost" @click="modelTab = 'retrieval'; source = 'local'">前往语义检索 →</button></p>
           <template v-else-if="mediaState.running && mediaState.progress.media_step?.stage">
             <p class="s-desc">{{ mediaState.progress.current }}</p>
             <MediaProgress :step="mediaState.progress.media_step" :low="mediaState.progress.low_cpu" />

@@ -93,27 +93,43 @@ type MediaModel struct {
 }
 
 func mediaModels() []MediaModel {
+	// the downloadable models follow the pinned catalog (internal/media);
+	// PP-OCRv4 ships inside the media component's vendored runtime instead
 	const v4 = "runtime/rapidocr_onnxruntime/models/"
 	var out []MediaModel
-	for _, files := range [][]string{
-		{"SenseVoice INT8", "model.int8.onnx", "tokens.txt"},
-		{"PP-OCRv6 Small", "ocr/det.onnx", "ocr/rec.onnx", "ocr/keys.txt"},
-		{"PP-OCRv4", v4 + "ch_PP-OCRv4_det_infer.onnx", v4 + "ch_PP-OCRv4_rec_infer.onnx", v4 + "ch_ppocr_mobile_v2.0_cls_infer.onnx"},
-		{"MobileNet V2", "mobilenet.onnx", "labels.txt"},
-	} {
-		m := MediaModel{ID: files[0], Installed: true}
-		for _, file := range files[1:] {
-			if p, ok := media.Resolve(file); ok {
+	for _, m := range media.CatalogList() {
+		row := MediaModel{ID: m.ID, Installed: true}
+		for _, f := range m.Files {
+			if p, ok := media.Resolve(f.Dest); ok {
 				if info, err := os.Stat(p); err == nil {
-					m.Size += info.Size()
+					row.Size += info.Size()
 				}
 				continue
 			}
-			m.Installed = false
-			m.Missing = append(m.Missing, file)
+			row.Installed = false
+			row.Missing = append(row.Missing, f.Dest)
 		}
-		out = append(out, m)
+		// a hand-placed labels.txt stays valid for MobileNet (worker reads
+		// labels.txt or config.json id2label)
+		if m.ID == "MobileNet V2" && len(row.Missing) == 1 && row.Missing[0] == "config.json" && media.HasModel("labels.txt") {
+			row.Missing, row.Installed = nil, true
+		}
+		out = append(out, row)
 	}
+	v4row := MediaModel{ID: "PP-OCRv4", Installed: true}
+	for _, file := range []string{
+		v4 + "ch_PP-OCRv4_det_infer.onnx", v4 + "ch_PP-OCRv4_rec_infer.onnx", v4 + "ch_ppocr_mobile_v2.0_cls_infer.onnx",
+	} {
+		if p, ok := media.Resolve(file); ok {
+			if info, err := os.Stat(p); err == nil {
+				v4row.Size += info.Size()
+			}
+			continue
+		}
+		v4row.Installed = false
+		v4row.Missing = append(v4row.Missing, file)
+	}
+	out = append(out, v4row)
 	return out
 }
 

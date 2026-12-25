@@ -19,6 +19,18 @@ def model_path(*parts):
         if base and (base / rel).is_file():
             return str(base / rel)
     return str(ROOT / rel)
+
+
+def load_labels():
+    # catalog downloads ship config.json (id2label); hand deployments may
+    # still use a plain labels.txt — either works
+    labels = Path(model_path("labels.txt"))
+    if labels.is_file():
+        return labels.read_text(encoding="utf8").splitlines()
+    config = Path(model_path("config.json"))
+    if config.is_file():
+        return list(json.loads(config.read_text(encoding="utf8"))["id2label"].values())
+    return []
 THREADS = 1 if os.getenv("PAGENT_MEDIA_LOW_CPU") == "1" else 2
 os.environ.update(OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS=str(THREADS),
                   OPENCV_IO_MAX_IMAGE_PIXELS="36000000")
@@ -106,7 +118,7 @@ def vision(path, video, duration):
     opts.inter_op_num_threads = 1
     model = ort.InferenceSession(model_path("mobilenet.onnx"), opts,
                                  providers=["CPUExecutionProvider"])
-    labels = Path(model_path("labels.txt")).read_text(encoding="utf8").splitlines()
+    labels = load_labels()
     seen = set()
     interval = max(30, math.ceil(duration / 24))
     frames = range(0, max(1, math.ceil(duration)), interval)

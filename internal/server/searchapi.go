@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/ericbyz/pagent/internal/embedcfg"
 	"github.com/ericbyz/pagent/internal/library"
+	"github.com/ericbyz/pagent/internal/media"
 	"github.com/ericbyz/pagent/internal/search"
 )
 
@@ -22,6 +24,9 @@ import (
 func (s *Server) registerSearchRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/embed/local", s.handleLocalModels) // catalog read: any user
 	mux.HandleFunc("POST /api/embed/local", s.requireAdminWrap(s.handleLocalModels))
+	// media model catalog: pinned downloads land in <data>/media
+	mux.HandleFunc("GET /api/media/local", s.handleMediaLocal) // catalog read: any user
+	mux.HandleFunc("POST /api/media/local", s.requireAdminWrap(s.handleMediaLocal))
 	mux.HandleFunc("GET /api/embed", s.tHandler((*Tenant).handleGetEmbed))
 	mux.HandleFunc("PUT /api/embed", s.requireAdminWrap(s.handlePutEmbedAll))
 	mux.HandleFunc("GET /api/search", s.tHandler((*Tenant).handleSearch))
@@ -86,6 +91,52 @@ func (t *Tenant) handleLibraryFolders(w http.ResponseWriter, r *http.Request) {
 }
 
 const localEmbedURL = "http://127.0.0.1:18261/v1"
+
+// handleMediaLocal serves the pinned media-model catalog and starts
+// downloads (internal/media/catalog.go). Response mirrors the embed
+// catalog shape so the settings UI reuses its row/polling pattern:
+// { models: [{id,size,installed,missing}], job: {model,running,bytes,error} }
+func (s *Server) handleMediaLocal(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost {
+		var in struct {
+			Model string `json:"model"`
+		}
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&in) != nil || in.Model == "" {
+			writeJSON(w, 400, map[string]string{"error": "请选择模型"})
+			return
+		}
+		if err := media.StartDownload(in.Model); err != nil {
+			if errors.Is(err, media.ErrBusy) {
+				writeJSON(w, 409, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+	}
+	models, job := media.CatalogStatus()
+	out := struct {
+		Models []struct {
+			ID        string   `json:"id"`
+			Size      int64    `json:"size"`
+			Installed bool     `json:"installed"`
+			Missing   []string `json:"missing,omitempty"`
+		} `json:"models"`
+		Job media.CatalogJob `json:"job"`
+	}{Job: job}
+	for _, m := range models {
+		row := struct {
+			ID        string   `json:"id"`
+			Size      int64    `json:"size"`
+			Installed bool     `json:"installed"`
+			Missing   []string `json:"missing,omitempty"`
+		}{ID: m.ID, Size: m.Size}
+		installed, missing := media.ModelState(m.ID)
+		row.Installed, row.Missing = installed, missing
+		out.Models = append(out.Models, row)
+	}
+	writeJSON(w, 200, out)
+}
 
 // Only the loopback service owns the pinned download catalog and its cache.
 func (s *Server) handleLocalModels(w http.ResponseWriter, r *http.Request) {
