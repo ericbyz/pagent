@@ -81,9 +81,10 @@ def main() -> int:
 
     # UI mode: .sock access (guide §8.3.2.2) — iframe + platform proxy route.
     # The platform session gate applies there; pagent ships no own login.
-    if cfg.get("open_path"):
+    if cfg.get("open_path") and not str(cfg.get("path", "")).startswith("/"):
         err("open_path (port mode) is forbidden: port mode has no platform "
-            "authentication (guide §8.3.2.1). Use the .sock mode.")
+            "authentication (guide §8.3.2.1). Use a portal path like "
+            f"'/{app_id}/' with the .sock mode, got {cfg.get('path')!r}")
     if cfg.get("type") != "iframe":
         err(f"type must be 'iframe' (.sock mode), got {cfg.get('type')!r}")
     if cfg.get("path") != f"/{app_id}/":
