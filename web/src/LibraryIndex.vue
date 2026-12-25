@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import MediaProgress from "./MediaProgress.vue";
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { request, jsonRequest } from "./api";
 import { i18n } from "./i18n";
 import PProgress from "./PProgress.vue";
@@ -24,6 +24,18 @@ const job = ref<Progress>();
 const media = ref(false);
 const refreshMedia = ref(false);
 const mediaReady = ref(false);
+const missingRuntime = ref(false);
+const panel = ref<HTMLElement>();
+function prepare(paths: string[], analyze: boolean) {
+  if (pending.value || running.value) return;
+  scope.value = [...paths];
+  choosing.value = false;
+  media.value = analyze && mediaReady.value;
+  refreshMedia.value = false;
+  error.value = analyze && !mediaReady.value ? tr("媒体组件未就绪，请先检查设置。", "Check media settings first.") : "";
+  void nextTick(() => panel.value?.scrollIntoView({ block: "nearest" }));
+}
+defineExpose({ prepare, mediaReady });
 const running = ref(false);
 const pending = ref(false);
 const error = ref("");
@@ -40,7 +52,8 @@ const phase = computed(() => ({
   indexing: tr("正在索引", "Indexing"),
   stopping: tr("正在停止", "Stopping"),
   stopped: tr("已停止", "Stopped"),
-  failed: tr("索引中断", "Interrupted"),
+  failed: tr("索引失败", "Failed"),
+  partial: tr("部分失败", "Partially failed"),
   complete: tr("已完成", "Completed"),
 } as Record<string,string>)[job.value?.phase ?? ""] || tr("未开始", "Idle"));
 
@@ -63,6 +76,7 @@ async function poll() {
     running.value = result.running;
     emit("status", running.value, Boolean(result.model_configured));
     mediaReady.value = Boolean(result.media_ready);
+    missingRuntime.value = result.media_gate?.worker && result.media_gate.runtime === false;
     if (!mediaReady.value) media.value = false;
     job.value = result.progress;
     lastError.value = result.last_error;
@@ -128,7 +142,7 @@ async function action(stop: boolean) {
 </script>
 
 <template>
-  <section v-if="expanded || running" class="surface index-panel">
+  <section ref="panel" v-if="expanded || running" class="surface index-panel">
     <div class="line">
       <h2 class="section-title">{{ tr("文件索引", "File indexing") }}</h2>
       <span class="status-tag" role="status">{{ phase }}</span>
@@ -146,7 +160,8 @@ async function action(stop: boolean) {
         <input v-model="media" type="checkbox" :disabled="!mediaReady || pending" />
         {{ tr("本地媒体识别", "Local media analysis") }}
       </label>
-      <p class="hint" v-if="!mediaReady">{{ tr("需要本地媒体组件和本机向量模型。", "Requires the media worker and local embeddings.") }}</p>
+      <p v-if="missingRuntime" class="notice" data-error="true">{{ tr("媒体运行依赖加载失败。请让管理员修复媒体组件，无需重复下载模型。", "Media dependencies failed to load. Ask an administrator to repair the runtime.") }}</p>
+      <p class="hint" v-else-if="!mediaReady">{{ tr("需要本地媒体组件和本机向量模型。", "Requires the media worker and local embeddings.") }}</p>
       <p class="hint" v-else>{{ tr("图片和视频抽帧用 RapidOCR 识字、MobileNet 分类，音轨用 SenseVoice 转写。每个文件上限 1 GiB，音视频最长 1 小时。", "RapidOCR and MobileNet read and label images and sampled frames. SenseVoice transcribes speech. Up to 1 GiB and 1 hour per file.") }}</p>
       <label v-if="media" class="line"><input type="checkbox" v-model="refreshMedia" :disabled="pending" />{{ tr("本次重新识别所选目录中未变化的媒体", "Reprocess unchanged media in selected folders this time") }}</label>
       <p v-if="media" class="hint">{{ tr("仅在 NAS 上建立索引。聊天搜索命中的片段会发给当前聊天模型。", "Indexing runs on this NAS. Chat sends matching passages to the selected chat model.") }}</p>
@@ -196,13 +211,14 @@ async function action(stop: boolean) {
         <span>{{ tr("累计列出", "Listed") }} {{ job.listed.toLocaleString() }}</span>
         <strong v-if="job.phase === 'discovering' || job.phase === 'waiting'">{{ tr("可索引文件", "Eligible files") }} {{ job.total }}</strong>
         <strong v-else-if="!job.total">{{ tr("无可索引文件", "No eligible files") }}</strong>
-        <strong v-else>{{ job.done }} / {{ job.total }} · {{ job.total ? Math.floor(job.done * 100 / job.total) : 0 }}%</strong>
+        <strong v-else>{{ tr("已检查", "Checked") }} {{ job.done }} / {{ job.total }} · {{ job.total ? Math.floor(job.done * 100 / job.total) : 0 }}%</strong>
         <span v-if="job.excluded">{{ tr("已跳过目录", "Skipped folders") }} {{ job.excluded }}</span>
         <span v-if="job.slow && running" class="status-tag">{{ tr("低速", "Slow") }}</span>
+        <span>{{ tr("本次成功", "Succeeded") }} {{ job.done - job.skipped - job.failed }}</span>
         <span>{{ tr("复用已有索引", "Reused indexes") }} {{ job.skipped }}</span>
         <span v-if="job.media">{{ tr("已识别媒体", "Media processed") }} {{ job.media_done }}</span>
         <span v-if="job.media_empty">{{ tr("无识别内容", "Empty results") }} {{ job.media_empty }}</span>
-        <span v-if="job.failed">{{ tr("读取失败", "Read errors") }} {{ job.failed }}</span>
+        <span v-if="job.failed">{{ tr("处理失败", "Failed") }} {{ job.failed }}</span>
         <span>{{ tr("已用", "Elapsed") }} {{ duration(job.elapsed) }}</span>
         <span v-if="job.phase === 'indexing'">{{ tr("预计剩余", "Remaining") }} {{ duration(job.eta) }}</span>
       </div>
@@ -211,6 +227,7 @@ async function action(stop: boolean) {
         {{ tr("当前文件分块", "Current file chunks") }} {{ job.parts_done }} / {{ job.parts }}
         <PProgress :value="job.parts_done" :max="job.parts" />
       </div>
+      <button v-if="!running && job.failed && job.paths?.length" class="ghost outline" :disabled="pending || (job.media && !mediaReady)" @click="prepare(job.paths, job.media)">{{ tr("按原范围准备重试", "Prepare retry for the same folders") }}</button>
       <p v-if="job.last_failure" class="hint">{{ job.last_failure }}</p>
       <div v-if="job.current && job.phase !== 'waiting'" class="hint">{{ job.current }}</div>
     </div>

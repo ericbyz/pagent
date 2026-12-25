@@ -254,12 +254,18 @@ func (ix *Indexer) StartIndex(paths []string, media bool) error {
 	return ix.StartWithMedia(paths, MediaOptions{Enabled: media})
 }
 func (ix *Indexer) StartWithMedia(paths []string, opts MediaOptions) error {
-	media := opts.Enabled
-	if media && !ix.MediaReady() {
-		return errors.New("请安装本地媒体模型并启用本地向量模型")
+	if err := ix.validateSelection(paths, opts); err != nil {
+		return err
 	}
-	if len(paths) == 0 {
-		return errors.New("请先选择索引文件夹")
+	return ix.start(context.Background(), paths, true, opts)
+}
+
+func (ix *Indexer) validateSelection(paths []string, opts MediaOptions) error {
+	if opts.Enabled && !ix.MediaReady() {
+		return errors.New("请检查本地媒体组件、运行依赖和本机向量模型")
+	}
+	if len(paths) == 0 || len(paths) > 128 {
+		return errors.New("请选择 1 到 128 个文件夹")
 	}
 	for i, path := range paths {
 		if !ix.allowedFolder(path) {
@@ -271,13 +277,15 @@ func (ix *Indexer) StartWithMedia(paths []string, opts MediaOptions) error {
 			}
 		}
 	}
-	return ix.start(context.Background(), paths, true, opts)
+	return nil
 }
 
 func (ix *Indexer) begin(ctx context.Context, paths []string, async bool) error {
 	return ix.start(ctx, paths, async, MediaOptions{})
 }
 func (ix *Indexer) start(ctx context.Context, paths []string, async bool, opts MediaOptions) error {
+	ix.submitMu.Lock()
+	defer ix.submitMu.Unlock()
 	tr, existing, err := ix.beginJob(paths, opts) // nil without a job store
 	if err != nil {
 		return err
@@ -285,7 +293,11 @@ func (ix *Indexer) start(ctx context.Context, paths []string, async bool, opts M
 	if existing {
 		return errors.New("已有相同范围的索引任务在排队或运行中")
 	}
-	return ix.startWith(ctx, paths, async, opts, tr)
+	if err := ix.startWith(ctx, paths, async, opts, tr); err != nil {
+		tr.finish(ctx, err)
+		return err
+	}
+	return nil
 }
 
 // startWith is the run entry with an optional job tracker (V2 M03); tr
@@ -310,6 +322,13 @@ func (ix *Indexer) startWith(ctx context.Context, paths []string, async bool, op
 	ix.mu.Unlock()
 	run := func() {
 		err := ix.process(ctx, paths, opts, tr)
+		ix.mu.Lock()
+		p := ix.progress
+		ix.mu.Unlock()
+		itemFailure := err == nil && p.Failed > 0
+		if itemFailure {
+			err = fmt.Errorf("已检查 %d 个文件，其中 %d 个处理失败", p.Done, p.Failed)
+		}
 		tr.finish(ctx, err)
 		// space build epilogue: release the write target and record the
 		// outcome so Activate can gate on coverage (V2-1)
@@ -333,6 +352,9 @@ func (ix *Indexer) startWith(ctx context.Context, paths []string, async bool, op
 			ix.progress.Phase = "stopped"
 		case err != nil:
 			ix.progress.Phase = "failed"
+			if itemFailure && p.Done > p.Failed {
+				ix.progress.Phase = "partial"
+			}
 			ix.LastErr.Store(err.Error())
 		default:
 			ix.progress.Phase = "complete"

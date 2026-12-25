@@ -318,7 +318,7 @@ interface LocalCatalog {
 interface MediaModelInfo { id: string; size: number; installed: boolean; missing?: string[] }
 const mediaState = ref<{
   media_ready:boolean; running:boolean; media_models:MediaModelInfo[];
-  media_gate?:{worker:boolean;ffmpeg:boolean;ffprobe:boolean;python:boolean};
+  media_gate?:{worker:boolean;ffmpeg:boolean;ffprobe:boolean;python:boolean;runtime:boolean};
   progress:{media:boolean; current:string; low_cpu:boolean; media_step:{stage:string;done:number;total:number}}
 }>();
 const catalogJob = ref<{model:string; running:boolean; bytes:number; error:string}>({model:"",running:false,bytes:0,error:""});
@@ -812,6 +812,7 @@ onMounted(() => {
             </div>
           </div>
           <p v-if="!mediaState" class="s-desc">暂未获取媒体状态</p>
+          <p v-else-if="mediaState.media_gate?.worker && mediaState.media_gate.runtime === false" class="notice" data-error="true">媒体运行依赖加载失败。请让管理员检查 Python、OpenCV、RapidOCR 和语音组件，无需重新下载模型。</p>
           <p v-else-if="!mediaState.media_ready" class="s-desc">下载模型并启用本地检索后即可开始。<button class="ghost" @click="modelTab = 'retrieval'; source = 'local'">前往语义检索 →</button></p>
           <template v-else-if="mediaState.running && mediaState.progress.media_step?.stage">
             <p class="s-desc">{{ mediaState.progress.current }}</p>

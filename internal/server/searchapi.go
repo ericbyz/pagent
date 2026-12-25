@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -69,7 +70,18 @@ func (t *Tenant) handleLibraryMediaText(w http.ResponseWriter, r *http.Request) 
 	}
 	text, err := t.ix.MediaText(r.URL.Query().Get("path"))
 	if err != nil {
-		writeJSON(w, 404, map[string]string{"error": "尚无媒体识别记录，请开启本地媒体识别后索引此目录。"})
+		switch {
+		case errors.Is(err, search.ErrNotIndexed):
+			writeJSON(w, 404, map[string]string{"error": err.Error()})
+		case !errors.Is(err, sql.ErrNoRows) && !errors.Is(err, search.ErrMediaFailed):
+			writeJSON(w, 500, map[string]string{"error": "读取识别记录失败，请稍后重试。"})
+		case !t.ix.MediaReady():
+			writeJSON(w, 503, map[string]string{"error": "本地媒体识别不可用。请在设置中检查媒体组件和本机向量模型。"})
+		case errors.Is(err, search.ErrMediaFailed):
+			writeJSON(w, 422, map[string]string{"error": err.Error()})
+		default:
+			writeJSON(w, 404, map[string]string{"error": "此文件尚未识别，可以对所在目录开启媒体识别。"})
+		}
 		return
 	}
 	writeJSON(w, 200, map[string]string{"content": text})

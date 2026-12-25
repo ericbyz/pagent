@@ -122,6 +122,7 @@ type Indexer struct {
 
 	sessionPath atomic.Value // string: tos.session.json (delegated login)
 
+	submitMu sync.Mutex  // serialize selection, durable job creation and dispatch
 	jobStore *jobs.Store // V2 job persistence (nil = in-memory only)
 	jobID    string      // current run's job id (jobStore != nil), under mu
 
@@ -739,7 +740,18 @@ func fileChunks(ctx context.Context, path, kind, name string, size int64, client
 		// larger, so multi-megabyte books stay searchable instead of being
 		// reduced to their file name.
 		if size <= maxTextScan {
-			data, err := read(maxTextBytes)
+			var stream io.ReadCloser
+			var err error
+			if client != nil {
+				stream, err = client.OpenFile(ctx, path)
+			} else {
+				stream, err = os.Open(path)
+			}
+			if err != nil {
+				return nil, err
+			}
+			defer stream.Close()
+			data, err := io.ReadAll(io.LimitReader(stream, maxTextBytes))
 			if err != nil {
 				return nil, err
 			}

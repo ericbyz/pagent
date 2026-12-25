@@ -1,5 +1,31 @@
 # 媒体模型层：现状、修复路径与统一管理待办
 
+## 2026-12-25 更新 · 运行依赖与模型分开验收
+
+31 上已通过管理页下载模型。旧版只检查脚本、Python 和 FFmpeg 的存在，缺少 OpenCV 时仍允许整批启动。新版在 `media_gate.runtime` 中记录隔离 Python 实际导入依赖的结果。成功缓存 10 分钟，失败缓存 30 秒。这个检查不替代使用真实模型做推理。
+
+31 使用 Linux x86_64 与 CPython 3.10。媒体组件复用 `/opt/pagent-embed/runtime` 的 NumPy 和 ONNX Runtime。已实测的 10 个额外 wheel 的版本与散列见 [依赖清单](../scripts/media-linux-x86_64-cp310.txt)。在项目根目录校验已有离线包可执行以下命令。
+
+```sh
+python -m pip download --no-index --find-links build/media/wheels \
+  --require-hashes --no-deps --only-binary=:all: \
+  --platform manylinux2014_x86_64 --python-version 3.10 --implementation cp --abi cp310 \
+  --dest build/media/wheels -r scripts/media-linux-x86_64-cp310.txt
+```
+
+在匹配架构的构建机上，使用同一清单和 `pip install --no-index --find-links build/media/wheels --require-hashes --no-deps --only-binary=:all: --target build/media-stage/runtime -r scripts/media-linux-x86_64-cp310.txt` 装入全新暂存目录。将 `scripts/local_media.py` 放在 runtime 的同级目录。勿将 Windows 或其他 Python 版本编译的动态库直接复制到 NAS。
+
+管理员发布时将已校验的暂存目录放在只允许管理员写入的位置。先以 pagent 账号在该目录执行下列两项检查。样图使用不含隐私信息、含已知文字的测试图。确认实际返回了对应文字后再切换到 `/opt/pagent-media/`。保留旧组件以便回退，不修改用户文件或模型的权限。
+
+```sh
+/usr/bin/python3 -IB -c 'import os,sys; sys.path[:0]=[os.path.abspath("runtime"),"/opt/pagent-embed/runtime"]; import cv2,numpy,onnxruntime,rapidocr_onnxruntime,sherpa_onnx'
+PAGENT_MEDIA_MODELS=/usr/local/pagent/data/media PAGENT_STRUCTURED=1 /usr/bin/python3 -IB local_media.py image test.png
+```
+
+发布后从已授权的资料库对一个小目录开启本地媒体识别。依次核对识别文字、关键词搜索、重复任务复用和失败数。未更改的历史成功项应跳过。完整流程见[资料库改版方案](library-redesign.md)。
+
+---
+
 > 2026-12-24。由「媒体识别全部报组件缺失」与「对话模型删除不生效」两个反馈触发。
 
 ## 1. 「组件缺失」是真缺还是假缺

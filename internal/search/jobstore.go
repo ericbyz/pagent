@@ -84,6 +84,14 @@ func (ix *Indexer) beginJob(paths []string, opts MediaOptions) (*jobTracker, boo
 // SubmitReindex starts a tracked reindex and returns its job id (used by
 // POST /api/jobs).
 func (ix *Indexer) SubmitReindex(paths []string, opts MediaOptions) (string, error) {
+	ix.submitMu.Lock()
+	defer ix.submitMu.Unlock()
+	if ix.jobStore == nil {
+		return "", errors.New("job store not available")
+	}
+	if err := ix.validateSelection(paths, opts); err != nil {
+		return "", err
+	}
 	ix.mu.Lock()
 	running := ix.running.Load()
 	ix.mu.Unlock()
@@ -98,6 +106,7 @@ func (ix *Indexer) SubmitReindex(paths []string, opts MediaOptions) (string, err
 		return tr.id, errors.New("已有相同范围的索引任务在排队或运行中")
 	}
 	if err := ix.startWith(context.Background(), paths, true, opts, tr); err != nil {
+		tr.finish(context.Background(), err)
 		return tr.id, err
 	}
 	return tr.id, nil
@@ -189,6 +198,8 @@ func (t *jobTracker) log(what string, err error) {
 // remaining items. Safe to call at every boot; runs resume in the
 // background like user-triggered scans. Returns resumed job count.
 func (ix *Indexer) ResumeInterrupted() int {
+	ix.submitMu.Lock()
+	defer ix.submitMu.Unlock()
 	if ix.jobStore == nil {
 		return 0
 	}
@@ -213,12 +224,16 @@ func (ix *Indexer) ResumeInterrupted() int {
 			ix.jobStore.Fail(j.ID, "resume: unreadable payload")
 			continue
 		}
+		opts := MediaOptions{Enabled: p.Media, LowCPU: p.LowCPU, Refresh: p.Refresh}
+		if err := ix.validateSelection(p.Paths, opts); err != nil {
+			ix.jobStore.Fail(j.ID, err.Error())
+			continue
+		}
 		claimed, err := ix.jobStore.ClaimJobByID(j.ID, "resume", 2*time.Minute)
 		if err != nil {
 			continue // someone else took it / no longer resumable
 		}
 		tr := &jobTracker{ix: ix, store: ix.jobStore, id: claimed.ID, lease: 2 * time.Minute}
-		opts := MediaOptions{Enabled: p.Media, LowCPU: p.LowCPU, Refresh: p.Refresh}
 		if err := ix.startWith(context.Background(), p.Paths, true, opts, tr); err != nil {
 			// start refused (busy etc.) — give the job back
 			ix.jobStore.Requeue(j.ID)

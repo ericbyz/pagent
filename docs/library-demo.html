@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>资料库 · Pagent 交互原型</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#192f29;font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif;background:#f5f7f5}
+button,input,select{font:inherit;color:inherit}button,select{cursor:pointer}button{border:1px solid #d8e2dc;background:white;border-radius:8px;padding:7px 13px;font-weight:550}button:hover{background:#ebf4ef}
+:focus-visible{outline:3px solid #59ae93;outline-offset:2px}button:disabled{opacity:.55;cursor:default}
+h1,h2,h3,p{margin:0}h1{font-size:26px}h2{font-size:17px}h3{font-size:14px}small,.muted{font-size:13px;color:#62736a}svg{width:18px;height:18px;vertical-align:middle;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+header,.line,.tools,.filters,.search,.row,.task,.meta{display:flex;align-items:center;gap:12px}header{background:#142d25;color:white;min-height:58px;padding:10px 4vw}header strong{font-size:20px;letter-spacing:-.5px}header button{background:transparent;border-color:#517164;color:white;font-size:13px;padding:5px 12px}header button:hover{background:#345348}
+.brand{display:grid;place-items:center;background:#b4e9cb;color:#142d25;border-radius:8px;width:30px;height:30px}.grow{flex:1}.demo{color:#b7cebf;font-size:13px}
+main{margin:auto;padding:32px 4vw;max-width:1500px}.tools{margin-bottom:22px}.crumb{color:#506b5c;font-size:13px;padding-left:7px}
+.primary{background:#17664f;color:white;border-color:#17664f}.primary:hover{background:#10513e}
+.search{background:white;border:1px solid #b9cec3;border-radius:12px;padding:9px 12px 9px 18px;box-shadow:0 3px 6px #234b3510}.search svg{color:#17664f;width:22px;height:22px}.search input{font-size:16px;flex:1;border:0;min-width:0;padding:5px;background:transparent}.search input:focus{outline:none}.search:focus-within{border-color:#17664f}.search select{padding:6px 12px;border:0;border-left:1px solid #dae2de;background:white}
+.task{margin:18px 0 24px;border:1px solid #ead9b9;background:#fffbef;border-radius:10px;padding:14px 18px;gap:14px;color:#714817}.task.good{background:#e9f6ee;border-color:#b4deca;color:#175941}.task p{font-size:13px}.task svg{width:21px;height:21px;flex-shrink:0}.task button{border-color:#ddceb1}
+.grid{display:grid;grid-template-columns:minmax(0,1.72fr) minmax(320px,1fr);gap:18px;align-items:start}.sheet,dialog{border:1px solid #dce5df;background:white;border-radius:13px;overflow:hidden}
+.filters{padding:8px 16px 0;gap:20px;overflow:auto;border-bottom:1px solid #dce5df}.filters button{border:0;border-bottom:3px solid transparent;border-radius:0;white-space:nowrap;padding:11px 1px;font-size:13px;color:#607568}.filters .active{border-color:#17664f;color:#17664f}.filters span{opacity:.8;font-size:12px;margin-left:4px}
+.row{width:100%;text-align:left;border:0;border-radius:0;border-bottom:1px solid #e8eee9;padding:17px 18px;min-height:78px}.row:last-child{border:0}.row.chosen{box-shadow:inset 3px 0 #17664f;background:#eff7f3}.file{background:#e3eee9;color:#17664f;border-radius:9px;padding:9px;display:grid;place-items:center}.file svg{width:21px;height:21px}.row .grow{min-width:0}.row strong,.row small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.row small{font-weight:400;margin-top:4px}
+.pill{display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:500;background:#e5f4ec;color:#166049;padding:4px 8px;border-radius:6px;white-space:nowrap}.pill.warn{background:#fff0d6;color:#925813}.pill.plain{background:#f0f3f1;color:#58675e}
+.pad{padding:21px}.meta{margin-top:4px;word-break:break-all}.preview{padding:22px 24px;background:#eef2ef;margin-top:18px;border-radius:8px;display:grid;place-items:center;min-height:210px}
+.paper{box-shadow:0 5px 12px #1c302d20;background:#fffefa;width:142px;height:184px;transform:rotate(-3deg);padding:19px 16px;color:#6e7874;font-size:9px;position:relative}
+.paper:before{content:"";display:block;width:45%;height:5px;background:#425147;margin-bottom:14px}.paper i{display:block;height:35px;background:repeating-linear-gradient(#a8aea9 0 1px,transparent 1px 6px);margin:10px 0}.paper b{position:absolute;bottom:12px;right:14px;font-weight:400}
+.detail .filters{padding-left:0}.info{margin-top:16px;line-height:1.8;overflow-wrap:anywhere}.info p,.info button{margin-top:9px}.info p{color:#536760}.empty{text-align:center;padding:52px 18px;color:#607568}
+dialog{width:min(440px,92vw);padding:24px;color:inherit}dialog::backdrop{background:#0e221e61}dialog p{margin:12px 0}dialog .line{margin-top:22px;justify-content:flex-end}progress{accent-color:#17664f;width:100%}footer{margin:20px 0;color:#607568;font-size:12px}#back{display:none}
+@media(max-width:870px){.grid{display:block}.detail{display:none}.reading .detail{display:block}.reading .results{display:none}.reading #back{display:inline-block;margin-bottom:12px}.task{flex-wrap:wrap}.task .grow{min-width:60%}.task button{margin-left:33px}.filters{gap:15px}.tools{flex-wrap:wrap;gap:6px}.crumb{order:3;width:100%;padding:0}main{padding:20px 3vw}.demo{max-width:40vw}header{gap:8px}.search{gap:5px;padding:8px}.search input{font-size:14px}.search select{max-width:94px;padding-left:7px}.row{padding:15px 12px;gap:9px}.row .file{padding:7px}.row .pill{font-size:11px}.pad{padding:16px}.row strong{font-size:13px}}
+</style></head>
+<body>
+<svg style="display:none" aria-hidden="true"><symbol id="layers" viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></symbol><symbol id="img" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="m4 18 6-6 4 4 3-3 4 4"/><circle cx="15" cy="8" r="1.5"/></symbol><symbol id="alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 4v-.5"/></symbol><symbol id="check" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol></svg>
+<header><div class="brand"><svg><use href="#layers"/></svg></div><strong>pagent</strong><div class="grow"></div><span class="demo">交互原型 · 示例数据</span><button id="reset">重置演示</button></header>
+<main>
+<div class="tools"><h1>资料库</h1><span class="crumb">TestAI　 /　 images</span><div class="grow"></div><button id="manage">目录与权限</button><button class="primary" id="jobs">处理任务</button></div>
+<div class="search"><svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg><input type="search" id="query" aria-label="搜索" placeholder="搜索文件名或识别内容"><select id="mode" aria-label="搜索范围"><option>全部来源</option><option>文件名</option><option>识别内容</option></select></div>
+<div class="task" id="notice" role="status"></div>
+<div class="grid" id="grid">
+<section class="sheet results"><div class="filters" id="filter"></div><div id="files"></div></section>
+<section class="sheet pad detail"><button id="back">← 返回列表</button><div id="detail"></div></section></div>
+<footer>仅用 6 条示例演示从发现故障到找回图片的流程。缩略图和文字均为示意，操作不会连接 NAS 或修改任何文件。</footer>
+</main>
+<dialog id="dialog" aria-labelledby="title"><h2 id="title"></h2><div id="desc"></div><div class="line"><button id="cancel">关闭</button><button class="primary" id="action"></button></div></dialog>
+<script>
+const $=id=>document.getElementById(id),icon=id=>'<svg aria-hidden="true"><use href="#'+id+'"/></svg>'
+let selected=0,filter=0,tab=0,runtime=false,timer=0,running=false
+const samples=[
+ ['8071_093.3B.tif','docs','季度归档记录　收件编号 8071。请将附件与本季度的设备清单一起归档。'],
+ ['设备清单.png','docvqa','设备清单　网络存储设备两台，交换机一台。'],
+ ['会议纪要.tif','docs','本季度项目会议纪要。验收时间调整到本月最后一个工作日。'],
+ ['送货单.jpg','docvqa','送货单　交货日期为本月十五日，附签收明细。'],
+ ['空白页.png','docs',''],
+ ['采购申请表.jpg','docvqa','采购申请表　申请部门为信息中心。']
+]
+const states=['bad','ok','bad','ok','empty','new'],initial=states.slice()
+function ask(title,desc,action,fn){
+ $('title').textContent=title;$('desc').innerHTML=desc;$('action').textContent=action||'';$('action').hidden=!action
+ $('action').onclick=()=>{$('dialog').close();fn()};$('dialog').showModal()
+}
+function go(target){
+ let ids=target==null?states.map((s,i)=>s==='bad'?i:-1).filter(i=>i>=0):[target]
+ if(!runtime){
+ ask('本地识别组件未就绪','<p>图片识别 · OpenCV 加载失败</p><p>模型文件已就绪。管理员修复本机运行依赖后即可重试，无需重新下载模型。</p><small>此处模拟管理员完成修复并重新检测。</small>','模拟修复并复检',()=>{runtime=true;render();go(target)})
+ return
+ }
+ ask(target==null?'重试失败的 '+ids.length+' 张图片':'只识别此文件','<p>'+ids.map(i=>samples[i][0]).join('<br>')+'</p><small>在 NAS 本地处理，原件保持不变。成功后可按图片中的文字搜索。</small>','开始识别',()=>{
+ running=true
+ ids.forEach(i=>states[i]='run');render()
+ timer=setInterval(()=>{const i=ids.shift();states[i]='ok';if(!ids.length){clearInterval(timer);running=false}render()},950)
+ })
+}
+function showJobs(){
+ const bad=states.filter(s=>s==='bad').length
+ if(running){ask('识别进行中','<p>正在处理 '+states.filter(s=>s==='run').length+' 项。关闭此窗口将继续处理。</p>');return}
+ if(bad){go(null);return}
+ ask('任务记录','<p>最近的识别任务已完成。</p><p>识别成功 '+states.filter(s=>s==='ok').length+' 项，空结果 1 项，失败 0 项。</p><small>未安排识别的文件可从详情单独加入。</small>')
+}
+function render(){
+ const count=s=>states.filter(k=>k===s).length, bad=count('bad'),ok=count('ok'), busy=count('run')
+ const notice=$('notice')
+ notice.className='task'+(!bad?' good':'')
+ const headline=busy?'正在识别 '+busy+' 项':bad?bad+' 张图片识别失败':'所有失败项均已恢复'
+ const note=busy?'可以继续搜索和浏览文件。':bad?(runtime?'组件已恢复，可单独重试或批量处理。':'本机缺少图片识别组件。其他文件仍可正常查找。'):'现在可按识别内容搜索。试试输入“季度归档”。'
+ notice.innerHTML=icon(bad?'alert':'check')+'<div class="grow"><strong>'+headline+'</strong><p>'+note+'</p></div><button id="fix">'+(bad?'查看原因与重试':'查看任务')+'</button>'
+ $('fix').onclick=showJobs
+ const counts=[states.length,ok,states.length-ok,bad]
+ $('filter').innerHTML=['全部','内容可搜','仅文件名','需处理'].map((n,i)=>'<button aria-pressed="'+(filter===i)+'" class="'+(filter===i?'active':'')+'" data-filter="'+i+'">'+n+'<span>'+counts[i]+'</span></button>').join('')
+ let q=$('query').value.trim().toLowerCase(),mode=$('mode').selectedIndex,rows=[]
+ const badges={bad:'识别失败',new:'未识别',ok:'内容可搜',empty:'无文字',run:'识别中'}
+ const pill=s=>'<span class="pill '+(s==='ok'?'':s==='bad'?'warn':'plain')+'">'+badges[s]+'</span>'
+ samples.forEach(([name,dir,body],i)=>{
+ const s=states[i],hit=q&&s==='ok'&&mode!==1&&body.toLowerCase().includes(q)
+ if(q&&!hit&&(mode===2||!name.toLowerCase().includes(q)))return
+ if(![true,s==='ok',s!=='ok',s==='bad'][filter])return
+ rows.push(i)
+ })
+ if(!rows.includes(selected)){selected=rows[0];tab=0}
+ $('files').innerHTML=rows.map(i=>{
+ const [name,dir,body]=samples[i],s=states[i]
+ const sub=q&&s==='ok'&&mode!==1&&body.toLowerCase().includes(q)?'图片文字 · '+body:dir+'　/　'+(s==='ok'?'图片文字与文件名':'仅文件名可搜索')
+ return '<button class="row '+(i===selected?'chosen':'')+'" data-row="'+i+'"><span class="file">'+icon('img')+'</span><span class="grow"><strong>'+name+'</strong><small>'+sub+'</small></span>'+pill(s)+'</button>'
+ }).join('')||'<div class="empty">当前范围没有匹配项<br><button id="all">清除搜索和筛选</button></div>'
+ if(selected===undefined){$('detail').innerHTML='<p class="muted">选择文件查看详情</p>';$('grid').classList.remove('reading');return}
+ const [name,dir,body]=samples[selected],s=states[selected]
+ const titles={bad:'上次识别失败',ok:'图片文字 · OCR',new:'尚未安排识别',empty:'已识别，没有可提取的文字',run:'正在本机识别'}
+ const desc={bad:runtime?'本地组件已恢复，现在可以重新识别。':'运行依赖未就绪，文件名搜索仍然可用。',ok:body,new:'可单独加入本地识别任务。',empty:'处理成功。此文件可按名称搜索。',run:'完成后此处会自动显示识别内容。'}
+ const info=tab===0?'<h3>'+titles[s]+'</h3><p>'+desc[s]+'</p>'+(['bad','new'].includes(s)?'<button class="primary" id="single" '+(running?'disabled':'')+'>'+(runtime?'只处理此文件':'检查本地组件')+'</button>':''):tab===1?'<h3>最近处理</h3><p>文件名索引 · 已完成<br>图片文字 · '+badges[s]+'<br>当前运行依赖 · '+(runtime?'已就绪':'缺少 OpenCV')+'</p>':'<h3>当前用户权限</h3><p>共享目录 · TestAI<br>文件读取 · 允许<br>识别方式 · 仅本机处理</p>'
+ $('detail').innerHTML='<div class="line"><h2 class="grow">'+name+'</h2>'+pill(s)+'</div><small class="meta">/Volume1/TestAI/images/'+dir+'/</small><div class="preview"><div class="paper">'+(s==='empty'?'':'DOCUMENT　/　0'+(selected+1)+'<i></i><i></i>')+'<b>原件示意</b></div></div><div class="filters">'+['识别内容','处理记录','权限'].map((n,i)=>'<button class="'+(tab===i?'active':'')+'" data-tab="'+i+'">'+n+'</button>').join('')+'</div><div class="info">'+info+'</div>'
+ if($('single'))$('single').onclick=()=>go(selected)
+}
+function clear(){filter=0;tab=0;$('query').value='';$('mode').selectedIndex=0;$('grid').classList.remove('reading');render()}
+$('reset').onclick=()=>{clearInterval(timer);states.splice(0,states.length,...initial);selected=0;runtime=running=false;clear()}
+$('manage').onclick=()=>ask('目录与权限','<p>已授权共享目录　TestAI</p><p>本次处理范围　images 及其子目录</p><small>从系统继承权限。修改目录选择后，任务与搜索将重新检查访问范围。</small>')
+$('cancel').onclick=()=>$('dialog').close();$('jobs').onclick=showJobs
+$('back').onclick=()=>$('grid').classList.remove('reading')
+$('query').oninput=$('mode').onchange=()=>{$('grid').classList.remove('reading');render()}
+$('grid').onclick=e=>{
+ const el=e.target.closest('button');if(!el)return
+ if(el.id==='all')clear()
+ if(el.dataset.row!=null){selected=+el.dataset.row;tab=0;$('grid').classList.add('reading');render()}
+ if(el.dataset.filter!=null){filter=+el.dataset.filter;render()}
+ if(el.dataset.tab!=null){tab=+el.dataset.tab;render()}
+}
+render()
+</script></body></html>

@@ -65,6 +65,14 @@ const activeRoot = ref("");
 const picker = ref<InstanceType<typeof PModal>>();
 const previewDialog = ref<InstanceType<typeof PModal>>();
 const showIndex = ref(false);
+const indexPanel = ref<InstanceType<typeof LibraryIndex>>();
+function prepareRecognition(path: string) {
+  const parent = path.slice(0, path.lastIndexOf("/"));
+  if (!parent || indexRunning.value || !indexPanel.value?.mediaReady) return;
+  showIndex.value = true;
+  indexPanel.value.prepare([parent], true);
+  previewDialog.value?.close();
+}
 const indexRunning = ref(false);
 const modelReady = ref<boolean | null>(null);
 const countsReady = ref(false);
@@ -263,7 +271,6 @@ async function loadFiles(refreshCounts = false) {
     }
     total.value = data.total ?? files.value.length;
     roots.value = data.roots ?? [];
-    if (data.last_error) listError.value = data.last_error;
     if (files.value.length === 0 && page.value > 1) {
       page.value = Math.min(page.value - 1, pageCount.value); // shrank below this page
       void loadFiles();
@@ -483,7 +490,7 @@ onUnmounted(() => {
         </div>
       </PModal>
 
-      <LibraryIndex :expanded="showIndex" :roots="activeRoot ? [activeRoot] : roots"
+      <LibraryIndex ref="indexPanel" :expanded="showIndex" :roots="activeRoot ? [activeRoot] : roots"
         @refresh="refreshLibrary" @shares="openPicker" @status="(running, ready) => { indexRunning = running; modelReady = ready }" />
 
       <section ref="browserPanel" class="surface file-list" :aria-label="t('libTitle')" :aria-busy="listLoading || searching">
@@ -572,9 +579,10 @@ onUnmounted(() => {
             <p class="hint">{{ t("indexedExcerpt") }}</p>
             <textarea class="field preview-text" :value="excerpt" readonly :aria-label="preview.name" />
           </template>
-          <p v-else-if="previewError" class="notice" data-error="true" role="alert">{{ previewError }}</p>
+          <p v-else-if="previewError" class="notice" :data-error="previewError !== t('mediaEmpty') || undefined" role="status">{{ previewError }}</p>
           <p v-else-if="previewLoading" class="empty-state" role="status">…</p>
           <textarea v-else class="field preview-text" :value="previewText" readonly :aria-label="preview.name" spellcheck="false"></textarea>
+          <button v-if="previewError && isMedia(preview.path) && !indexRunning && indexPanel?.mediaReady && previewError !== t('mediaEmpty')" class="ghost outline" @click="prepareRecognition(preview.path)">{{ t("libPrepareMedia") }}</button>
         </template>
       </PModal>
     </div>

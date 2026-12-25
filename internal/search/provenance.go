@@ -183,7 +183,7 @@ func mediaProfiles() map[string]string {
 	}
 	worker := "v1;" + stamp(filepath.Base(media.WorkerPath))
 	speech := stamp("model.int8.onnx", "tokens.txt")
-	vision := stamp("mobilenet.onnx", "labels.txt")
+	vision := stamp("mobilenet.onnx", "labels.txt", "config.json")
 	ocr := stamp(v4+"ch_PP-OCRv4_det_infer.onnx", v4+"ch_PP-OCRv4_rec_infer.onnx", v4+"ch_ppocr_mobile_v2.0_cls_infer.onnx")
 	imageOCR := stamp("ocr/rec.onnx", "ocr/det.onnx", "ocr/keys.txt")
 	if imageOCR == "" {

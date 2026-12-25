@@ -29,7 +29,8 @@ def load_labels():
         return labels.read_text(encoding="utf8").splitlines()
     config = Path(model_path("config.json"))
     if config.is_file():
-        return list(json.loads(config.read_text(encoding="utf8"))["id2label"].values())
+        mapping = json.loads(config.read_text(encoding="utf8"))["id2label"]
+        return [mapping[str(i)] for i in range(len(mapping))]
     return []
 THREADS = 1 if os.getenv("PAGENT_MEDIA_LOW_CPU") == "1" else 2
 os.environ.update(OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS=str(THREADS),
@@ -108,7 +109,8 @@ def vision(path, video, duration):
     # rapidocr_onnxruntime defaults, exactly as before for the root layout
     has_v6 = (ROOT / "ocr" / "rec.onnx").is_file() or (
         FALLBACK is not None and (FALLBACK / "ocr" / "rec.onnx").is_file())
-    if not video and has_v6:
+    if not video and has_v6 and all(Path(model_path("ocr", part)).is_file()
+                                  for part in ("det.onnx", "keys.txt")):
         models = {"det_model_path": model_path("ocr", "det.onnx"),
                   "rec_model_path": model_path("ocr", "rec.onnx"),
                   "rec_keys_path": model_path("ocr", "keys.txt")}
@@ -116,9 +118,12 @@ def vision(path, video, duration):
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = THREADS
     opts.inter_op_num_threads = 1
-    model = ort.InferenceSession(model_path("mobilenet.onnx"), opts,
-                                 providers=["CPUExecutionProvider"])
-    labels = load_labels()
+    model = None
+    if Path(model_path("mobilenet.onnx")).is_file():
+        labels = load_labels()
+        if labels:
+            model = ort.InferenceSession(model_path("mobilenet.onnx"), opts,
+                                         providers=["CPUExecutionProvider"])
     seen = set()
     interval = max(30, math.ceil(duration / 24))
     frames = range(0, max(1, math.ceil(duration)), interval)
@@ -145,13 +150,16 @@ def vision(path, video, duration):
             record({"task": "ocr", "start": start, "text": text[:6000],
                     "confidence": round(sum(row[2] for row in keep) / len(keep), 3)})
             yield f"[{tag}文字] {text[:6000]}"
+        if model is None:
+            progress(stage, i + 1, len(frames))
+            continue
         rgb = cv2.resize(image, (224, 224))[:, :, ::-1] / 255.
         rgb = (rgb - [0.485, 0.456, 0.406]) / [0.229, 0.224, 0.225]
         tensor = rgb.transpose(2, 0, 1)[None].astype(np.float32)
         scores = model.run(None, {model.get_inputs()[0].name: tensor})[0].flatten()
         probs = np.exp(scores - scores.max())
         probs /= probs.sum()
-        order = probs.argsort()[-3:][::-1]
+        order = probs[:len(labels)].argsort()[-3:][::-1]
         names = [labels[i] for i in order if probs[i] >= 0.12]
         progress(stage, i + 1, len(frames))
         if names and tuple(names) not in seen:

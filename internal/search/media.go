@@ -2,11 +2,14 @@ package search
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ericbyz/pagent/internal/media"
@@ -35,21 +38,53 @@ type MediaGate struct {
 	FFmpeg  bool `json:"ffmpeg"`
 	FFProbe bool `json:"ffprobe"`
 	Python  bool `json:"python"`
+	Runtime bool `json:"runtime"`
 }
 
-func (g MediaGate) OK() bool { return g.Worker && g.FFmpeg && g.FFProbe && g.Python }
+func (g MediaGate) OK() bool { return g.Worker && g.FFmpeg && g.FFProbe && g.Python && g.Runtime }
+
+// Import the actual native extensions under the worker's isolated Python.
+// Status is polled frequently. Cache successful probes and retry failures
+// after repair without restarting the NAS.
+var runtimeProbe struct {
+	sync.Mutex
+	validUntil time.Time
+	ok         bool
+}
+
+func runtimeReady() bool {
+	runtimeProbe.Lock()
+	defer runtimeProbe.Unlock()
+	if time.Now().Before(runtimeProbe.validUntil) {
+		return runtimeProbe.ok
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/usr/bin/python3", "-IB", "-c",
+		"import sys; sys.path[:0] = ['/opt/pagent-media/runtime', '/opt/pagent-embed/runtime']; import cv2, numpy, onnxruntime, rapidocr_onnxruntime, sherpa_onnx")
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "LC_ALL=C.UTF-8", "OPENBLAS_NUM_THREADS=1", "OMP_NUM_THREADS=1"}
+	runtimeProbe.ok = cmd.Run() == nil
+	ttl := 30 * time.Second
+	if runtimeProbe.ok {
+		ttl = 10 * time.Minute
+	}
+	runtimeProbe.validUntil = time.Now().Add(ttl)
+	return runtimeProbe.ok
+}
 
 func mediaGate() MediaGate {
 	stat := func(path string) bool {
 		info, err := os.Stat(path)
 		return err == nil && info.Mode().IsRegular()
 	}
-	return MediaGate{
+	gate := MediaGate{
 		Worker:  stat(media.WorkerPath),
 		FFmpeg:  stat("/usr/bin/ffmpeg"),
 		FFProbe: stat("/usr/bin/ffprobe"),
 		Python:  stat("/usr/bin/python3"),
 	}
+	gate.Runtime = gate.Worker && gate.Python && runtimeReady()
+	return gate
 }
 
 // Stage only one file, with a private name. The decoder never receives
@@ -133,10 +168,13 @@ func mediaModels() []MediaModel {
 	return out
 }
 
+var ErrMediaFailed = errors.New("上次媒体识别失败，文件仍可按名称查找。请检查媒体组件后重试。")
+var ErrNotIndexed = errors.New("文件未索引或不在当前资料库范围内")
+
 // MediaText is the original timed transcript, without embedding chunk overlap.
 func (ix *Indexer) MediaText(path string) (string, error) {
 	if !ix.Indexed(path) {
-		return "", errors.New("文件未索引")
+		return "", ErrNotIndexed
 	}
 	st, done, err := ix.openStore()
 	if err != nil {
@@ -145,5 +183,19 @@ func (ix *Indexer) MediaText(path string) (string, error) {
 	defer done()
 	var text string
 	err = st.db.QueryRow("SELECT text FROM media_text JOIN files USING(path,mtime) WHERE path=?", path).Scan(&text)
+	if errors.Is(err, sql.ErrNoRows) && ix.jobStore != nil {
+		// Only report the last media attempt for this tenant. Never return
+		// raw worker errors or unrelated historical file names to the UI.
+		var status string
+		historyErr := st.db.QueryRow(`SELECT i.status FROM ai_job_items i JOIN ai_jobs j USING(job_id)
+			WHERE i.item_key=? AND j.job_type=? AND json_extract(j.payload_json,'$.media')=1
+			ORDER BY i.updated_at DESC, i.rowid DESC LIMIT 1`, path, ReindexJobType).Scan(&status)
+		if historyErr == nil && status == "FAILED" {
+			return "", ErrMediaFailed
+		}
+		if historyErr != nil && !errors.Is(historyErr, sql.ErrNoRows) {
+			return "", historyErr
+		}
+	}
 	return text, err
 }

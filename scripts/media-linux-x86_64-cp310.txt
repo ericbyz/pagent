@@ -1,0 +1,12 @@
+# Linux x86_64, CPython 3.10. Use --no-deps with the pagent-embed runtime.
+# Pin the tested wheel builds. Source distributions are not supported.
+opencv-python-headless==4.10.0.84 --hash=sha256:377d08a7e48a1405b5e84afcbe4798464ce7ee17081c1c23619c8b398ff18295
+pillow==11.3.0 --hash=sha256:cc3e831b563b3114baac7ec2ee86819eb03caa1a2cef0b481a5675b59c4fe23b
+pyclipper==1.4.0 --hash=sha256:0a4d2736fb3c42e8eb1d38bf27a720d1015526c11e476bded55138a977c17d9d
+pyyaml==6.0.5 --hash=sha256:b8af7b47814023c0a0be0a7d33e1d33100c02d11a3adbd77c04eb9e1d25c32b6
+rapidocr-onnxruntime==1.4.4 --hash=sha256:971d7d5f223a7a808662229df1ef69893809d8457d834e6373d3854bc1782cbf
+shapely==2.0.6 --hash=sha256:b3304883bd82d44be1b27a9d17f1167fda8c7f5a02a897958d86c59ec69b705e
+sherpa-onnx==1.12.39 --hash=sha256:f3aee1156ab9d1ada901f655237d3a71f6e68382b834e3584520a11e02800ce7
+sherpa-onnx-core==1.12.39 --hash=sha256:977daafc7f9381f59154fd8f498be66df3fd2f72400c559071774c2ae3807686
+six==1.17.0 --hash=sha256:4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274
+tqdm==4.70.2 --hash=sha256:5420da0446299e28e4ffacbf567e78f76c304202c830ce2d8333284137ec592e
