@@ -79,16 +79,33 @@ def main() -> int:
     # qaq). Keep it empty for all-users visibility; the service still runs
     # as the dedicated user via the systemd unit.
 
-    # UI mode: .sock access (guide §8.3.2.2) — iframe + platform proxy route.
-    # The platform session gate applies there; pagent ships no own login.
-    if cfg.get("open_path") and not str(cfg.get("path", "")).startswith("/"):
-        err("open_path (port mode) is forbidden: port mode has no platform "
-            "authentication (guide §8.3.2.1). Use a portal path like "
-            f"'/{app_id}/' with the .sock mode, got {cfg.get('path')!r}")
-    if cfg.get("type") != "iframe":
-        err(f"type must be 'iframe' (.sock mode), got {cfg.get('type')!r}")
-    if cfg.get("path") != f"/{app_id}/":
-        err(f"path must be '/{app_id}/' in .sock mode, got {cfg.get('path')!r}")
+    # UI mode. Two supported shapes:
+    #
+    #   .sock mode (guide §8.3.2.2): type=iframe + path=/{app_id}/ — the app
+    #     opens as a portal window and traffic flows through the platform
+    #     proxy (/v2/proxy/{app}/), whose gateway session-gates and forwards
+    #     the §8.10 cookie pair.
+    #
+    #   open_path mode: open_path=true + path=http://${ip}:<port> — the app
+    #     opens as an independent browser tab straight at its own listener.
+    #     §8.3.2.1 forbids port mode for apps that rely on the PLATFORM's
+    #     session gate; pagent deliberately uses it for installs whose
+    #     gateway does not implement the §8.10 cookie passthrough (verified
+    #     on TOS 7.1.0610-beta / ly-31), because pagent's own authz layer
+    #     re-validates the TOS session on every /api request (authWrap) and
+    #     TOS cookies are host-scoped, so the direct port still requires a
+    #     valid TOS session.
+    if cfg.get("open_path"):
+        expected = f"http://${{ip}}:{UI_PORT}"
+        if cfg.get("type") is not None:
+            err(f"open_path mode must not carry type (got {cfg.get('type')!r})")
+        if cfg.get("path") != expected:
+            err(f"open_path mode expects path {expected!r}, got {cfg.get('path')!r}")
+    else:
+        if cfg.get("type") != "iframe":
+            err(f"type must be 'iframe' (.sock mode), got {cfg.get('type')!r}")
+        if cfg.get("path") != f"/{app_id}/":
+            err(f"path must be '/{app_id}/' in .sock mode, got {cfg.get('path')!r}")
     if not os.path.exists("web/dist/index.html"):
         err("web/dist/index.html missing — run `npm run build` in web/ before validating")
     if not os.path.exists(f"nginx/{app_id}.conf"):
