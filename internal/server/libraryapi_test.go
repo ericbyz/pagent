@@ -56,8 +56,8 @@ func nasfsToRoots(in []config.FSRoot) []nasfs.Root {
 	return out
 }
 
-func TestLibraryRootsNoSession(t *testing.T) {
-	// a caller whose TOS session cannot be validated gets 401 from the
+func TestLibraryRootsTOSUnavailable(t *testing.T) {
+	// a caller whose TOS session cannot be validated gets 503 from the
 	// auth middleware itself (Phase C: no stored-account fallback; TOS
 	// unreachable is fail-closed, never "empty list")
 	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
@@ -69,8 +69,8 @@ func TestLibraryRootsNoSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Errorf("unvalidatable session: status = %d, want 401", resp.StatusCode)
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("unvalidatable session: status = %d, want 503", resp.StatusCode)
 	}
 }
 

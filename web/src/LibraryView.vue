@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
 
-import { API_BASE, request } from "./api";
+import { getApiBase, request } from "./api";
 import { t } from "./i18n";
 import CopyText from "./CopyText.vue";
 import LibraryIndex from "./LibraryIndex.vue";
@@ -155,7 +155,7 @@ function fmtTime(sec: number) {
 }
 
 function downloadUrl(path: string) {
-  return API_BASE + "/api/fs/download?path=" + encodeURIComponent(path);
+  return getApiBase() + "/api/fs/download?path=" + encodeURIComponent(path);
 }
 
 function openPicker() {

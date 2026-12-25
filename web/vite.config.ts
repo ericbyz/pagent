@@ -16,6 +16,12 @@ export default defineConfig({
     // serve with PAGENT_DEV_USER=dev): the dev proxy mirrors the platform
     // routes so the same API_BASE works in both worlds.
     proxy: {
+      // /pagent/api is the production API base (the app serves everything
+      // under its portal path); dev mirrors it to the local host.
+      "/pagent/api": {
+        target: "http://127.0.0.1:18260",
+        rewrite: (p) => p.replace(/^\/pagent/, ""),
+      },
       "/v2/proxy/pagent/api": {
         target: "http://127.0.0.1:18260",
         rewrite: (p) => p.replace(/^\/v2\/proxy\/pagent/, ""),

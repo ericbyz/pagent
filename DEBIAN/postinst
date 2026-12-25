@@ -57,6 +57,17 @@ case "$1" in
         if [ -n "$2" ]; then
             echo "${APPID}: upgrading from version $2"
         fi
+        # Some TOS open_path installs register only a static /pagent/ page.
+        # Install the app-specific TCP gateway if the platform did not.
+        route=/etc/nginx/conf.d/pagent.conf
+        if grep -q '^PAGENT_SOCK=off$' "$APP_DIR/pagent.env" &&
+           [ -d /etc/nginx/conf.d ] && [ ! -e "$route" ] && [ ! -L "$route" ]; then
+            cp "$APP_DIR/nginx/pagent.conf" "$route"
+            if ! nginx -t || ! nginx -s reload; then
+                rm -f "$route"
+                echo "pagent: portal unavailable, check nginx configuration" >&2
+            fi
+        fi
         systemctl daemon-reload 2>/dev/null || true
         systemctl enable "pagent.service" 2>/dev/null || true
         # an active service must actually reload the new binary on upgrade;

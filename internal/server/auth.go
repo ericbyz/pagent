@@ -44,7 +44,7 @@ func sameHost(origin, host string) bool {
 func (s *Server) authWrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
-		if p == "/api/health" || p == "/api/auth" {
+		if p == "/api/health" {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -52,6 +52,7 @@ func (s *Server) authWrap(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r) // SPA shell
 			return
 		}
+		w.Header().Set("Cache-Control", "no-store")
 		principal, sub, ok := s.authenticate(w, r)
 		if !ok {
 			return
@@ -70,7 +71,7 @@ func (s *Server) authWrap(next http.Handler) http.Handler {
 // authenticate resolves the request principal: bridge token (scoped,
 // belongs to a live pi child) or the TOS session the browser presents.
 // On success it reports the principal name and — for humans — the Subject.
-// Failure has already written the response (401/403).
+// On failure the response has already been written.
 func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (string, *authz.Subject, bool) {
 	// 1. bridge token, scoped — carries its owner so handlers resolve the
 	// right tenant (authz Phase C)
@@ -86,22 +87,32 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (string, *
 	// 2. TOS session → Subject (admin, or a user the platform authorized
 	// for this app — the control-panel per-user grant)
 	if ck := r.Header.Get("Cookie"); ck != "" {
-		if sub, err := s.authz.TOS.Identify(ck, r.Header.Get("X-Csrf-Token")); err == nil {
-			if !sub.Admin && !s.authz.TOS.AppAccess(ck, r.Header.Get("X-Csrf-Token"), "pagent") {
-				writeJSON(w, http.StatusForbidden, map[string]any{
-					"error":  "forbidden",
-					"reason": "app_not_authorized",
-					"user":   sub.Identity(),
-				})
-				return "", nil, false
+		csrf := r.Header.Get("X-Csrf-Token")
+		sub, allowed, err := s.authz.TOS.Authorize(ck, csrf, "pagent")
+		if err == nil {
+			if allowed {
+				return authz.UserPrincipal, sub, true
 			}
-			return authz.UserPrincipal, sub, true
+			writeJSON(w, http.StatusForbidden, map[string]any{
+				"error":  "forbidden",
+				"reason": "app_not_authorized",
+				"user":   sub.Identity(),
+			})
+			return "", nil, false
+		}
+		if err == authz.ErrUnavailable {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "TOS validation unavailable"})
+			return "", nil, false
 		}
 	}
 	// 3. development identity: only on loopback and only when explicitly
 	// enabled via the environment (never set on deployed units).
 	if dev := devSubject(r); dev != nil {
 		return authz.UserPrincipal, dev, true
+	}
+	if r.URL.Path == "/api/auth" && r.Method == http.MethodGet {
+		writeJSON(w, http.StatusOK, map[string]bool{"authenticated": false})
+		return "", nil, false
 	}
 	writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 	return "", nil, false
@@ -126,26 +137,8 @@ func devSubject(r *http.Request) *authz.Subject {
 	return &authz.Subject{Name: name, Role: 0, Admin: true}
 }
 
-// handleGetAuth reports the identity surface for the UI (no secrets):
-// {authenticated:false} when no valid session, else the resolved user.
+// handleGetAuth uses the same session and app grant as protected routes.
 func (s *Server) handleGetAuth(w http.ResponseWriter, r *http.Request) {
-	if ck := r.Header.Get("Cookie"); ck != "" {
-		if sub, err := s.authz.TOS.Identify(ck, r.Header.Get("X-Csrf-Token")); err == nil {
-			writeJSON(w, http.StatusOK, map[string]any{
-				"authenticated": true,
-				"user":          sub.Identity(),
-			})
-			return
-		}
-	}
-	if dev := devSubject(r); dev != nil {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"authenticated": true,
-			"user":          dev.Identity(),
-		})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"authenticated": false,
-	})
+	sub := authz.SubjectFrom(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "user": sub.Identity()})
 }

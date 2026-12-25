@@ -46,8 +46,9 @@ func NewTOSValidator() *TOSValidator {
 	}
 }
 
-// ErrUnauthorized is returned when the cookie header is structurally bad or
-// TOS rejects it (not logged in / TOS unreachable). Callers map it to 401.
+// Session rejection and TOS outages must lead to different recovery actions.
+var ErrUnavailable = errors.New("TOS validation unavailable")
+
 var ErrUnauthorized = errors.New("tos session invalid")
 
 // Identify resolves the request's TOS cookie header into a Subject:
@@ -79,14 +80,11 @@ func (v *TOSValidator) Identify(cookieHeader string, csrfHeader string) (*Subjec
 		base = v.Base()
 	}
 	base = strings.TrimSpace(base)
-	if base == "" {
-		return nil, ErrUnauthorized
-	}
-	if _, err := url.Parse(base); err != nil {
-		return nil, ErrUnauthorized
+	if u, err := url.Parse(base); err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return nil, ErrUnavailable
 	}
 
-	sum := sha256.Sum256([]byte(cookieHeader))
+	sum := sha256.Sum256([]byte(base + "|" + cookieHeader))
 	key := hex.EncodeToString(sum[:])
 	now := time.Now()
 	v.mu.Lock()
@@ -105,17 +103,16 @@ func (v *TOSValidator) Identify(cookieHeader string, csrfHeader string) (*Subjec
 	}
 	v.mu.Unlock()
 
-	sub := v.identify(base, cookieHeader)
+	sub, err := v.identify(base, cookieHeader)
+	if err != nil && !errors.Is(err, ErrUnauthorized) {
+		return nil, err // never cache a temporary outage as a logged-out session
+	}
 
 	v.mu.Lock()
 	if len(v.cache) > tosCacheMax {
 		v.cache = map[string]tosCacheEntry{}
 	}
-	if sub == nil {
-		v.cache[key] = tosCacheEntry{sub: nil, at: now}
-	} else {
-		v.cache[key] = tosCacheEntry{sub: sub, at: now}
-	}
+	v.cache[key] = tosCacheEntry{sub: sub, at: now}
 	v.mu.Unlock()
 	if sub == nil {
 		return nil, ErrUnauthorized
@@ -123,44 +120,45 @@ func (v *TOSValidator) Identify(cookieHeader string, csrfHeader string) (*Subjec
 	return sub, nil
 }
 
-// identify performs the actual TOS round trip; nil on any failure
-// (fail-closed: TOS unreachable is a rejection, never a fallback).
-func (v *TOSValidator) identify(base, cookieHeader string) *Subject {
+func sessionError(err error) error {
+	if errors.Is(err, tosbridge.ErrSessionExpired) {
+		return ErrUnauthorized
+	}
+	return ErrUnavailable
+}
+
+func (v *TOSValidator) identify(base, cookieHeader string) (*Subject, error) {
 	c, err := tosbridge.NewCookieClient(base, cookieHeader)
 	if err != nil {
-		return nil
+		return nil, ErrUnauthorized
 	}
 	raw, err := c.Get("/v2/desktop/init")
 	if err != nil {
-		return nil
+		return nil, sessionError(err)
 	}
 	var envelope struct {
 		Login *bool `json:"is_login"`
-		Code  json.RawMessage
 		Data  struct {
 			TosUser  string `json:"tosuser"`
-			UserRole int    `json:"user_role"`
+			UserRole *int   `json:"user_role"`
+			Role     string `json:"role"`
 		}
 	}
 	if json.Unmarshal(raw, &envelope) != nil {
-		return nil
-	}
-	if envelope.Login != nil && !*envelope.Login {
-		return nil
-	}
-	if string(envelope.Code) == "false" {
-		return nil
+		return nil, ErrUnavailable
 	}
 	name := strings.TrimSpace(envelope.Data.TosUser)
-	if name == "" {
-		return nil
+	if name == "" || (envelope.Login != nil && !*envelope.Login) {
+		return nil, ErrUnauthorized
 	}
-	return &Subject{
-		Name:   name,
-		Role:   envelope.Data.UserRole,
-		Admin:  envelope.Data.UserRole == 0,
-		Cookie: cookieHeader,
+	// Older TOS uses numeric 0, newer TOS also exposes the root group.
+	// Missing numeric fields must never confer administrator rights.
+	role := -1
+	if envelope.Data.UserRole != nil {
+		role = *envelope.Data.UserRole
 	}
+	admin := role == 0 || strings.EqualFold(strings.TrimSpace(envelope.Data.Role), "root")
+	return &Subject{Name: name, Role: role, Admin: admin, Cookie: cookieHeader}, nil
 }
 
 type accessCacheEntry struct {
@@ -168,22 +166,30 @@ type accessCacheEntry struct {
 	at    time.Time
 }
 
-// AppAccess reports whether the session's user is authorized for appID on
-// the platform (control-panel per-user grants; admins always pass — the
-// /validate semantics). Cached 60s positive / 15s negative per cookie hash.
-func (v *TOSValidator) AppAccess(cookieHeader, csrfHeader, appID string) bool {
-	if sub, err := v.Identify(cookieHeader, csrfHeader); err == nil && sub.Admin {
-		return true
+// Authorize checks application access only after validating the session.
+// An authenticated user without a grant is distinct from a failed check.
+func (v *TOSValidator) Authorize(cookieHeader, csrfHeader, appID string) (*Subject, bool, error) {
+	sub, err := v.Identify(cookieHeader, csrfHeader)
+	if err != nil {
+		return nil, false, err
 	}
+	if sub.Admin {
+		return sub, true, nil
+	}
+	allowed, err := v.appAccess(cookieHeader, appID)
+	return sub, allowed, err
+}
+
+func (v *TOSValidator) appAccess(cookieHeader, appID string) (bool, error) {
 	base := ""
 	if v.Base != nil {
 		base = v.Base()
 	}
 	base = strings.TrimSpace(base)
 	if base == "" {
-		return false
+		return false, ErrUnavailable
 	}
-	sum := sha256.Sum256([]byte(appID + "|" + cookieHeader))
+	sum := sha256.Sum256([]byte(base + "|" + appID + "|" + cookieHeader))
 	key := hex.EncodeToString(sum[:])
 	now := time.Now()
 	v.mu.Lock()
@@ -194,23 +200,24 @@ func (v *TOSValidator) AppAccess(cookieHeader, csrfHeader, appID string) bool {
 		}
 		if now.Sub(e.at) < ttl {
 			v.mu.Unlock()
-			return e.allow
+			return e.allow, nil
 		}
 	}
 	v.mu.Unlock()
 
-	allow := false
-	if c, err := tosbridge.NewCookieClient(base, cookieHeader); err == nil {
-		if raw, err := c.Get("/v2/app/check_access/" + appID); err == nil {
-			var envelope struct {
-				Code json.RawMessage
-				Data *bool
-			}
-			if json.Unmarshal(raw, &envelope) == nil && string(envelope.Code) != "false" && envelope.Data != nil {
-				allow = *envelope.Data
-			}
-		}
+	c, err := tosbridge.NewCookieClient(base, cookieHeader)
+	if err != nil {
+		return false, ErrUnauthorized
 	}
+	raw, err := c.Get("/v2/app/check_access/" + appID)
+	if err != nil {
+		return false, sessionError(err)
+	}
+	var envelope struct{ Data *bool }
+	if json.Unmarshal(raw, &envelope) != nil || envelope.Data == nil {
+		return false, ErrUnavailable
+	}
+	allow := *envelope.Data
 
 	v.mu.Lock()
 	if len(v.access) > tosCacheMax {
@@ -218,7 +225,7 @@ func (v *TOSValidator) AppAccess(cookieHeader, csrfHeader, appID string) bool {
 	}
 	v.access[key] = accessCacheEntry{allow: allow, at: now}
 	v.mu.Unlock()
-	return allow
+	return allow, nil
 }
 
 // parseCookieHeader splits a raw Cookie header into a name→value map

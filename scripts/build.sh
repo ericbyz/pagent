@@ -137,7 +137,11 @@ build_platform() {
     # .sock access mode (guide §8.3.2.2): nginx include + webui.bz2 archive.
     # The platform copies nginx/<app>.conf to conf.d on App Center installs;
     # webui.bz2 is the fallback page source the platform can serve itself.
-    install -m 644 nginx/pagent.conf "${staging}/usr/local/${APP_ID}/nginx/pagent.conf"
+    local route=nginx/pagent.conf
+    if grep -q '^PAGENT_SOCK=off$' pagent.env; then
+        route=nginx/pagent-tcp.conf
+    fi
+    install -m 644 "$route" "${staging}/usr/local/${APP_ID}/nginx/pagent.conf"
     echo "  webui.bz2 (tar -cj of web/dist)"
     tar -cjf "${staging}/usr/local/${APP_ID}/webui.bz2" -C web/dist .
 

@@ -2,7 +2,7 @@
 // (persisted locally and on the host so the agent speaks the same language),
 // or "auto", which follows the browser language.
 import { reactive } from "vue";
-import { API_BASE } from "./api";
+import { request } from "./api";
 
 type Dict = Record<string, string>;
 
@@ -20,6 +20,7 @@ const zh: Dict = {
   model: "模型",
   online: "在线",
   offline: "离线",
+  connectionFailed: "暂时无法连接 pagent 或 TOS，请检查网络和服务状态后重试。",
   connecting: "连接中",
   renameTitle: "重命名会话",
   deleteTitle: "删除会话",
@@ -156,6 +157,7 @@ const en: Dict = {
   model: "Model",
   online: "Online",
   offline: "Offline",
+  connectionFailed: "Cannot reach pagent or TOS. Check the network and services, then retry.",
   connecting: "Connecting",
   renameTitle: "Rename conversation",
   deleteTitle: "Delete conversation",
@@ -302,7 +304,7 @@ export async function setLocale(pref: string) {
   document.documentElement.lang = i18n.resolved;
   try { localStorage.setItem("pagent-locale", pref); } catch { /* private mode */ }
   try {
-    await fetch(API_BASE + "/api/ui-prefs", {
+    await request("/api/ui-prefs", {
       method: "PUT",
       headers: { "Content-Type": "application/json", "X-Pagent-Client": "web" },
       body: JSON.stringify({ locale: pref }),
@@ -316,7 +318,7 @@ export async function initI18n() {
   try { pref = localStorage.getItem("pagent-locale") ?? ""; } catch { /* */ }
   if (!pref) {
     try {
-      const resp = await fetch(API_BASE + "/api/ui-prefs");
+      const resp = await request("/api/ui-prefs");
       if (resp.ok) pref = (await resp.json()).locale ?? "";
     } catch { /* offline */ }
   }

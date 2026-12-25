@@ -1,3 +1,5 @@
+import { apiHeaders } from "./api";
+
 /** Fetch-based SSE (authz Phase C / platform .sock mode): the platform
  * proxy channel requires an X-Csrf-Token header on API calls (guide §8.10),
  * which native EventSource cannot send — so chat events ride a fetch body
@@ -27,17 +29,8 @@ export class SSEStream {
 
   private async loop(): Promise<void> {
     try {
-      const headers: Record<string, string> = {
-        "X-Pagent-Client": "web",
-        Accept: "text/event-stream",
-        "Cache-Control": "no-cache",
-      };
-      const prefix = "X-Csrf-Token=";
-      for (const item of document.cookie.split(";")) {
-        const trimmed = item.trim();
-        if (trimmed.startsWith(prefix)) headers["X-Csrf-Token"] = trimmed.slice(prefix.length);
-      }
-      if (this.lastId) headers["Last-Event-ID"] = this.lastId;
+      const headers = apiHeaders({ Accept: "text/event-stream", "Cache-Control": "no-cache" });
+      if (this.lastId) headers.set("Last-Event-ID", this.lastId);
       const resp = await fetch(this.url, {
         headers,
         credentials: "include",
@@ -48,7 +41,7 @@ export class SSEStream {
         if (!this.closed) this.h.onError?.(401);
         return;
       }
-      if (!resp.ok || !resp.body) {
+      if (!resp.ok || !resp.body || !resp.headers.get("Content-Type")?.startsWith("text/event-stream")) {
         if (!this.closed) this.h.onError?.(resp.status);
         return;
       }

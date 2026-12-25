@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 
 import { chat, clearChat, handleEvent, loadHistory, addUserMessage } from "./chat";
 import { initI18n, t } from "./i18n";
-import { API_BASE, jsonRequest, request, setForbiddenHandler, setUnauthorizedHandler } from "./api";
+import { getApiBase, initApiBase, tosLoginUrl, jsonRequest, request, setForbiddenHandler, setUnauthorizedHandler } from "./api";
 import { SSEStream } from "./sse";
 import brand from "../../images/icons/pagent.svg";
 import SkillsView from "./SkillsView.vue";
@@ -100,7 +100,7 @@ restoreUiPrefs();
 
 async function refreshConfigured() {
   try {
-    const resp = await fetch(API_BASE + "/api/models");
+    const resp = await request("/api/models");
     const cfg = await resp.json();
     notConfigured.value = !cfg.configured;
     providers.value = (cfg.providers ?? []) as Provider[];
@@ -118,7 +118,7 @@ async function refreshAvailableModels() {
   // secondary: whatever the live session reports
   let fromPi: string[] = [];
   try {
-    const resp = await fetch(API_BASE + "/api/chat/models");
+    const resp = await request("/api/chat/models");
     if (resp.ok) {
       const data = await resp.json();
       const list: any[] = Array.isArray(data) ? data : (data.models ?? []);
@@ -150,7 +150,7 @@ const MODE_HINT = computed(() => ({
 }));
 async function loadPolicy() {
   try {
-    const resp = await fetch(API_BASE + "/api/policy");
+    const resp = await request("/api/policy");
     if (!resp.ok) return;
     const p = await resp.json();
     if (p.preset) policyMode.value = p.preset;
@@ -190,61 +190,46 @@ async function scrollBottom() {
 }
 
 // ---- identity (authz Phase C: there is no pagent login — access is the
-// TOS session itself. This layer only appears when the server answers 401
-// (not logged into TOS / session expired) or 403 (not authorized).) ----
-const authNeeded = ref(false); // 401: TOS session missing/expired
-const authForbidden = ref(false); // 403: logged in but not authorized
-const authUser = ref<{ name?: string; admin?: boolean } | null>(null);
-
-async function checkAuth(): Promise<boolean> {
-  authForbidden.value = false;
-  try {
-    const meta = await fetch(API_BASE + "/api/auth", { credentials: "include" }).then((r) => r.json());
-    const probe = await fetch(API_BASE + "/api/chat/sessions", { credentials: "include" });
-    if (probe.status === 403) {
-      // logged into TOS but not authorized for this app (guide §8.9: 403
-      // must stop all rendering, never fall back to the login flow)
-      const body = await probe.json().catch(() => null);
-      handleForbidden(body?.user ?? null);
-      return false;
-    }
-    authNeeded.value = probe.status === 401;
-    if (!authNeeded.value) authUser.value = meta.user ?? null;
-    return !authNeeded.value;
-  } catch {
-    authNeeded.value = true; // offline: show the layer rather than a dead UI
-    return false;
-  }
-}
-
-function tosLoginUrl(): string {
-  // the platform login page; when we are the top window, going there is the
-  // documented 401 path. Inside the TOS desktop iframe we never navigate —
-  // the desktop owns the session.
-  return "/tos/?id=pagent#/";
-}
+// TOS session itself. Keep private views unmounted until access is confirmed.) ----
+const authState = ref<"pending" | "login" | "forbidden" | "offline" | "ready">("pending");
+const authUser = ref<{ name?: string } | null>(null);
 const inIframe = window.self !== window.top;
-function reloadPage(): void {
-  window.location.reload();
+const loginUrl = tosLoginUrl(window.location);
+
+function stopSession() {
+  window.clearTimeout(reconnect);
+  es?.close();
+  chat.connected = false;
+  clearChat();
+  sessions.value = [];
 }
 
 function handleUnauthorized() {
-  authNeeded.value = true;
-  authForbidden.value = false;
+  stopSession();
+  authState.value = "login";
 }
 function handleForbidden(user: { name?: string } | null) {
-  authForbidden.value = true;
-  authNeeded.value = false;
+  stopSession();
+  authState.value = "forbidden";
   authUser.value = user;
+}
+// Reload on retry, including after switching TOS accounts. This also clears
+// all component state and restarts history loading and the event stream.
+function retryAuth() {
+  window.location.reload();
+}
+function resumeAfterLogin() {
+  if (authState.value === "login") retryAuth();
 }
 setUnauthorizedHandler(handleUnauthorized);
 setForbiddenHandler(handleForbidden);
 
 function connect() {
+  if (authState.value !== "ready") return;
   window.clearTimeout(reconnect);
   es?.close();
   chat.connected = false;
-  es = new SSEStream(API_BASE + "/api/chat/events", {
+  es = new SSEStream(getApiBase() + "/api/chat/events", {
     onOpen: () => {
       chat.connected = true;
       void refreshAvailableModels();
@@ -252,6 +237,10 @@ function connect() {
     },
     onError: (status) => {
       chat.connected = false;
+      if (status === 403) {
+        handleForbidden(null);
+        return;
+      }
       if (status === 401) {
         handleUnauthorized();
         return;
@@ -341,7 +330,7 @@ async function newChat() {
 
 async function loadSessions() {
   try {
-    const resp = await fetch(API_BASE + "/api/chat/sessions");
+    const resp = await request("/api/chat/sessions");
     if (resp.ok) sessions.value = await resp.json();
   } catch { /* ignore */ }
 }
@@ -429,9 +418,13 @@ async function settingsChanged(section: string) {
 }
 
 onMounted(async () => {
+  window.addEventListener("focus", resumeAfterLogin);
+  const auth = await initApiBase();
+  authState.value = auth.state;
+  if (auth.state === "forbidden") authUser.value = auth.user ?? null;
+  if (auth.state !== "ready") return;
   void initI18n();
   void loadPolicy();
-  if (!(await checkAuth())) return;
   await refreshConfigured();
   if (!notConfigured.value) await loadHistory();
   connect();
@@ -439,13 +432,36 @@ onMounted(async () => {
   void scrollBottom();
 });
 onBeforeUnmount(() => {
+  window.removeEventListener("focus", resumeAfterLogin);
   es?.close();
   window.clearTimeout(reconnect);
 });
 </script>
 
 <template>
-  <div class="app" :data-page="tab">
+  <div v-if="authState !== 'ready'" class="auth-layer" role="dialog" aria-modal="true">
+    <div class="auth-card">
+      <img :src="brand" alt="" class="auth-icon" />
+      <h2 v-if="authState === 'pending'">{{ t("connecting") }}</h2>
+      <template v-else-if="authState === 'login'">
+        <h2>{{ t("needTosLogin") }}</h2>
+        <p class="auth-hint">{{ inIframe ? t("needTosLoginIframe") : t("needTosLoginTop") }}</p>
+      </template>
+      <template v-else-if="authState === 'forbidden'">
+        <h2>{{ t("notAuthorized") }}</h2>
+        <p class="auth-hint">{{ authUser?.name ? t("notAuthorizedAs").replace("{name}", authUser.name) : t("notAuthorizedHint") }}</p>
+      </template>
+      <template v-else>
+        <h2>{{ t("offline") }}</h2>
+        <p class="auth-hint">{{ t("connectionFailed") }}</p>
+      </template>
+      <div v-if="authState !== 'pending'" class="auth-actions">
+        <a v-if="authState === 'login' && !inIframe" class="primary" :href="loginUrl" target="_blank" rel="noopener">{{ t("goTosLogin") }}</a>
+        <button type="button" class="ghost outline" @click="retryAuth">{{ t("retryAuth") }}</button>
+      </div>
+    </div>
+  </div>
+  <div v-else class="app" :data-page="tab">
     <aside class="sidebar">
       <div class="side-head">
         <span class="brand-mark"><img :src="brand" width="24" height="24" alt="" /></span>
@@ -492,32 +508,6 @@ onBeforeUnmount(() => {
           <span class="conn" :data-on="chat.connected" role="status">{{ chat.connected ? t("online") : notConfigured === null ? t("connecting") : t("offline") }}</span>
         </div>
       </header>
-
-      <div v-if="authNeeded" class="auth-layer" role="dialog" aria-modal="true">
-        <div class="auth-card">
-          <img :src="brand" alt="" class="auth-icon" />
-          <h2>{{ t("needTosLogin") }}</h2>
-          <p class="auth-hint">{{ inIframe ? t("needTosLoginIframe") : t("needTosLoginTop") }}</p>
-          <div class="auth-actions">
-            <button type="button" class="primary" @click="checkAuth()">{{ t("retryAuth") }}</button>
-            <a v-if="!inIframe" class="ghost outline" :href="tosLoginUrl()">{{ t("goTosLogin") }}</a>
-            <button type="button" class="ghost outline" @click="reloadPage()">{{ t("reloadPage") }}</button>
-          </div>
-        </div>
-      </div>
-
-      <div v-if="authForbidden" class="auth-layer" role="dialog" aria-modal="true">
-        <div class="auth-card">
-          <img :src="brand" alt="" class="auth-icon" />
-          <h2>{{ t("notAuthorized") }}</h2>
-          <p class="auth-hint">
-            {{ authUser?.name ? t("notAuthorizedAs").replace("{name}", authUser.name) : t("notAuthorizedHint") }}
-          </p>
-          <div class="auth-actions">
-            <button type="button" class="primary" @click="checkAuth()">{{ t("retryAuth") }}</button>
-          </div>
-        </div>
-      </div>
 
       <PDialogHost />
 

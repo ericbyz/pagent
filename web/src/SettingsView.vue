@@ -3,7 +3,7 @@ import MediaProgress from "./MediaProgress.vue";
 const lowCPU = ref(localStorage.getItem("pagent.media.lowCPU") === "1");
 watch(lowCPU, value => localStorage.setItem("pagent.media.lowCPU", value ? "1" : "0"));
 import { computed, onMounted, ref, watch } from "vue";
-import { API_BASE, jsonRequest, request } from "./api";
+import { jsonRequest, request } from "./api";
 import { i18n, setLocale } from "./i18n";
 import PSelect from "./pSelect.vue";
 import PToggle from "./pToggle.vue";
@@ -168,7 +168,7 @@ function toggleEdit(i: number) {
 
 async function loadModels() {
   try {
-    const resp = await fetch(API_BASE + "/api/models");
+    const resp = await request("/api/models");
     if (!resp.ok) return;
     const cfg = await resp.json();
     list.value = ((cfg.providers ?? []) as Provider[]).map((p) => ({ ...p, api_key: "" }));
@@ -218,7 +218,7 @@ async function persistModels(feedback: string) {
 const tosUser = ref<{ name: string; admin: boolean } | null>(null);
 async function loadTOS() {
   try {
-    const resp = await fetch(API_BASE + "/api/auth");
+    const resp = await request("/api/auth");
     if (resp.ok) {
       const meta = await resp.json();
       if (meta.authenticated) tosUser.value = meta.user;
@@ -233,7 +233,7 @@ async function loadTOS() {
 const policyForm = ref({ preset: "balanced", allow: "", deny: "" });
 async function loadPolicy() {
   try {
-    const resp = await fetch(API_BASE + "/api/policy");
+    const resp = await request("/api/policy");
     if (!resp.ok) return;
     const p = await resp.json();
     policyForm.value.preset = p.preset ?? "balanced";
@@ -249,7 +249,7 @@ async function loadPolicy() {
 const versionInfo = ref<{ version: string; pi: string } | null>(null);
 async function loadVersion() {
   try {
-    const resp = await fetch(API_BASE + "/api/version");
+    const resp = await request("/api/version");
     if (resp.ok) versionInfo.value = await resp.json();
   } catch {
     /* ignore */

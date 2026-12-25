@@ -146,18 +146,21 @@ func New(cfg config.Config, logger *slog.Logger, assets fs.FS) *Server {
 }
 
 // Handler returns the fully wired handler, for tests and for custom servers.
-// It serves the user surface (platform proxy / portal route on the socket).
-// TerraSync-style portal path: the full app also serves under /pagent/ (page,
-// assets and API share the prefix) so portal-page and open_path deployments
-// need nothing from the gateway beyond a transparent forward of /pagent/*.
+// It serves the user surface under any of its portal prefixes (TerraSync-style
+// portal path /pagent/*, and the platform /v2/proxy/pagent/* channel whose
+// gateway may forward the prefix unstripped), plus the bare paths for dev,
+// bridge callbacks and direct LAN access.
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/pagent" {
+		switch {
+		case r.URL.Path == "/pagent":
 			http.Redirect(w, r, "/pagent/", http.StatusMovedPermanently)
 			return
-		}
-		if r.URL.Path == "/pagent/" || strings.HasPrefix(r.URL.Path, "/pagent/") {
+		case r.URL.Path == "/pagent/" || strings.HasPrefix(r.URL.Path, "/pagent/"):
 			http.StripPrefix("/pagent", s.handler).ServeHTTP(w, r)
+			return
+		case strings.HasPrefix(r.URL.Path, "/v2/proxy/pagent/"):
+			http.StripPrefix("/v2/proxy/pagent", s.handler).ServeHTTP(w, r)
 			return
 		}
 		s.handler.ServeHTTP(w, r)
@@ -341,6 +344,7 @@ func static(assets fs.FS) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		name := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
 		if name == "" || name == "." {
+			w.Header().Set("Cache-Control", "no-cache")
 			name = "index.html"
 		}
 		if _, err := fs.Stat(assets, name); err != nil {

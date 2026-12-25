@@ -17,7 +17,7 @@ import (
 type Subject struct {
 	Name  string `json:"name"`      // TOS username ("tosuser")
 	Role  int    `json:"role"`      // raw user_role from desktop/init (0 = admin)
-	Admin bool   `json:"admin"`     // Role == 0
+	Admin bool   `json:"admin"`     // Explicit numeric admin or TOS root group
 	Cookie string `json:"-"`        // raw TOS cookie header (delegation source)
 }
 

@@ -16,6 +16,8 @@ import (
 	"time"
 )
 
+var ErrSessionExpired = errors.New("TOS session expired")
+
 // Client is a TOS session reusing the browser's cookies, safe for one
 // request at a time (the bridge serializes tool calls anyway).
 type Client struct {
@@ -46,7 +48,9 @@ func NewCookieClient(base, cookieHeader string) (*Client, error) {
 	for _, part := range strings.Split(cookieHeader, ";") {
 		kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
 		if len(kv) == 2 && kv[0] != "" && kv[1] != "" {
-			c.cookies[kv[0]] = kv[1]
+			if _, exists := c.cookies[kv[0]]; !exists {
+				c.cookies[kv[0]] = kv[1]
+			}
 		}
 	}
 	// the session cookie name is fixed on TOS 7 (TMSESSNAME) but require
@@ -112,7 +116,7 @@ func (c *Client) getContext(ctx context.Context, path string) (json.RawMessage, 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.loggedIn {
-		return nil, errors.New("TOS session expired")
+		return nil, ErrSessionExpired
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.url(path), nil)
 	if err != nil {
@@ -123,7 +127,7 @@ func (c *Client) getContext(ctx context.Context, path string) (json.RawMessage, 
 		return nil, err
 	}
 	if resp.StatusCode == 401 || resp.StatusCode == 403 || isAuthFailure(raw) {
-		return nil, errors.New("TOS session expired")
+		return nil, ErrSessionExpired
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, errors.New("TOS GET " + req.URL.Path + ": HTTP " + itoa(resp.StatusCode))

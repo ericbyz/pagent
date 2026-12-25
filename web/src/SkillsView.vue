@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 
-import { API_BASE, request } from "./api";
+import { request } from "./api";
 import { confirmDialog } from "./dialog";
 import UiIcon from "./UiIcon.vue";
 
@@ -29,7 +29,7 @@ const filteredSkills = computed(() => {
 
 async function load() {
   try {
-    const meta = await fetch(API_BASE + "/api/auth", { credentials: "include" }).then((r) => r.json());
+    const meta = await request("/api/auth").then((r) => r.json());
     isAdmin.value = !!meta.user?.admin;
   } catch {
     /* identity unknown: hide the admin entry (fail closed) */

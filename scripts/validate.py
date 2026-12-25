@@ -130,6 +130,13 @@ def main() -> int:
         if re.search(r"@redirect_to_auth\b", nconf):
             err("nginx conf must use a unique named redirect (@redirect_to_auth_pagent), "
                 "not @redirect_to_auth (owned by CloudSync)")
+    if cfg.get("open_path"):
+        tcp = open("nginx/pagent-tcp.conf", encoding="utf-8").read()
+        for needle in ("location ^~ /pagent/", "location ^~ /v2/proxy/pagent/",
+                       f"proxy_pass http://127.0.0.1:{UI_PORT};", "proxy_buffering off;",
+                       "proxy_set_header Host $http_host;"):
+            if needle not in tcp:
+                err(f"nginx/pagent-tcp.conf: missing {needle!r}")
     if not os.path.exists("webui.bz2.stamp") and not os.path.exists("web/dist/index.html"):
         pass  # webui.bz2 itself is produced by build.sh from web/dist
     if f"webui" not in open("scripts/build.sh", encoding="utf-8").read():
@@ -165,10 +172,13 @@ def main() -> int:
         svc = open(svc_path, encoding="utf-8").read()
         for needle in (f"User={app_id}", "NoNewPrivileges=true", "ProtectSystem=strict",
                        f"ReadWritePaths=/usr/local/{app_id}/data", "ExecStart=/usr/local/pagent/bin/pagent serve",
-                       "mkdir -p /var/api", "PrivateTmp=false",
+                       "ExecStartPre=+/usr/local/pagent/bin/fixperms", "PrivateTmp=false",
                        "ReadWritePaths=/usr/local/pagent/data -/tmp/api"):
             if needle not in svc:
                 err(f"{svc_path}: missing {needle!r}")
+        fixperms = open("packaging-extras/fixperms.sh", encoding="utf-8").read()
+        if re.search(r"chown[^\n]* (?:/var|/tmp)/api\b", svc + fixperms):
+            err("pagent must not take ownership of the shared TOS API directory")
         if re.search(r"^Restart=", svc, re.M):
             err(f"{svc_path}: Restart= must be omitted (platform manages lifecycle)")
         if "MemoryDenyWriteExecute=true" in svc:
