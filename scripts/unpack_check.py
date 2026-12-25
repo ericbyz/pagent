@@ -169,7 +169,10 @@ def main() -> int:
         # port never appears in config.ini anymore. TOS 7.1 portal-page apps
         # (e.g. TerraSync) additionally set open_path=true: the app opens as
         # an independent full page while traffic still uses the .sock proxy.
-        if cfg.get("type") != "iframe" or cfg.get("path") != f"/{APP_ID}/":
+        if not cfg.get("open_path") and (cfg.get("type") != "iframe" or cfg.get("path") != f"/{APP_ID}/"):
+            # open_path port mode (http://${ip}:<port>) is the deliberate
+            # exception for gateways without §8.10 passthrough — the app's
+            # own authWrap still enforces the TOS session on every /api call
             return err(f"config.ini must be iframe .sock mode with path /{APP_ID}/: "
                        f"type={cfg.get('type')} path={cfg.get('path')} open_path={cfg.get('open_path')}")
         if f"./usr/local/{APP_ID}/nginx/{APP_ID}.conf" not in payloads:
