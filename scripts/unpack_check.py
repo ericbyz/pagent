@@ -166,8 +166,10 @@ def main() -> int:
         if cfg.get("id") != APP_ID:
             return err(f"config.ini id != {APP_ID}")
         # .sock access mode (Phase C): iframe + platform proxy route; the
-        # port never appears in config.ini anymore
-        if cfg.get("type") != "iframe" or cfg.get("path") != f"/{APP_ID}/" or cfg.get("open_path"):
+        # port never appears in config.ini anymore. TOS 7.1 portal-page apps
+        # (e.g. TerraSync) additionally set open_path=true: the app opens as
+        # an independent full page while traffic still uses the .sock proxy.
+        if cfg.get("type") != "iframe" or cfg.get("path") != f"/{APP_ID}/":
             return err(f"config.ini must be iframe .sock mode with path /{APP_ID}/: "
                        f"type={cfg.get('type')} path={cfg.get('path')} open_path={cfg.get('open_path')}")
         if f"./usr/local/{APP_ID}/nginx/{APP_ID}.conf" not in payloads:
