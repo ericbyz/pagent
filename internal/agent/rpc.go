@@ -787,6 +787,10 @@ func (m *Manager) Get() (*Session, error) {
 		WorkDir:     m.workDir,
 		HostURL:     m.hostURL,
 		AgentDir:    m.agentDir,
+		// the chat child's bridge token must carry its owner: tenantFromBridge
+		// rejects ownerless tokens, so without this every chat tool call dies
+		// with "unknown bridge token" (automations already set Owner)
+		Owner:       m.owner,
 		Model:       m.defaultModel,
 		DataDir:     m.dataDir,
 		Interactive: true,
