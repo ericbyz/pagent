@@ -424,6 +424,7 @@ onUnmounted(() => {
 <template>
   <div class="page-scroll">
     <div class="page-content library-page">
+      <div class="library-side">
       <div class="scope-bar">
         <label class="scope-select">
           <UiIcon name="files" />
@@ -492,6 +493,7 @@ onUnmounted(() => {
 
       <LibraryIndex ref="indexPanel" :expanded="showIndex" :roots="activeRoot ? [activeRoot] : roots"
         @refresh="refreshLibrary" @shares="openPicker" @status="(running, ready) => { indexRunning = running; modelReady = ready }" />
+      </div>
 
       <section ref="browserPanel" class="surface file-list" :aria-label="t('libTitle')" :aria-busy="listLoading || searching">
         <form class="lib-search" @submit.prevent="runSearch">
@@ -590,13 +592,14 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.library-page { display:grid; gap:1rem; grid-template-columns:minmax(0,1fr); container-type:inline-size; }
+.library-page { display:grid; gap:1rem; grid-template-columns:minmax(16rem, 20rem) minmax(0, 1fr); align-items:start; }
+.library-side { display:grid; gap:1rem; min-width:0; }
 .scope-bar, .actions, .lib-search { display:flex; align-items:center; gap:.6rem; }
 .scope-bar { justify-content:space-between; flex-wrap:wrap; }
-.scope-select { min-width:0; max-width:100%; position:relative; }
+.scope-select { min-width:0; max-width:100%; position:relative; flex:1 1 100%; }
 .scope-select .ui-icon { position:absolute; top:50%; left:.8rem; transform:translateY(-50%); color:var(--accent); pointer-events:none; }
 .scope-select select { max-width:100%; padding-left:2.45rem; font-weight:600; text-overflow:ellipsis; }
-.summary { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:.7rem; }
+.summary { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.5rem; }
 .stat { text-align:left; border:1px solid var(--border); border-radius:var(--radius); padding:.85rem 1rem; background:var(--bg); }
 .stat span { display:flex; align-items:center; gap:.5rem; color:var(--text-dim); font-size:.86rem; }
 .stat strong { display:block; font-size:clamp(1.25rem,2.6cqi,1.65rem); line-height:1.2; margin-top:.55rem; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
@@ -617,7 +620,7 @@ onUnmounted(() => {
 .hint { color: var(--text-dim); font-size: .8rem; margin: .5rem 0 0; }
 .list-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .65rem; padding: .8rem 1rem; }
 .section-title { margin: 0; font-size: 1rem; }
-.file-list { min-width: 0; overflow: hidden; }
+.file-list { min-width: 0; overflow: hidden; container-type: inline-size; }
 .picker { display: grid; gap: .55rem; }
 .picker-head { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; }
 .picker-head .search-field { flex: 1 1 14rem; min-width: 0; position: relative; }
@@ -696,5 +699,9 @@ onUnmounted(() => {
   .library-page { padding-block:1rem; gap:.7rem; }
   .actions { width:100%; }
   .actions > button { flex:1; }
+}
+@media (max-width:68rem) {
+  .library-page { grid-template-columns:minmax(0, 1fr); }
+  .summary { grid-template-columns:repeat(5,minmax(0,1fr)); gap:.7rem; }
 }
 </style>

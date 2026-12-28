@@ -657,7 +657,7 @@ onBeforeUnmount(() => {
 .conn::before { content: ""; width: .45rem; height: .45rem; border-radius: 50%; background: currentColor; }
 .conn[data-on="true"] { color: var(--accent); background: var(--accent-soft); }
 .session-error { margin: .65rem var(--page-gutter) 0; }
-.list { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 1.35rem; padding: 1.5rem var(--page-gutter); }
+.list { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 1.35rem; padding: 1.5rem var(--page-gutter); width: 100%; max-width: 46rem; margin-inline: auto; }
 .list > * { width: 100%; min-width: 0; }
 .list[data-empty="true"] { justify-content: safe center; }
 .empty { padding-block: 1rem; }
@@ -771,7 +771,7 @@ onBeforeUnmount(() => {
 .confirm-msg { overflow-wrap: anywhere; }
 .confirm-input .field { width: 100%; }
 .confirm-actions { flex-wrap: wrap; }
-.composer-wrap { flex: none; width: 100%; min-width: 0; padding: .55rem var(--page-gutter) .9rem; }
+.composer-wrap { flex: none; width: 100%; min-width: 0; max-width: 46rem; margin-inline: auto; padding: .55rem var(--page-gutter) .9rem; }
 .err-line { margin-bottom: .55rem; max-height: 7rem; overflow: auto; }
 .composer {
   display: flex; align-items: flex-end; gap: .6rem; padding: .55rem;
