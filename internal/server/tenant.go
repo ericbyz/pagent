@@ -42,6 +42,7 @@ type Tenant struct {
 	dir  string // dataDir/users/<name>
 	srv  *Server // global side (media submit, health)
 
+	skillsMu sync.Mutex // serialize changes to the skill layer with prompt submission
 	manager   *agent.Manager
 	modelPath string // global chat-provider config (admin-managed)
 	nas       *nasfs.Service
@@ -178,6 +179,7 @@ func newTenant(cfg config.Config, name string, logger *slog.Logger, importEmbed 
 	// render the current provider list so a freshly built tenant can chat
 	// immediately (handlePutModels keeps existing tenants in sync)
 	if model, err := modelcfg.Load(cfg.ModelPath); err == nil {
+		t.manager.SetDefaultModel(model.DefaultModelID())
 		if _, err := modelcfg.WritePiModels(userCfg.AgentDir, model); err != nil {
 			logger.Warn("tenant: pi models.json not written", "user", name, "err", err)
 		}

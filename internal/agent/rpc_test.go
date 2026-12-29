@@ -26,6 +26,7 @@ type fakePi struct {
 func newFakePi(t *testing.T) (*fakePi, io.Reader) {
 	stdinR, stdinW := io.Pipe()
 	stdoutR, stdoutW := io.Pipe()
+	t.Cleanup(func() { stdinW.Close(); stdoutW.Close() })
 	fp := &fakePi{in: stdinW, out: bufio.NewReader(stdinR), t: t, stdout: stdoutW}
 	go fp.serve()
 	return fp, stdoutR
@@ -152,5 +153,30 @@ func TestConcurrentRequests(t *testing.T) {
 		if err := <-errs; err != nil {
 			t.Fatalf("concurrent Request: %v", err)
 		}
+	}
+}
+
+func TestRestartClosesSubscribers(t *testing.T) {
+	s, _ := newTestSession(t)
+	early, detach := s.Subscribe()
+	defer detach()
+	go s.Close()
+	parallel, detachParallel := s.Subscribe()
+	defer detachParallel()
+	<-s.Done
+	late, detachLate := s.Subscribe()
+	defer detachLate()
+	for _, ch := range []<-chan []byte{early, parallel, late} {
+		select {
+		case _, open := <-ch:
+			if open {
+				t.Fatal("unexpected event")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("subscriber remained open after shutdown")
+		}
+	}
+	if _, err := s.Request(nil, "get_state", nil); err == nil {
+		t.Fatal("closed session accepted request")
 	}
 }

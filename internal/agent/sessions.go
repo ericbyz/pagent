@@ -29,6 +29,28 @@ type SessionInfo struct {
 	Current bool   `json:"current"`
 }
 
+// Pi persists the entire skill body in the first message. Keep instructions
+// and server paths out of generated session titles.
+func skillCommandTitle(text string) string {
+	rest, ok := strings.CutPrefix(text, "<skill name=\"")
+	if !ok {
+		return text
+	}
+	name, rest, ok := strings.Cut(rest, "\" location=\"")
+	if !ok || name == "" || strings.ContainsAny(name, " \n\"") {
+		return text
+	}
+	_, rest, ok = strings.Cut(rest, "\">\nReferences are relative to ")
+	if !ok {
+		return text
+	}
+	_, args, ok := strings.Cut(rest, "\n</skill>")
+	if !ok || (args != "" && !strings.HasPrefix(args, "\n\n")) {
+		return text
+	}
+	return strings.TrimSpace("/skill:" + name + " " + strings.TrimSpace(args))
+}
+
 type sessionHeader struct {
 	Type string `json:"type"`
 	ID   string `json:"id"`
@@ -100,7 +122,7 @@ func scanSession(path string) (SessionInfo, bool) {
 		if m.Type == "message" && m.Message.Role == "user" {
 			for _, c := range m.Message.Content {
 				if c.Type == "text" && strings.TrimSpace(c.Text) != "" {
-					t := strings.TrimSpace(c.Text)
+					t := skillCommandTitle(strings.TrimSpace(c.Text))
 					if runes := []rune(t); len(runes) > 60 {
 						t = string(runes[:60]) + "…" // by rune: byte cuts split CJK
 					}

@@ -17,6 +17,7 @@ import (
 
 // Info describes one discovered skill.
 type Info struct {
+	Market      bool   `json:"market,omitempty"`
 	Name        string `json:"name"`
 	Dir         string `json:"dir"` // absolute directory
 	Description string `json:"description"`
@@ -56,7 +57,7 @@ func scanLayer(dir string, builtin bool) []Info {
 	}
 	var out []Info
 	for _, e := range entries {
-		if !e.IsDir() {
+		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
 		skillDir := filepath.Join(dir, e.Name())
@@ -65,7 +66,7 @@ func scanLayer(dir string, builtin bool) []Info {
 			continue
 		}
 		name, desc := parseFrontMatter(string(data), e.Name())
-		out = append(out, Info{Name: name, Dir: skillDir, Description: desc, Builtin: builtin})
+		out = append(out, Info{Name: name, Dir: skillDir, Description: desc, Builtin: builtin, Market: !builtin && matchesMarket(name, data)})
 	}
 	return out
 }
@@ -94,8 +95,18 @@ func parseFrontMatter(md, fallback string) (string, string) {
 }
 
 func cutField(line, key string) (string, bool) {
-	if strings.HasPrefix(strings.TrimSpace(line), key) {
-		return strings.TrimPrefix(strings.TrimSpace(line), key), true
+	// Nested metadata (for example authors[].name) is not a skill ID.
+	if strings.HasPrefix(line, key) {
+		value := strings.TrimSpace(strings.TrimPrefix(line, key))
+		if len(value) >= 2 && value[0] == '\'' && value[len(value)-1] == '\'' {
+			value = strings.ReplaceAll(value[1:len(value)-1], "''", "'")
+		} else if strings.HasPrefix(value, "\"") {
+			var decoded string
+			if json.Unmarshal([]byte(value), &decoded) == nil {
+				value = decoded
+			}
+		}
+		return value, true
 	}
 	return "", false
 }

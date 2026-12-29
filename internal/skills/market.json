@@ -1,0 +1,101 @@
+[
+  {
+    "name": "meeting-minutes",
+    "title": "会议纪要",
+    "category": "办公协作",
+    "summary": "把零散会议记录整理成决议、负责人、截止日期和待办清单。",
+    "example": "整理 12 月 29 日的备份例会纪要。参会人小张和小李。小张负责周五前验证异地恢复，小李负责下周一前更新值班表。",
+    "repository": "github/awesome-copilot",
+    "revision": "a6405c5ab8117129833de10e0637aea54dabbc5f",
+    "folder": "skills/meeting-minutes",
+    "license": "MIT"
+  },
+  {
+    "name": "internal-comms",
+    "title": "团队周报",
+    "category": "办公协作",
+    "summary": "按进展、计划和问题整理周报，也能起草内部通知和常见问题。",
+    "example": "帮我写一份团队周报。本周完成相册迁移，下周做恢复演练，测试盘还未到货。",
+    "repository": "anthropics/skills",
+    "revision": "719bc4d770751e89b8937629f83a2f87bcdef070",
+    "folder": "skills/internal-comms",
+    "license": "Apache-2.0"
+  },
+  {
+    "name": "copy-editing",
+    "title": "文案润色",
+    "category": "写作编辑",
+    "summary": "找出冗余措辞和模糊表达，保留原意，逐条解释修改理由。",
+    "example": "请润色这段产品介绍，保留事实并说明改动。「我们的系统能够帮助您非常方便地将照片自动备份到家里的 NAS。」",
+    "repository": "coreyhaines31/marketingskills",
+    "revision": "52e78c716af775e50b80f72025413872aa0b09b5",
+    "folder": "skills/copy-editing",
+    "license": "MIT"
+  },
+  {
+    "name": "documentation-writer",
+    "title": "技术文档",
+    "category": "写作编辑",
+    "summary": "根据读者和目标，编写操作指南、教程、参考手册或原理说明。",
+    "example": "为第一次使用 NAS 的同事写一份从回收站恢复文件的操作指南。先问我缺少的信息。",
+    "repository": "github/awesome-copilot",
+    "revision": "a6405c5ab8117129833de10e0637aea54dabbc5f",
+    "folder": "skills/documentation-writer",
+    "license": "MIT"
+  },
+  {
+    "name": "to-questionnaire",
+    "title": "需求问卷",
+    "category": "办公协作",
+    "summary": "把待确认的需求转成一份可由同事填写的 Markdown 问卷。可能请求在工作区保存文件。",
+    "example": "请为运维同事设计一份问卷，确认共享盘容量、备份频率和恢复目标。先在对话中给我草稿。",
+    "repository": "mattpocock/skills",
+    "revision": "558baad362af1352fb24c7998d758ba15ed8d581",
+    "folder": "skills/productivity/to-questionnaire",
+    "license": "MIT"
+  },
+  {
+    "name": "frontend-design",
+    "title": "界面设计",
+    "category": "设计创意",
+    "summary": "梳理页面的布局、色彩和字体选择，给出具体的界面设计方案。",
+    "example": "为家庭 NAS 设计一个照片时间轴页面。请先描述布局、照片分组和交互方式。",
+    "repository": "anthropics/skills",
+    "revision": "719bc4d770751e89b8937629f83a2f87bcdef070",
+    "folder": "skills/frontend-design",
+    "license": "Apache-2.0"
+  },
+  {
+    "name": "mentoring-juniors",
+    "title": "编程辅导",
+    "category": "学习开发",
+    "summary": "通过提问和分步提示，帮助初学者理解代码和排查错误。",
+    "example": "我刚开始学 Python，为什么列表的第一个元素用 0 访问？请通过提问帮助我理解。",
+    "repository": "github/awesome-copilot",
+    "revision": "a6405c5ab8117129833de10e0637aea54dabbc5f",
+    "folder": "skills/mentoring-juniors",
+    "license": "MIT"
+  },
+  {
+    "name": "wait-what",
+    "title": "简明英文解释",
+    "category": "学习开发",
+    "summary": "给复杂的技术说明补上背景，用简明技术英语重新讲解。",
+    "example": "用简明英语重新解释这句话：快照通过写时复制保存文件系统在某一时刻的状态。",
+    "repository": "mattpocock/skills",
+    "revision": "558baad362af1352fb24c7998d758ba15ed8d581",
+    "folder": "skills/productivity/wait-what",
+    "license": "MIT"
+  },
+  {
+    "name": "brand-guidelines",
+    "title": "品牌视觉规范",
+    "category": "设计创意",
+    "summary": "参考 Anthropic 的品牌配色和字体规范，为报告或演示文稿提供排版建议。",
+    "example": "用 Anthropic 的视觉规范，为一页项目汇报推荐标题、正文和强调色的组合。",
+    "repository": "anthropics/skills",
+    "revision": "719bc4d770751e89b8937629f83a2f87bcdef070",
+    "folder": "skills/brand-guidelines",
+    "license": "Apache-2.0"
+  }
+]

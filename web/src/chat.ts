@@ -126,6 +126,13 @@ interface Part {
   input?: unknown;
 }
 
+// Pi expands /skill commands before echoing them and writing session history.
+// Keep the original command visible without duplicating its instructions.
+function displayPrompt(text: string) {
+  return text.replace(/^<skill name="([\w.-]+)" location="[^"\n]+">\nReferences are relative to [^\n]+\n\n[\s\S]*?\n<\/skill>(?:\n\n|$)/,
+    (block, name) => "/skill:" + name + (text.length > block.length ? " " : ""));
+}
+
 function contentParts(content: unknown): Part[] {
   if (typeof content === "string") return [{ type: "text", text: content }];
   return Array.isArray(content) ? content.filter(p => p && typeof p.type === "string") : [];
@@ -284,8 +291,8 @@ export function handleEvent(raw: string) {
       } else if (role === "user") {
         // echoed user message: dedupe against optimistic append
         const last = chat.messages[chat.messages.length - 1];
-        const text = contentParts(ev.message.content).map((p) => p.text ?? "").join("");
-        if (!last || last.role !== "user" || last.text !== text) {
+        const text = displayPrompt(contentParts(ev.message.content).map((p) => p.text ?? "").join(""));
+        if (!last || last.role !== "user" || last.text.replace(/^(\/skill:[\w.-]+)\s+/, "$1 ") !== text) {
           addUserMessage(text);
         }
       }
@@ -343,7 +350,7 @@ export async function loadHistory() {
         const message = assistantMessage(m.content);
         if (message.text || message.thinking || message.tools.length) messages.push(message);
       } else if (m?.role === "user") {
-        const text = contentParts(m.content).filter(p => p.type === "text").map(p => p.text).join("");
+        const text = displayPrompt(contentParts(m.content).filter(p => p.type === "text").map(p => p.text).join(""));
         if (text) messages.push({ role: "user", text, thinking: "", tools: [] });
       }
     }

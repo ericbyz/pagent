@@ -11,6 +11,7 @@ import SettingsView from "./SettingsView.vue";
 import LibraryView from "./LibraryView.vue";
 import AutomationsView from "./AutomationsView.vue";
 import ChatTurn from "./ChatTurn.vue";
+import ChatTranscript from "./ChatTranscript.vue";
 import PSelect from "./pSelect.vue";
 import PDialogHost from "./PDialogHost.vue";
 import { confirmDialog, promptDialog } from "./dialog";
@@ -42,7 +43,7 @@ const tab = ref<Tab>("chat");
 const input = ref("");
 const providers = ref<Provider[]>([]);
 const activeIdx = ref(0);
-const listEl = ref<HTMLElement | null>(null);
+const transcript = ref<InstanceType<typeof ChatTranscript> | null>(null);
 const composerEl = ref<HTMLTextAreaElement | null>(null);
 const notConfigured = ref<boolean | null>(null);
 const busySession = ref(false);
@@ -71,6 +72,17 @@ const chatEmpty = computed(() => !chat.messages.length && !chat.liveMessage && !
 function navigate(page: Tab, section = "appearance") {
   tab.value = page;
   if (page === "settings") settingsSection.value = section;
+}
+
+async function useSkill(name: string, example: string) {
+  if (chat.streaming || busySession.value) return;
+  const prefix = "/skill:" + name + " ";
+  const draft = input.value.replace(/^\/skill:[\w.-]+(?: |$)/, "");
+  input.value = prefix + (draft || example);
+  navigate("chat");
+  await nextTick();
+  composerEl.value?.focus();
+  if (!draft) composerEl.value?.setSelectionRange(prefix.length, input.value.length);
 }
 
 watch(tab, (page) => {
@@ -186,7 +198,7 @@ async function switchModel(model: string) {
 
 async function scrollBottom() {
   await nextTick();
-  listEl.value?.scrollTo({ top: listEl.value.scrollHeight });
+  transcript.value?.scrollBottom();
 }
 
 // ---- identity (authz Phase C: there is no pagent login — access is the
@@ -250,8 +262,7 @@ function connect() {
       }
     },
     onMessage: (data) => {
-      const list = listEl.value;
-      const nearEnd = !list || list.scrollHeight - list.scrollTop - list.clientHeight < 80;
+      const nearEnd = transcript.value?.nearEnd() ?? true;
       const wasStreaming = chat.streaming;
       handleEvent(data);
       if (nearEnd) void scrollBottom();
@@ -516,14 +527,14 @@ onBeforeUnmount(() => {
         <button class="icon-button" :aria-label="t('dismiss')" @click="sessionError = ''"><UiIcon name="close" /></button>
       </div>
 
-      <SkillsView v-if="tab === 'skills'" />
+      <SkillsView v-if="tab === 'skills'" @use="useSkill" />
       <AutomationsView v-else-if="tab === 'automations'" />
       <LibraryView v-else-if="tab === 'files'" />
 
       <SettingsView v-else-if="tab === 'settings'" :initial-section="settingsSection" @changed="settingsChanged" />
 
       <template v-else-if="tab === 'chat'">
-        <div ref="listEl" class="list" :data-empty="chatEmpty">
+        <ChatTranscript ref="transcript" :messages="chat.messages" :empty="chatEmpty">
           <div v-if="chatEmpty" class="empty">
             <div class="hero-mark"><img :src="brand" width="40" height="40" alt="" /></div>
             <h2>{{ t("emptyTitle") }}</h2>
@@ -563,7 +574,7 @@ onBeforeUnmount(() => {
           </div>
 
           <div v-if="chat.streaming" class="typing" role="status"><span></span><span></span><span></span><strong class="sr-only">{{ t("generating") }}</strong></div>
-        </div>
+        </ChatTranscript>
 
         <div class="composer-wrap">
           <div v-if="chat.providerError" class="notice err-line" data-error="true" role="alert">
@@ -637,7 +648,7 @@ onBeforeUnmount(() => {
 .session-action:hover { color: var(--nav-text); background: var(--nav-active); }
 .side-foot { padding-top: .55rem; border-top: 1px solid var(--nav-border); }
 
-.main { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.main { --chat-width: 58rem; --chat-gutter: max(2.25rem, var(--page-gutter)); flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .topbar {
   display: flex; align-items: center; gap: .7rem; flex: none; min-height: 4.25rem;
   padding: .55rem var(--page-gutter); border-bottom: 1px solid var(--border); background: var(--bg);
@@ -657,9 +668,6 @@ onBeforeUnmount(() => {
 .conn::before { content: ""; width: .45rem; height: .45rem; border-radius: 50%; background: currentColor; }
 .conn[data-on="true"] { color: var(--accent); background: var(--accent-soft); }
 .session-error { margin: .65rem var(--page-gutter) 0; }
-.list { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 1.35rem; padding: 1.5rem var(--page-gutter); width: 100%; max-width: 46rem; margin-inline: auto; }
-.list > * { width: 100%; min-width: 0; }
-.list[data-empty="true"] { justify-content: safe center; }
 .empty { padding-block: 1rem; }
 .hero-mark {
   width: 4rem; height: 4rem; margin-bottom: 1.2rem; border-radius: 1.1rem;
@@ -771,7 +779,7 @@ onBeforeUnmount(() => {
 .confirm-msg { overflow-wrap: anywhere; }
 .confirm-input .field { width: 100%; }
 .confirm-actions { flex-wrap: wrap; }
-.composer-wrap { flex: none; width: 100%; min-width: 0; max-width: 46rem; margin-inline: auto; padding: .55rem var(--page-gutter) .9rem; }
+.composer-wrap { flex: none; width: 100%; min-width: 0; max-width: var(--chat-width); margin-inline: auto; padding: .55rem var(--chat-gutter) .9rem; }
 .err-line { margin-bottom: .55rem; max-height: 7rem; overflow: auto; }
 .composer {
   display: flex; align-items: flex-end; gap: .6rem; padding: .55rem;

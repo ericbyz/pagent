@@ -45,7 +45,6 @@ type Session struct {
 
 	subsMu sync.Mutex
 	subs   map[chan []byte]struct{}
-	closed bool
 
 	// runCtx/cancel own the child process lifetime: independent of any HTTP
 	// request context (a request ctx cancels the moment the handler returns,
@@ -248,7 +247,7 @@ func (s *Session) startReaderGoroutines(stdout, stderr io.Reader) {
 		s.stderrMu.Lock()
 		s.err = err
 		s.stderrMu.Unlock()
-		s.closeSubs()
+		s.closeStreams()
 		close(s.Done)
 		s.logger.Info("pi session exited", "err", err)
 	}()
@@ -267,7 +266,7 @@ func (s *Session) bootstrap() error {
 // Request sends one RPC command and waits for its response.
 func (s *Session) Request(ctx context.Context, command string, payload map[string]any) (json.RawMessage, error) {
 	s.pendMu.Lock()
-	if s.closed {
+	if s.pending == nil {
 		s.pendMu.Unlock()
 		return nil, errors.New("session closed")
 	}
@@ -290,7 +289,10 @@ func (s *Session) Request(ctx context.Context, command string, payload map[strin
 		ctx = context.Background()
 	}
 	select {
-	case resp := <-ch:
+	case resp, ok := <-ch:
+		if !ok {
+			return nil, errors.New("session closed")
+		}
 		return resp, nil
 	case <-ctx.Done():
 		s.dropPending(id)
@@ -385,7 +387,7 @@ func (s *Session) Subscribe() (<-chan []byte, func()) {
 	ch := make(chan []byte, 256)
 	s.subsMu.Lock()
 	defer s.subsMu.Unlock()
-	if s.closed {
+	if s.subs == nil {
 		close(ch)
 		return ch, func() {}
 	}
@@ -409,28 +411,19 @@ func (s *Session) StderrTail() string {
 
 // Close terminates the child.
 func (s *Session) Close() {
-	s.finOnce.Do(func() { close(s.fin) })
-	if s.bridgeRelease != nil {
-		s.bridgeRelease()
-	}
-	s.pendMu.Lock()
-	if s.closed {
-		s.pendMu.Unlock()
-		return
-	}
-	s.closed = true
-	for id, ch := range s.pending {
-		close(ch)
-		delete(s.pending, id)
-	}
-	s.pendMu.Unlock()
-	s.closeSubs()
-	if s.runCancel != nil {
-		s.runCancel()
-	}
-	if s.cmd != nil && s.cmd.Process != nil {
-		_ = s.cmd.Process.Kill()
-	}
+	s.finOnce.Do(func() {
+		close(s.fin)
+		if s.bridgeRelease != nil {
+			s.bridgeRelease()
+		}
+		s.closeStreams()
+		if s.runCancel != nil {
+			s.runCancel()
+		}
+		if s.cmd != nil && s.cmd.Process != nil {
+			_ = s.cmd.Process.Kill()
+		}
+	})
 }
 
 // ---- internals ---------------------------------------------------------
@@ -508,17 +501,22 @@ func (s *Session) collectStderr(r io.Reader) {
 	}
 }
 
-func (s *Session) closeSubs() {
-	s.subsMu.Lock()
-	defer s.subsMu.Unlock()
-	if s.closed {
-		return
+// Both child exit and an explicit restart wake waiters. A nil map means
+// closed under its own mutex, so a late Subscribe cannot miss shutdown.
+func (s *Session) closeStreams() {
+	s.pendMu.Lock()
+	for _, ch := range s.pending {
+		close(ch)
 	}
-	s.closed = true
+	s.pending = nil
+	s.pendMu.Unlock()
+
+	s.subsMu.Lock()
 	for ch := range s.subs {
 		close(ch)
 	}
-	s.subs = map[chan []byte]struct{}{}
+	s.subs = nil
+	s.subsMu.Unlock()
 }
 
 func joinLines(lines []string) string {

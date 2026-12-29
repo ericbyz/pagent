@@ -2,7 +2,6 @@ package agent
 
 import (
 	"encoding/json"
-	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -134,13 +133,8 @@ func TestReapIfIdle(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	m := NewManager("", "", "", dir, "", "", "", "", dir, "", logger)
 
-	newTestChild := func() *Session {
-		stdin := &nopWriteCloser{w: io.Discard}
-		return newSession(nil, stdin, nilReader{}, strings.NewReader(""), logger)
-	}
-
-	// a test session with no real child; activity far in the past
-	s := newTestChild()
+	// The fake child answers get_state, then exits asynchronously on Close.
+	s, _ := newTestSession(t)
 	m.SetSession(s)
 	m.mu.Lock()
 	m.lastActivity.Store(time.Now().Add(-time.Hour).UnixNano())
@@ -153,7 +147,7 @@ func TestReapIfIdle(t *testing.T) {
 		if m.Peek() != nil {
 			t.Fatal("session not cleared from manager")
 		}
-	default:
+	case <-time.After(2 * time.Second):
 		t.Fatal("idle session was not reaped")
 	}
 	if m.resumePath != "" {
@@ -161,7 +155,7 @@ func TestReapIfIdle(t *testing.T) {
 	}
 
 	// fresh activity keeps a live child alive
-	live := newTestChild()
+	live, _ := newTestSession(t)
 	m.SetSession(live)
 	m.Touch()
 	m.reapIfIdle(15 * time.Minute)
@@ -198,5 +192,19 @@ func TestReadSessionToolResults(t *testing.T) {
 	}
 	if strings.Contains(string(got), "details") {
 		t.Error("unexpected internal tool details")
+	}
+}
+
+func TestSkillCommandTitle(t *testing.T) {
+	block := "<skill name=\"meeting-minutes\" location=\"/path/SKILL.md\">\nReferences are relative to /path.\n\nExample instructions\n</skill>"
+	for text, want := range map[string]string{
+		block:              "/skill:meeting-minutes",
+		block + "\n\n整理纪要": "/skill:meeting-minutes 整理纪要",
+		"ordinary input":   "ordinary input",
+	} {
+		path := writeSessionFile(t, t.TempDir(), "test", "", text)
+		if got, ok := scanSession(path); !ok || got.Title != want {
+			t.Errorf("session title %q, want %q", got.Title, want)
+		}
 	}
 }

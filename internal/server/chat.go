@@ -234,6 +234,8 @@ func (t *Tenant) handleChatPrompt(w http.ResponseWriter, r *http.Request) {
 			"error": "no chat model configured — open Settings and add an endpoint (base URL, API key, model ID)"})
 		return
 	}
+	t.skillsMu.Lock()
+	defer t.skillsMu.Unlock()
 	sess := t.requireSession(w, r)
 	if sess == nil {
 		return
@@ -562,14 +564,17 @@ const (
 
 // ensureTap starts the hub tap for sess if not already running.
 func (t *Tenant) ensureTap(sess *agent.Session) {
+	if sess == nil {
+		return
+	}
 	t.evMu.Lock()
 	if t.tapSession == sess {
 		t.evMu.Unlock()
 		return
 	}
+	events, unsub := sess.Subscribe()
 	t.tapSession = sess
 	t.evMu.Unlock()
-	events, unsub := sess.Subscribe()
 	go func() {
 		defer unsub()
 		for raw := range events {
