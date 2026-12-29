@@ -164,6 +164,16 @@ func TestDualWriteAndIsolation(t *testing.T) {
 	if err := ss.VerifyCoverage(b.ID); err == nil {
 		t.Fatal("empty space must fail the gate")
 	}
+	if err := ss.VerifyCoverage(a.ID); err != nil {
+		t.Fatal(err)
+	}
+	// A vector for pos=0 cannot cover another chunk in the same file.
+	if _, err := st.db.Exec("INSERT INTO chunks(path,mtime,pos,text,vec) VALUES('/d/file.txt',100,1,'second',?)", vecBlob(vec)); err != nil {
+		t.Fatal(err)
+	}
+	if err := ss.VerifyCoverage(a.ID); err == nil {
+		t.Fatal("partially embedded file passed the gate")
+	}
 	// after binding A, deleting it is refused
 	if err := ss.BindDefault(a.ID); err != nil {
 		t.Fatal(err)

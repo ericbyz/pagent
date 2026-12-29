@@ -90,6 +90,53 @@ func TestSpacesRequireAuth(t *testing.T) {
 	}
 }
 
+func TestSpacesAdminOnly(t *testing.T) {
+	ts, _ := wireSpaces(t)
+	user := newUserClient(t, ts)
+	for _, route := range []struct{ method, path string }{
+		{"GET", ""}, {"POST", ""}, {"POST", "/x/build"}, {"POST", "/x/activate"}, {"DELETE", "/x"},
+	} {
+		resp, err := user.client.Do(newReq(route.method, ts.URL+"/api/search/spaces"+route.path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Errorf("%s %s: got %d", route.method, route.path, resp.StatusCode)
+		}
+	}
+}
+
+func TestTenantInheritsCurrentEmbedConfig(t *testing.T) {
+	ts, s := newAuthedTestServer(t)
+	save := func(body string) {
+		t.Helper()
+		req, _ := http.NewRequest("PUT", ts.URL+"/api/embed", strings.NewReader(body))
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatalf("save: %d", resp.StatusCode)
+		}
+	}
+	first := s.TenantFor("first")
+	save(`{"base_url":"http://localhost:8081/v1","model":"test","api_key":"dummy"}`)
+	second := s.TenantFor("second")
+	for _, tenant := range []*Tenant{first, second} {
+		if cfg, ok := tenant.ix.Config(); !ok || cfg.Model != "test" || cfg.APIKey != "dummy" {
+			t.Errorf("%s: missing configuration", tenant.name)
+		}
+	}
+	save("{}")
+	for _, tenant := range []*Tenant{first, second, s.TenantFor("third")} {
+		if _, ok := tenant.ix.Config(); ok {
+			t.Errorf("%s: unexpected configuration after reset", tenant.name)
+		}
+	}
+}
+
 func TestSpacesLifecycleAPI(t *testing.T) {
 	ts, path := wireSpaces(t)
 

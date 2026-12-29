@@ -105,7 +105,7 @@ func (ix *Indexer) SubmitReindex(paths []string, opts MediaOptions) (string, err
 	if existing {
 		return tr.id, errors.New("已有相同范围的索引任务在排队或运行中")
 	}
-	if err := ix.startWith(context.Background(), paths, true, opts, tr); err != nil {
+	if err := ix.startWith(context.Background(), paths, true, opts, tr, ""); err != nil {
 		tr.finish(context.Background(), err)
 		return tr.id, err
 	}
@@ -234,7 +234,7 @@ func (ix *Indexer) ResumeInterrupted() int {
 			continue // someone else took it / no longer resumable
 		}
 		tr := &jobTracker{ix: ix, store: ix.jobStore, id: claimed.ID, lease: 2 * time.Minute}
-		if err := ix.startWith(context.Background(), p.Paths, true, opts, tr); err != nil {
+		if err := ix.startWith(context.Background(), p.Paths, true, opts, tr, ""); err != nil {
 			// start refused (busy etc.) — give the job back
 			ix.jobStore.Requeue(j.ID)
 			continue

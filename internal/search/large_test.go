@@ -61,8 +61,15 @@ func TestLargeDirectory(t *testing.T) {
 	done()
 	wait := func(phase string) Progress {
 		t.Helper()
+		// Under -race the 50 pages may take more than 10s in total.
+		// Keep the stall timeout, refreshing it only on actual progress.
+		var listed int
 		for until := time.Now().Add(10 * time.Second); time.Now().Before(until); {
 			p := ix.snapshot()
+			if phase == "complete" && p.Listed > listed {
+				listed = p.Listed
+				until = time.Now().Add(10 * time.Second)
+			}
 			if p.Phase == phase {
 				return p
 			}

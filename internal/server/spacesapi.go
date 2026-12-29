@@ -13,11 +13,11 @@ import (
 )
 
 func (s *Server) registerSpacesRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("GET /api/search/spaces", s.handleSpacesList)
-	mux.HandleFunc("POST /api/search/spaces", s.handleSpacesCreate)
-	mux.HandleFunc("POST /api/search/spaces/{id}/build", s.handleSpaceBuild)
-	mux.HandleFunc("POST /api/search/spaces/{id}/activate", s.handleSpaceActivate)
-	mux.HandleFunc("DELETE /api/search/spaces/{id}", s.handleSpaceDelete)
+	mux.HandleFunc("GET /api/search/spaces", s.requireAdminWrap(s.handleSpacesList))
+	mux.HandleFunc("POST /api/search/spaces", s.requireAdminWrap(s.handleSpacesCreate))
+	mux.HandleFunc("POST /api/search/spaces/{id}/build", s.requireAdminWrap(s.handleSpaceBuild))
+	mux.HandleFunc("POST /api/search/spaces/{id}/activate", s.requireAdminWrap(s.handleSpaceActivate))
+	mux.HandleFunc("DELETE /api/search/spaces/{id}", s.requireAdminWrap(s.handleSpaceDelete))
 }
 
 func (s *Server) spaceStore() *search.SpaceStore {

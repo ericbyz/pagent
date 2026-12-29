@@ -241,7 +241,7 @@ func (ss *SpaceStore) VerifyCoverage(id string) error {
 	var missing int
 	if err := ss.db.QueryRow(`SELECT COUNT(DISTINCT c.path) FROM chunks c
 		WHERE NOT EXISTS (SELECT 1 FROM chunk_embeddings e
-			WHERE e.space_id=? AND e.path=c.path AND e.mtime=c.mtime)`, id).Scan(&missing); err != nil {
+			WHERE e.space_id=? AND e.path=c.path AND e.mtime=c.mtime AND e.pos=c.pos)`, id).Scan(&missing); err != nil {
 		return err
 	}
 	if missing > 0 {

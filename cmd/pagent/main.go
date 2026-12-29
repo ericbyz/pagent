@@ -142,11 +142,23 @@ func serve(args []string) error {
 	defer jobStore.Close()
 	srv.SetJobs(jobStore)
 
+	// Fresh installations have no legacy tables until the first Open.
+	// RegisterLegacySpaces and coverage checks need them at startup.
+	st, err := search.Open(searchDB)
+	if err != nil {
+		return fmt.Errorf("global index schema: %w", err)
+	}
+	st.Close()
 	spaceStore, err := search.OpenSpaces(searchDB)
 	if err != nil {
 		return fmt.Errorf("index spaces: %w", err)
 	}
 	defer spaceStore.Close()
+	global := search.New(searchDB, filepath.Join(cfg.DataDir, "embed.cfg.json"),
+		filepath.Join(cfg.DataDir, "library.json"), logger)
+	global.SetSpaces(spaceStore)
+	srv.SetSearch(global)
+	defer global.Stop()
 	pins := map[string]*modelreg.Manifest{}
 	for _, pin := range ai.PinnedLocalEmbedders() {
 		pins[pin.ModelID] = pin

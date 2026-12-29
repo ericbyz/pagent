@@ -24,7 +24,6 @@ import (
 	"github.com/ericbyz/pagent/internal/embedcfg"
 	"github.com/ericbyz/pagent/internal/jobs"
 	"github.com/ericbyz/pagent/internal/media"
-	"github.com/ericbyz/pagent/internal/modelcfg"
 	"github.com/ericbyz/pagent/internal/nasfs"
 	"github.com/ericbyz/pagent/internal/policy"
 	"github.com/ericbyz/pagent/internal/search"
@@ -420,24 +419,28 @@ func (s *Server) tenantOf(r *http.Request) *Tenant {
 	return t
 }
 
-// tenantsGet builds (or returns) the tenant outside the registry lock.
+// tenantsGet serializes first use with global model updates.
 func (s *Server) tenantsGet(name string) *Tenant {
 	s.tenantsMu.Lock()
 	defer s.tenantsMu.Unlock()
 	if t, ok := s.tenants[name]; ok {
 		return t
 	}
-	importEmbed := func(ctx context.Context, userEmbedPath string) error {
-		if s.aiMgr == nil {
+	// The global config is authoritative even for users who were offline
+	// during a change. Never import a stale tenant copy into the registry.
+	importEmbed := func(_ context.Context, userEmbedPath string) error {
+		if _, err := os.Stat(s.embedPath); os.IsNotExist(err) {
 			return nil
 		}
-		userCfg, _ := embedcfg.Load(userEmbedPath)
-		if userCfg.BaseURL == "" {
+		cfg, err := embedcfg.Load(s.embedPath)
+		if err != nil {
+			return err
+		}
+		if existing, err := embedcfg.Load(userEmbedPath); err == nil && existing == cfg {
 			return nil
 		}
-		return s.aiMgr.SyncEmbeddingConfig(ctx, userCfg)
+		return embedcfg.Save(userEmbedPath, cfg)
 	}
-	// build outside the lock via a tiny copy of Get's body
 	t := newTenant(s.cfg, name, s.log, importEmbed)
 	t.stopCh = s.stopCh
 	t.srv = s
@@ -449,25 +452,7 @@ func (s *Server) tenantsGet(name string) *Tenant {
 // the pi idle reaper and interrupted-scan resume.
 func (s *Server) startTenant(t *Tenant) {
 	runner := func(ctx context.Context, prompt string) (string, error) {
-		cur, err := modelcfg.Load(s.modelPath)
-		if err != nil {
-			return "", err
-		}
-		// NoSession: a scheduled prompt must not drop a JSONL into the
-		// sessions directory every run. NonInteractive: a scheduled run has
-		// nobody to confirm with, so confirm-gated tools are denied (SEC-8).
-		sess, err := agent.Spawn(agent.SpawnOptions{
-			PiPath: t.cfg.PiBinary, BridgePath: t.cfg.BridgePath,
-			SessionsDir: t.cfg.SessionsDir, WorkDir: t.cfg.WorkDir,
-			HostURL: t.cfg.HostURL(), AgentDir: t.cfg.AgentDir,
-			Model: cur.DefaultModelID(), NoSession: true, DataDir: t.cfg.DataDir,
-			Owner: t.name, Interactive: false, ModelEnvs: modelcfg.EnvVars(cur),
-		}, t.log)
-		if err != nil {
-			return "", err
-		}
-		defer sess.Close()
-		return sess.PromptAndWait(ctx, prompt, 5*time.Minute)
+		return t.runAutomation(ctx, prompt, 5*time.Minute)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.schedCancel = cancel

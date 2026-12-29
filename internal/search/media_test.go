@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/ericbyz/pagent/internal/media"
 )
 
 func TestMediaUpgrade(t *testing.T) {
@@ -50,6 +52,11 @@ func TestDeviceMedia(t *testing.T) {
 	if root == "" {
 		t.Skip("requires NAS media models and fixtures")
 	}
+	if dir := os.Getenv("PAGENT_MEDIA_MODELS"); dir != "" {
+		old := media.ModelsDir()
+		media.SetModelsDir(dir)
+		t.Cleanup(func() { media.SetModelsDir(old) })
+	}
 	tmp := t.TempDir()
 	lib := filepath.Join(tmp, "library.json")
 	saveRoots(t, lib, root)
@@ -73,6 +80,11 @@ func TestDeviceMedia(t *testing.T) {
 		for name, needle := range map[string]string{"test.png": "TOS-7788", "zh.wav": "早上", "test.mp4": "TOS-7788", "dog.jpg": "萨摩耶"} {
 			path := filepath.Join(root, name)
 			text, err := ix.MediaText(path)
+			// The downloadable MobileNet config uses English labels,
+			// while older devices ship a translated labels.txt.
+			if name == "dog.jpg" && strings.Contains(text, "Samoyed") {
+				needle = "Samoyed"
+			}
 			if err != nil || !strings.Contains(text, needle) || name == "test.mp4" && !strings.Contains(text, "语音") {
 				t.Fatalf("%s %s %v", name, text, err)
 			}

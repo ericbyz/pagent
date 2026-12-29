@@ -246,11 +246,7 @@ func (s *Server) handlePutEmbedAll(w http.ResponseWriter, r *http.Request) {
 		in.APIKey = old.APIKey
 	}
 	if in.BaseURL == "" && in.Model == "" {
-		// clearing the config disables search everywhere
-		if err := os.WriteFile(s.embedPath, []byte("{}"), 0o600); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-			return
-		}
+		in.APIKey = ""
 	} else {
 		if in.BaseURL == "" || in.Model == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "base_url and model are required"})
@@ -266,20 +262,23 @@ func (s *Server) handlePutEmbedAll(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		data, _ := json.MarshalIndent(embedcfg.Config(in), "", "  ")
-		if err := os.WriteFile(s.embedPath, data, 0o600); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-			return
-		}
 	}
-	// apply to every tenant (existing and future imports)
+	// Serialize the atomic save with tenant creation and config propagation.
 	s.tenantsMu.Lock()
+	cfg := embedcfg.Config(in)
+	if err := embedcfg.Save(s.embedPath, cfg); err != nil {
+		s.tenantsMu.Unlock()
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if s.search != nil {
+		s.search.Stop()
+	}
 	var lastErr error
 	for _, t := range s.tenants {
 		if t.ix == nil {
 			continue
 		}
-		cfg, _ := embedcfg.Load(s.embedPath)
 		if err := t.ix.Configure(cfg); err != nil {
 			lastErr = err
 		}

@@ -331,11 +331,11 @@ func (t *Tenant) handleLibraryList(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, code, map[string]string{"error": err.Error()})
 		return
 	}
-	// surface a scan problem without failing the listing
-	status := t.ix.Status()
-	resp := map[string]any{"files": files, "counts": counts, "total": total, "roots": status.Roots}
-	if status.LastErr != "" {
-		resp["last_error"] = status.LastErr
+	// Browse already counted the files. Avoid a second database open
+	// and a Python media-runtime probe on the listing path.
+	resp := map[string]any{"files": files, "counts": counts, "total": total, "roots": t.ix.Roots()}
+	if msg := t.ix.LastErr.Load().(string); msg != "" {
+		resp["last_error"] = msg
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

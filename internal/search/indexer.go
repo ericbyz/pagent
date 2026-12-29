@@ -205,8 +205,14 @@ func (ix *Indexer) StartSpaceBuild(id string) error {
 	if len(roots) == 0 {
 		return errors.New("没有资料库根目录")
 	}
-	ix.writeTarget.Store(id)
-	return ix.StartIndex(roots, false)
+	cfg, ok := ix.Config()
+	if !ok || (sp.ModelID != cfg.Model && sp.ModelID != "remote:"+cfg.Model) {
+		return errors.New("索引空间和当前向量模型不匹配，请先检查模型设置")
+	}
+	if err := ix.validateSelection(roots, MediaOptions{}); err != nil {
+		return err
+	}
+	return ix.startTarget(context.Background(), roots, true, MediaOptions{}, id)
 }
 
 // PrepareSpace creates (or resurrects) the space for the given embedding

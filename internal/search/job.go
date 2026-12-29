@@ -284,6 +284,10 @@ func (ix *Indexer) begin(ctx context.Context, paths []string, async bool) error 
 	return ix.start(ctx, paths, async, MediaOptions{})
 }
 func (ix *Indexer) start(ctx context.Context, paths []string, async bool, opts MediaOptions) error {
+	return ix.startTarget(ctx, paths, async, opts, "")
+}
+
+func (ix *Indexer) startTarget(ctx context.Context, paths []string, async bool, opts MediaOptions, target string) error {
 	ix.submitMu.Lock()
 	defer ix.submitMu.Unlock()
 	tr, existing, err := ix.beginJob(paths, opts) // nil without a job store
@@ -293,7 +297,7 @@ func (ix *Indexer) start(ctx context.Context, paths []string, async bool, opts M
 	if existing {
 		return errors.New("已有相同范围的索引任务在排队或运行中")
 	}
-	if err := ix.startWith(ctx, paths, async, opts, tr); err != nil {
+	if err := ix.startWith(ctx, paths, async, opts, tr, target); err != nil {
 		tr.finish(ctx, err)
 		return err
 	}
@@ -302,7 +306,7 @@ func (ix *Indexer) start(ctx context.Context, paths []string, async bool, opts M
 
 // startWith is the run entry with an optional job tracker (V2 M03); tr
 // may be nil, which keeps the legacy in-memory-only behavior.
-func (ix *Indexer) startWith(ctx context.Context, paths []string, async bool, opts MediaOptions, tr *jobTracker) error {
+func (ix *Indexer) startWith(ctx context.Context, paths []string, async bool, opts MediaOptions, tr *jobTracker, target string) error {
 	ix.mu.Lock()
 	if ix.running.Load() {
 		ix.mu.Unlock()
@@ -311,6 +315,8 @@ func (ix *Indexer) startWith(ctx context.Context, paths []string, async bool, op
 	ctx, cancel := context.WithCancel(ctx)
 	ix.cancel = cancel
 	ix.started = time.Now()
+	// A refused concurrent build must never redirect the active scan.
+	ix.writeTarget.Store(target)
 	ix.running.Store(true)
 	ix.LastErr.Store("")
 	ix.progress = Progress{Phase: "discovering", LowCPU: opts.LowCPU, Media: opts.Enabled, Paths: append([]string(nil), paths...)}

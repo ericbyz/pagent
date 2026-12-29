@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"encoding/json"
-	"log/slog"
 	"net/http"
 	"time"
 
@@ -81,32 +80,32 @@ func (t *Tenant) handleAutomationsRun(w http.ResponseWriter, r *http.Request) {
 
 	runCtx, cancel := contextWithTimeout(r.Context(), 5*time.Minute)
 	defer cancel()
-	cur, err := modelcfg.Load(t.modelPath)
-	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
-		return
-	}
-	// NoSession: a run-now must not create a conversation in the sidebar.
-	// Interactive=false: nobody answers confirmations in a fire-and-forget
-	// run, so confirm-gated tools are denied outright (SEC-8).
-	sess, err := agent.Spawn(agent.SpawnOptions{
-		PiPath: t.cfg.PiBinary, BridgePath: t.cfg.BridgePath, SessionsDir: t.cfg.SessionsDir,
-		WorkDir: t.cfg.WorkDir, HostURL: t.cfg.HostURL(), AgentDir: t.cfg.AgentDir,
-		Model: cur.DefaultModelID(), NoSession: true, DataDir: t.cfg.DataDir,
-		Interactive: false, ModelEnvs: modelcfg.EnvVars(cur),
-	}, slog.Default())
-	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
-		return
-	}
-	defer sess.Close()
-
-	text, err := sess.PromptAndWait(runCtx, in.Prompt, 4*time.Minute)
+	text, err := t.runAutomation(runCtx, in.Prompt, 4*time.Minute)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"text": text})
+}
+
+// Scheduled and manual runs share the same owner-scoped bridge and
+// non-interactive policy. Neither creates a conversation in the sidebar.
+func (t *Tenant) runAutomation(ctx context.Context, prompt string, timeout time.Duration) (string, error) {
+	cur, err := modelcfg.Load(t.modelPath)
+	if err != nil {
+		return "", err
+	}
+	sess, err := agent.Spawn(agent.SpawnOptions{
+		PiPath: t.cfg.PiBinary, BridgePath: t.cfg.BridgePath, SessionsDir: t.cfg.SessionsDir,
+		WorkDir: t.cfg.WorkDir, HostURL: t.cfg.HostURL(), AgentDir: t.cfg.AgentDir,
+		Model: cur.DefaultModelID(), NoSession: true, DataDir: t.cfg.DataDir,
+		Owner: t.name, Interactive: false, ModelEnvs: modelcfg.EnvVars(cur),
+	}, t.log)
+	if err != nil {
+		return "", err
+	}
+	defer sess.Close()
+	return sess.PromptAndWait(ctx, prompt, timeout)
 }
 
 // helpers kept tiny to avoid widening imports elsewhere.
