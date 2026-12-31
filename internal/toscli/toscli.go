@@ -25,7 +25,6 @@ import (
 type Command struct {
 	Key  string   // what the agent passes (stable id)
 	Args []string // exact argv between the binary and --json
-	Root bool     // needs root (StorageManager unix sockets): run via sudo -n
 	// Filter optionally post-processes stdout (host-side trimming so a
 	// single tool result cannot flood the model context).
 	Filter func(raw []byte) ([]byte, error)
@@ -42,14 +41,16 @@ var allow = []Command{
 	{Key: "app list", Args: []string{"app", "list"}, Filter: filterInstalledApps},
 	{Key: "ssh status", Args: []string{"ssh", "status"}},
 	{Key: "log view", Args: []string{"log", "view", "--lines", "50"}},
-	// StorageManager queries need root for /var/run/socks/storage.sock and
-	// the network-manage socket; the deb's sudoers drop-in allows exactly
-	// these argvs NOPASSWD (docs/tos-cli.md).
-	{Key: "disk list", Args: []string{"disk", "list"}, Root: true},
-	{Key: "volume list", Args: []string{"volume", "list"}, Root: true},
-	{Key: "storage info", Args: []string{"storage", "info"}, Root: true},
-	{Key: "array list", Args: []string{"array", "list"}, Root: true},
-	{Key: "network info", Args: []string{"network", "info"}, Root: true},
+	// StorageManager / network queries talk to /var/run/socks/*.sock and
+	// /var/api/network-manage.sock — root:www-data 0660 unix sockets the
+	// service account reaches by GROUP membership (usermod -aG www-data,
+	// deploy helper), not sudo: the unit keeps NoNewPrivileges=true (TOS 7
+	// review), which forbids privilege escalation from any child process.
+	{Key: "disk list", Args: []string{"disk", "list"}},
+	{Key: "volume list", Args: []string{"volume", "list"}},
+	{Key: "storage info", Args: []string{"storage", "info"}},
+	{Key: "array list", Args: []string{"array", "list"}},
+	{Key: "network info", Args: []string{"network", "info"}},
 }
 
 // filterInstalledApps drops the app-store catalog (≈250 KB of entries the
@@ -119,22 +120,17 @@ func Run(ctx context.Context, c Command) ([]byte, error) {
 	argv := []string{Bin}
 	argv = append(argv, c.Args...)
 	argv = append(argv, "--json")
-	if c.Root {
-		// -n: fail instead of prompting; the sudoers drop-in decides
-		// exactly which argvs may run passwordless.
-		argv = append([]string{"sudo", "-n"}, argv...)
-	}
 	cmd := exec.CommandContext(runCtx, argv[0], argv[1:]...) //nolint:gosec // fixed argv from the allowlist
 	var stdout, stderr bytes.Buffer
 	stdout.Grow(64 * 1024)
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		msg := bytes.TrimSpace(stderr.Bytes())
-		if msg == nil {
-			msg = []byte(err.Error())
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = err.Error()
 		}
-		return nil, fmt.Errorf("%s", hint(string(msg)))
+		return nil, fmt.Errorf("%s", hint(msg))
 	}
 	if stdout.Len() > MaxOutput {
 		return nil, fmt.Errorf("输出超过 %d KB，已拒绝", MaxOutput/1024)
@@ -149,13 +145,14 @@ func Run(ctx context.Context, c Command) ([]byte, error) {
 	return bytes.TrimSpace(out), nil
 }
 
-// hint turns raw CLI failures into actionable Chinese messages.
+// hint turns raw CLI failures into actionable Chinese messages, keeping
+// the raw stderr tail so odd environments stay diagnosable from the chat.
 func hint(stderr string) string {
 	switch {
-	case strings.Contains(stderr, "sudo"):
-		return "该查询需要 root（StorageManager）：请在 NAS 上安装 pagent 的只读 sudoers 规则（见 docs/tos-cli.md）"
+	case strings.Contains(stderr, "run with sudo"):
+		return "TOS CLI 无法访问存储管理 socket：请把 pagent 加入 www-data 组并重启服务（部署脚本自动处理，见 docs/tos-cli.md）。详情: " + stderr
 	case strings.Contains(stderr, "TOS_USER and TOS_PASS required"):
-		return "TOS CLI 未登录：请在 NAS 上以 pagent 账号执行一次 tos login，或在 pagent.env 配置 TOS_CLI_USER/TOS_CLI_PASS"
+		return "TOS CLI 未登录：请在 NAS 上以 pagent 账号执行一次 tos login（root 家族另需 root 会话），详见 docs/tos-cli.md"
 	case strings.Contains(stderr, "Permission denied"):
 		return "TOS CLI 权限不足：" + stderr
 	}

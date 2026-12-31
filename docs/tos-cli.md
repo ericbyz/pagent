@@ -15,12 +15,12 @@
 agent 只能从**固定只读命令表**里选一个 key，不能传自由参数；argv 由 host 拼
 装，`--json` 固定追加，30s 超时，512KB 输出上限：
 
-| key | root | 内容 |
-|---|---|---|
-| `info` | | CPU/内存占用、系统/盘温度、风扇转速、运行时间 |
-| `fan status` | | 风扇模式与转速 |
-| `user list` / `shared-folder list` / `service list` / `app list` / `ssh status` / `log view` | | 常规系统查询（app list 由 host 过滤掉商店目录，只留已安装） |
-| `disk list` / `volume list` / `storage info` / `array list` / `network info` | ✔ | StorageManager /var/run/socks/storage.sock、network-manage.sock，需要 root |
+| key | 内容 |
+|---|---|
+| `info` | CPU/内存占用、系统/盘温度、风扇转速、运行时间 |
+| `fan status` | 风扇模式与转速 |
+| `user list` / `shared-folder list` / `service list` / `app list` / `ssh status` / `log view` | 常规系统查询（app list 由 host 过滤掉商店目录，只留已安装） |
+| `disk list` / `volume list` / `storage info` / `array list` / `network info` | StorageManager `/var/run/socks/storage.sock`、`/var/api/network-manage.sock`（root:www-data 组可写，见 §4） |
 
 所有会改状态的 CLI 命令（format/delete/reboot/…）**不在表内，构造上不可达**。
 策略层把 `pagent_tos_cli` 列入 readTools（任何预设直接放行）；tool_call 仍走
@@ -41,17 +41,19 @@ sudo sh -c 'TOS_USER=<管理员> TOS_PASS=<密码> /usr/bin/tos login'
 会话过期后工具会返回可操作的提示（重新以对应用户 `tos login` 即可），不会静
 默降级或假报数据。
 
-## 4. root 通道（sudoers 只读规则）
+## 4. StorageManager 通道（组权限，非 sudo）
 
-`build/update-031.sh` 幂等写入 `/etc/sudoers.d/pagent-tos-readonly`：
+pagent.service 按 TOS 7 评审要求带 `NoNewPrivileges=true`，**sudo/setuid 在服
+务子进程里一律被内核拒绝**。存储家族的 unix socket（`/var/run/socks/storage.sock`、
+`/var/api/network-manage.sock`）是 `root:www-data 0660`，所以走组权限：
 
+```sh
+usermod -aG www-data pagent   # 部署脚本幂等执行；重启服务后生效
 ```
-pagent ALL=(root) NOPASSWD: /usr/bin/tos disk list --json, /usr/bin/tos volume list --json, /usr/bin/tos storage info --json, /usr/bin/tos array list --json, /usr/bin/tos network info --json
-```
 
-精确到完整 argv：pagent 只能以 root 跑这 5 条查询，CLI 的其它任何命令（含全
-部破坏性操作）sudo 都会拒绝。visudo 校验失败时部署脚本会删掉规则文件而不是
-留下坏 sudoers。
+服务账号以组身份直连 socket，daemon 认证用 §3 的缓存会话——全程不提权、
+NNP 保持开启。曾评估过 sudoers NOPASSWD 精确 argv 白名单方案，被 NNP 否决
+（sudo 报 "no new privileges" flag is set）。
 
 ## 5. 调用链
 
@@ -68,5 +70,7 @@ pi 工具调用 pagent_tos_cli {command: "disk list"}
 
 - `/home/pagent` 补建并归属 pagent（此前缺失，CLI 会话无处落盘）
 - pagent 与 root 两个会话各执行过一次 `tos login`（liyong / 管理员口令）
-- sudoers 规则已安装并通过 `visudo -cf`；实测 `su pagent -c "sudo -n tos disk
-  list --json"` 返回 HDD1 健康与温度
+- pagent 已加入 www-data 组，免 sudo 直连存储 socket，实测 disk/volume 查询
+  返回健康与温度；sudoers 方案已废弃并清理
+- pi/jiti 扩展缓存在 `/tmp/jiti`（按路径哈希、不看内容）：**更新 bridge 后必须
+  清掉该目录再重启服务**，否则子进程加载旧编译产物（031 部署脚本已处理）
