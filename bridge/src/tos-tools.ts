@@ -8,7 +8,29 @@ export interface TOSSpec {
   label: string;
   description: string;
   path: string;
+  // cli: true registers a pagent_tos_cli tool whose single parameter is an
+  // enum over CLI_COMMANDS (host-side allowlist, internal/toscli — keep the
+  // two lists in sync). Regular entries proxy /api/tos/get with `path`.
+  cli?: boolean;
 }
+
+// Mirror of internal/toscli allowlist keys. The host rejects anything else,
+// so a stale bridge only loses commands, never gains them.
+export const CLI_COMMANDS = [
+  "info",
+  "fan status",
+  "user list",
+  "shared-folder list",
+  "service list",
+  "app list",
+  "ssh status",
+  "log view",
+  "disk list",
+  "volume list",
+  "storage info",
+  "array list",
+  "network info",
+] as const;
 
 export function tosTools(): TOSSpec[] {
   return [
@@ -37,10 +59,38 @@ export function tosTools(): TOSSpec[] {
         "settings). Experimental: requires the TOS account in pagent Settings.",
       path: "/v2/desktop/init",
     },
+    {
+      name: "pagent_tos_cli",
+      label: "TOS system query",
+      description:
+        "Read-only TOS system query via the local CLI. Pick one command from " +
+        "the enum. Guidance: 'info' = CPU/memory usage, temperatures, uptime, fan; " +
+        "'disk list' = physical disks with health and temperature; 'volume list' = " +
+        "volumes with capacity and usage percent; 'storage info' = storage summary; " +
+        "'array list' = RAID arrays; 'shared-folder list' = SMB shares; 'service list' " +
+        "= system services and state; 'app list' = installed app-center apps; " +
+        "'user list' = TOS accounts; 'ssh status' = SSH service; 'fan status' = cooling; " +
+        "'log view' = recent system log entries; 'network info' = interfaces. " +
+        "Use it for any hardware/system status question; do not guess values.",
+      path: "__cli__",
+      cli: true,
+    },
   ];
 }
 
 export const tosEmptyParams: Schema = { type: "object", properties: {}, required: [] };
+
+export const tosCLIParams: Schema = {
+  type: "object",
+  properties: {
+    command: {
+      type: "string",
+      enum: [...CLI_COMMANDS],
+      description: "The read-only TOS CLI query to run",
+    },
+  },
+  required: ["command"],
+} as unknown as Schema;
 
 // TOS includes the online store and long release notes in the app response.
 // Keep the installed inventory complete and the tool result valid JSON.

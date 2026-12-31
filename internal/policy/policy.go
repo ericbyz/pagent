@@ -49,6 +49,10 @@ var readTools = []string{
 	"pagent_fs_read", "pagent_fs_list", "pagent_fs_usage", "pagent_fs_search",
 	"pagent_search", "pagent_host_info",
 	"pagent_tos_apps", "pagent_tos_storage", "pagent_tos_desktop",
+	// pagent_tos_cli is a fixed read-only allowlist (internal/toscli); the
+	// agent picks a query key and cannot pass arguments, so the whole tool
+	// is non-mutating by construction.
+	"pagent_tos_cli",
 }
 
 // Rule is one policy-v2 rule (P1-8: scope and parameters, not just tool

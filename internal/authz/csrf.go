@@ -23,6 +23,7 @@ var bridgeExact = []string{
 	"/api/library/media",
 	"/api/library/folders",
 	"/api/tos/get",
+	"/api/tos/cli",
 }
 
 var bridgePrefixes = []string{

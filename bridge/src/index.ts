@@ -18,7 +18,7 @@ import type { TSchema } from "typebox";
 
 import { HostClient, type PolicyVerdict } from "./host-client.js";
 import { asSchema, nasTools } from "./nas-tools.js";
-import { formatTOSResult, tosEmptyParams, tosTools } from "./tos-tools.js";
+import { formatTOSResult, tosCLIParams, tosEmptyParams, tosTools } from "./tos-tools.js";
 
 // The bridge is shipped as plain compiled JS without node_modules (pi loads
 // it with jiti). Type imports are erased by tsc, and the one tool schema is
@@ -239,6 +239,31 @@ export default function pagentBridge(pi: ExtensionAPI) {
 
   // Read-only TOS system tools (experimental; disabled until configured).
   for (const tool of tosTools()) {
+    if (tool.cli) {
+      // pagent_tos_cli: the host resolves the key to a fixed read-only argv
+      // (internal/toscli); the bridge forwards the picked command verbatim.
+      pi.registerTool({
+        name: tool.name,
+        label: tool.label,
+        description: tool.description,
+        parameters: tosCLIParams as never,
+        annotations: { readOnlyHint: true },
+        async execute(_toolCallId, params) {
+          try {
+            const command = String((params as Record<string, unknown>).command ?? "");
+            const raw = await host.tosCLI(command);
+            return { content: [{ type: "text", text: JSON.stringify(raw) }], details: undefined };
+          } catch (err) {
+            return {
+              content: [{ type: "text", text: `TOS CLI error: ${String(err)}` }],
+              details: undefined,
+              isError: true,
+            };
+          }
+        },
+      });
+      continue;
+    }
     pi.registerTool({
       name: tool.name,
       label: tool.label,

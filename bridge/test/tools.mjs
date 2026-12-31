@@ -46,6 +46,22 @@ await call("search", { q: "会议纪要" }, /Embedding service unavailable.*\nno
 await call("tos_apps", {}, /installed/);
 await call("tos_storage", {}, /"code":true/);
 await call("tos_desktop", {}, /"code":true/);
+// pagent_tos_cli runs /usr/bin/tos on TOS 7 units; elsewhere it must fail
+// gracefully with the actionable not-configured message (never throw).
+{
+  const toolName = "pagent_tos_cli";
+  const decision = await gate({ toolName, input: { command: "info" } }, { hasUI: true, ui: { confirm: async () => true } });
+  assert.equal(decision?.block, undefined, toolName + " blocked " + decision?.reason);
+  const result = await tools.get(toolName).execute("test", { command: "info" });
+  const text = result.content[0].text;
+  if (result.isError) {
+    assert.match(text, /TOS CLI/, toolName + " graceful degradation");
+  } else {
+    assert.match(text, /tos_version|cpu_model|memory/, toolName + " payload");
+  }
+  called.add(toolName);
+  console.log(toolName, "ok");
+}
 assert.deepEqual(called, new Set(tools.keys()));
 // Confirmation timers in the extension live for two minutes.
 process.exit(0);

@@ -56,6 +56,11 @@ export class HostClient {
     return this.post<T>("/api/tos/get", { path });
   }
 
+  /** One allowlisted read-only TOS CLI query (internal/toscli). */
+  async tosCLI<T = unknown>(command: string): Promise<T> {
+    return this.post<T>("/api/tos/cli", { command });
+  }
+
   /** Read variant goes over GET with a query parameter. */
   async fsGet<T = Record<string, unknown>>(op: string, query: Record<string, string>): Promise<T> {
     const qs = new URLSearchParams(query).toString();
